@@ -43,7 +43,7 @@ def test_failed_artifact_is_context_not_no_review_baseline() -> None:
             (ReviewChangedFile("docs/example.md", "modified", additions=1),),
             (ReviewCommit("new123", "docs: clarify", "2026-05-19T09:00:00Z"),),
         ),
-        routing_loader=lambda base: LocalConvergenceRouting(),
+        routing_loader=lambda: LocalConvergenceRouting(),
         prior_bot_inline_comments=0,
         prior_bot_pr_comments=0,
         latest_bot_activity=None,
@@ -71,7 +71,7 @@ def test_failed_artifact_preserves_full_review_escape_hatch() -> None:
             (),
             (ReviewCommit("new123", "fix: address review", "2026-05-19T09:00:00Z"),),
         ),
-        routing_loader=lambda base: routing,
+        routing_loader=lambda: routing,
         prior_bot_inline_comments=0,
         prior_bot_pr_comments=0,
         latest_bot_activity=None,
@@ -96,7 +96,7 @@ def test_failed_artifact_falls_back_to_canonical_specialists_when_config_is_inva
             (ReviewChangedFile("docs/example.md", "modified", additions=1),),
             (ReviewCommit("new123", "docs: clarify", "2026-05-19T09:00:00Z"),),
         ),
-        routing_loader=lambda base: LocalConvergenceRouting(
+        routing_loader=lambda: LocalConvergenceRouting(
             full_specialists=("legacy-reviewer",),
             default_specialists=(),
         ),
@@ -135,7 +135,7 @@ def test_an_orphaned_baseline_falls_back_to_a_full_review() -> None:
         diff_loader=lambda base, head: pytest.fail(
             f"diffed against an unvalidated baseline: {base}..{head}"
         ),
-        routing_loader=lambda base: LocalConvergenceRouting(),
+        routing_loader=lambda: LocalConvergenceRouting(),
         prior_bot_inline_comments=0,
         prior_bot_pr_comments=0,
         latest_bot_activity=None,
@@ -164,7 +164,7 @@ def test_a_rebased_baseline_converges_against_its_patch_equivalent() -> None:
         artifact=_approved_artifact(),
         reviewed_oid="new123",
         diff_loader=diff_loader,
-        routing_loader=lambda base: LocalConvergenceRouting(),
+        routing_loader=lambda: LocalConvergenceRouting(),
         prior_bot_inline_comments=0,
         prior_bot_pr_comments=0,
         latest_bot_activity=None,
@@ -188,7 +188,7 @@ def test_a_resolver_returning_the_head_itself_is_not_a_baseline() -> None:
         artifact=_approved_artifact(),
         reviewed_oid="new123",
         diff_loader=lambda base, head: pytest.fail("empty diff was treated as a baseline"),
-        routing_loader=lambda base: LocalConvergenceRouting(),
+        routing_loader=lambda: LocalConvergenceRouting(),
         prior_bot_inline_comments=0,
         prior_bot_pr_comments=0,
         latest_bot_activity=None,
@@ -239,7 +239,7 @@ def test_amended_head_plans_a_delta_review_end_to_end(tmp_path: Path, monkeypatc
         diff_loader=lambda anchor, reviewed: cli._load_local_diff(
             anchor, reviewed, head_sha=amended_head, commits_from=anchor
         ),
-        routing_loader=lambda base_sha: LocalConvergenceRouting(),
+        routing_loader=lambda: LocalConvergenceRouting(),
         prior_bot_inline_comments=0,
         prior_bot_pr_comments=0,
         latest_bot_activity="2026-09-07T08:00:00+00:00",
@@ -311,7 +311,7 @@ def test_a_pure_rebase_keeps_its_verdict_instead_of_restarting(
         diff_loader=lambda anchor, reviewed: cli._load_local_diff(
             anchor, reviewed, head_sha=rebased_head, commits_from=anchor
         ),
-        routing_loader=lambda base_sha: LocalConvergenceRouting(),
+        routing_loader=lambda: LocalConvergenceRouting(),
         prior_bot_inline_comments=0,
         prior_bot_pr_comments=0,
         latest_bot_activity="2026-09-09T08:00:00+00:00",
@@ -346,7 +346,7 @@ def test_a_proved_head_anchor_on_a_failed_artifact_still_reviews(
         artifact=_failed_run(),
         reviewed_oid="new123",
         diff_loader=lambda base, head: ((), ()),
-        routing_loader=lambda base: LocalConvergenceRouting(),
+        routing_loader=lambda: LocalConvergenceRouting(),
         prior_bot_inline_comments=0,
         prior_bot_pr_comments=0,
         latest_bot_activity=None,
@@ -384,7 +384,7 @@ def test_unusable_priors_do_not_bound_the_next_review(
             (ReviewChangedFile("docs/example.md", "modified", additions=1),),
             (ReviewCommit("new123", "docs: clarify", "2026-05-19T09:00:00Z"),),
         ),
-        routing_loader=lambda base: LocalConvergenceRouting(),
+        routing_loader=lambda: LocalConvergenceRouting(),
         prior_bot_inline_comments=0,
         prior_bot_pr_comments=0,
         latest_bot_activity=None,
@@ -432,7 +432,7 @@ def test_the_next_round_keeps_open_and_answered_findings(
             (ReviewChangedFile("docs/example.md", "modified", additions=1),),
             (ReviewCommit("new123", "docs: clarify", "2026-05-19T09:00:00Z"),),
         ),
-        routing_loader=lambda base: LocalConvergenceRouting(),
+        routing_loader=lambda: LocalConvergenceRouting(),
         prior_bot_inline_comments=0,
         prior_bot_pr_comments=0,
         latest_bot_activity=None,
@@ -487,7 +487,7 @@ def _plan_against_tree_prior(
         diff_loader=lambda anchor, reviewed: cli._load_local_diff(
             anchor, reviewed, head_sha=head, commits_from=base
         ),
-        routing_loader=lambda _anchor: LocalConvergenceRouting(),
+        routing_loader=lambda: LocalConvergenceRouting(),
         prior_bot_inline_comments=0,
         prior_bot_pr_comments=0,
         latest_bot_activity="2026-10-13T08:00:00+00:00",

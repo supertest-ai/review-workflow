@@ -22,7 +22,7 @@ if TYPE_CHECKING:
     from review_workflow.run_artifact import DismissedFinding, LedgerEntry
 
 DiffLoader = Callable[[str, str], tuple[tuple[ReviewChangedFile, ...], tuple[ReviewCommit, ...]]]
-RoutingLoader = Callable[[str], LocalConvergenceRouting]
+RoutingLoader = Callable[[], LocalConvergenceRouting]
 NoBaselineReporter = Callable[[str], None]
 """Told why a recorded prior cannot bound this pass."""
 
@@ -107,7 +107,7 @@ def plan_local_review_from_artifact(
                 return _no_baseline(on_no_baseline, "anchor_is_head_unproven")
         files, commits = diff_loader(base_sha, head_sha)
 
-    routing = routing_loader(base_sha)
+    routing = routing_loader()
     prior_anchor = artifact.reviewed_oid if rebased_diff is not None else base_sha
     if artifact.failed:
         latest_bot_activity = artifact.completed_at or latest_bot_activity or ""

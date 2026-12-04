@@ -61,7 +61,6 @@ from review_workflow.routing import (
     CLARITY_MODEL,
     DEFAULT_FULL_SPECIALISTS,
     LocalConvergenceRouting,
-    load_local_convergence_routing,
     load_repo_config,
     parse_local_convergence_routing,
     specialist_of,
@@ -486,9 +485,7 @@ def _write_local_packet(
             resolved_head,
             event_action=event_action,
             force_full_override=force_full,
-            routing=governance.light_routing(
-                load_local_convergence_routing(), branch_base=branch_base, reviewed=resolved_head
-            ),
+            routing=_local_convergence_routing(branch_base=branch_base, reviewed=resolved_head),
         )
     )
     convergence_diff = None
@@ -498,6 +495,7 @@ def _write_local_packet(
             pr_number=pr_number,
             head_sha=resolved_head,
             base_ref=base_ref,
+            branch_base=branch_base,
         )
     context = _context_payload(
         repo=repo,
@@ -552,6 +550,7 @@ def _apply_local_convergence_context(
     pr_number: int,
     head_sha: str,
     base_ref: str,
+    branch_base: str | None = None,
 ) -> tuple[ReviewDecisionRecord, str | None]:
     """Continue a pull request's review from the last head reviewed locally.
 
@@ -577,9 +576,12 @@ def _apply_local_convergence_context(
             # ``git log`` cannot walk from one.
             commits_from=(prior.head_sha or anchor) if prior else anchor,
         ),
-        routing_loader=lambda base_sha: _local_convergence_routing(
-            base_sha=base_sha,
-            branch_base=_recorded_branch_base(base_ref, head_sha=head_sha),
+        routing_loader=lambda: _local_convergence_routing(
+            branch_base=(
+                branch_base
+                if branch_base is not None
+                else _recorded_branch_base(base_ref, head_sha=head_sha)
+            ),
             reviewed=head_sha,
         ),
         prior_bot_inline_comments=decision.prior_bot_inline_comments,
@@ -686,8 +688,8 @@ def _write_branch_local_packet(
             head_sha=head_sha,
             commits_from=(prior.head_sha or base_sha) if prior else base_sha,
         ),
-        routing_loader=lambda _anchor: _local_convergence_routing(
-            base_sha=base_sha, branch_base=base_sha, reviewed=reviewed_tree
+        routing_loader=lambda: _local_convergence_routing(
+            branch_base=base_sha, reviewed=reviewed_tree
         ),
         prior_bot_inline_comments=0,
         prior_bot_pr_comments=0,
@@ -737,7 +739,7 @@ def _write_branch_local_packet(
                     commits_since_review=commits,
                     force_full=force_full,
                     routing=_local_convergence_routing(
-                        base_sha=base_sha, branch_base=base_sha, reviewed=reviewed_tree
+                        branch_base=base_sha, reviewed=reviewed_tree
                     ),
                 )
             )
@@ -1079,18 +1081,18 @@ def _local_commits_since(*, base_sha: str, head_sha: str) -> tuple[ReviewCommit,
 
 
 def _local_convergence_routing(
-    *, base_sha: str, branch_base: str | None, reviewed: str
+    *, branch_base: str | None, reviewed: str
 ) -> LocalConvergenceRouting:
-    # Use the reviewed base policy for convergence so a follow-up commit cannot
-    # relax its own routing. If the base predates the config file, _git_output
-    # returns an empty string and we fall back to package defaults.
-    config = _git_output(["show", f"{base_sha}:.review-workflow.toml"])
+    # Read routing from the branch merge base, never from the working tree or a
+    # prior reviewed commit on the same branch, so unmerged changes cannot relax
+    # their own review. Without a branch base or a config file at it, fall back
+    # to package defaults.
+    if branch_base is None:
+        return LocalConvergenceRouting()
+    config = _git_output(["show", f"{branch_base}:.review-workflow.toml"])
     routing = (
         parse_local_convergence_routing(config) if config.strip() else LocalConvergenceRouting()
     )
-    # No branch base means no main commit to read tags from, so the full set.
-    if branch_base is None:
-        return routing
     return governance.light_routing(routing, branch_base=branch_base, reviewed=reviewed)
 
 

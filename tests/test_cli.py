@@ -5462,3 +5462,211 @@ def test_pr_convergence_packet_diffs_from_prior_reviewed_tree_and_includes_branc
     assert "-echo old wrapper behavior" in behavior_prompt
     assert prior_tree in behavior_prompt
     assert not any("kept-py" in path for path in manifest.prompt_paths)
+
+
+_RELAXED_ROUTING_TOML = """\
+[local_convergence]
+full_specialists = ["tests"]
+default_specialists = ["tests"]
+
+[[local_convergence.rules]]
+name = "skip-everything"
+match = "all"
+paths = ["*"]
+specialists = []
+"""
+
+_STRICT_BASE_ROUTING_TOML = """\
+[local_convergence]
+full_specialists = ["security", "behavior", "tests", "clarity"]
+default_specialists = ["behavior", "tests"]
+
+[[local_convergence.rules]]
+name = "source"
+paths = ["src/**"]
+specialists = ["security", "behavior"]
+"""
+
+
+@pytest.mark.usefixtures("stub_repository_rules")
+@pytest.mark.parametrize("base_has_config", [True, False])
+def test_pr_first_pass_routing_reads_branch_base_not_working_tree(
+    tmp_path: Path, monkeypatch: MonkeyPatch, base_has_config: bool
+) -> None:
+    repo = GitSandboxFactory(tmp_path / "git-sandboxes").create("pr-first-pass-routing")
+    repo.write("src/app.py", "VALUE = 1\n")
+    if base_has_config:
+        repo.write(".review-workflow.toml", _STRICT_BASE_ROUTING_TOML)
+    base = repo.commit("base")
+
+    repo.run("switch", "-c", "feature")
+    repo.write(".review-workflow.toml", _RELAXED_ROUTING_TOML)
+    repo.write("src/app.py", "VALUE = 2\n")
+    head = repo.commit("feat: relax own routing alongside code change")
+    head_tree = repo.run("rev-parse", f"{head}^{{tree}}").stdout.strip()
+    monkeypatch.chdir(repo.path)
+
+    def fake_gh_json(args: list[str], **_: object) -> object:
+        endpoint = args[1] if len(args) > 1 else ""
+        if endpoint.endswith("/pulls/42/commits"):
+            return [
+                {
+                    "sha": head,
+                    "commit": {
+                        "message": "feat: relax own routing alongside code change",
+                        "committer": {"date": "2026-12-04T12:00:00Z"},
+                    },
+                }
+            ]
+        if endpoint.endswith("/pulls/42/files"):
+            return [
+                {
+                    "filename": ".review-workflow.toml",
+                    "status": "modified",
+                    "additions": 8,
+                    "deletions": 2,
+                },
+                {"filename": "src/app.py", "status": "modified", "additions": 1, "deletions": 1},
+            ]
+        return []
+
+    def fake_run_gh(args: list[str]) -> str:
+        if args == ["api", "repos/supertest-ai/supertest/pulls/42"]:
+            return json.dumps(
+                {
+                    "title": "Relax routing",
+                    "body": "Attempts to skip review.",
+                    "base": {"ref": "main", "sha": base},
+                    "head": {"ref": "feature", "sha": head},
+                }
+            )
+        pytest.fail(f"Unexpected gh call: {args}")
+
+    monkeypatch.setattr(classify, "_gh_json", fake_gh_json)
+    monkeypatch.setattr(cli, "run_gh", fake_run_gh)
+    monkeypatch.setattr(
+        follow_up,
+        "_pr_diff",
+        lambda pr_number, repo_name, pr: "diff --git a/src/app.py b/src/app.py\n+VALUE = 2\n",
+    )
+
+    output_dir = tmp_path / "packet"
+    manifest = cli._write_local_packet(
+        repo="supertest-ai/supertest",
+        pr_number=42,
+        head_sha=head,
+        reviewed_tree=head_tree,
+        base_ref=base,
+        output_dir=output_dir,
+    )
+
+    decision = local_packet.ReviewDecisionRecord.model_validate_json(
+        (output_dir / "review-decision.json").read_text()
+    )
+    assert manifest.mode == "first"
+    if base_has_config:
+        assert decision.specialists == ["security", "behavior", "tests", "clarity"]
+    else:
+        expected = classify.classify_review(
+            prior_bot_inline_comments=0,
+            prior_bot_pr_comments=0,
+            latest_bot_activity=None,
+            base_sha=None,
+            head_sha=head,
+            files=(
+                ReviewChangedFile(".review-workflow.toml", "modified", additions=8, deletions=2),
+                ReviewChangedFile("src/app.py", "modified", additions=1, deletions=1),
+            ),
+            commits_since_review=(),
+            routing=LocalConvergenceRouting(),
+        )
+        assert decision.specialists == list(expected.specialists)
+
+
+@pytest.mark.usefixtures("stub_repository_rules")
+@pytest.mark.parametrize("base_has_config", [True, False])
+def test_pr_convergence_routing_reads_branch_base_not_prior_pr_commit(
+    tmp_path: Path, monkeypatch: MonkeyPatch, base_has_config: bool
+) -> None:
+    repo = GitSandboxFactory(tmp_path / "git-sandboxes").create(f"pr-convergence-{base_has_config}")
+    repo.write(".gitignore", ".reviews/\n")
+    repo.write("src/app.py", "VALUE = 1\n")
+    if base_has_config:
+        repo.write(".review-workflow.toml", _STRICT_BASE_ROUTING_TOML)
+    base = repo.commit("base")
+
+    repo.run("switch", "-c", "feature")
+    repo.write(".review-workflow.toml", _RELAXED_ROUTING_TOML)
+    repo.write("src/app.py", "VALUE = 2\n")
+    prior_head = repo.commit("feat: round 1 relaxes routing")
+    prior_tree = repo.run("rev-parse", f"{prior_head}^{{tree}}").stdout.strip()
+    monkeypatch.chdir(repo.path)
+
+    summary = validation_report(head_sha=prior_head)
+    summary.pr_number = 42
+    summary.target_type = "pr"
+    summary.target_id = None
+    summary.branch = None
+    summary.branch_base_sha = base
+    summary.review_tree_sha = prior_tree
+    run_artifact.persist_review_run(
+        run_artifact.build_review_run(
+            summary, publication_level=run_artifact.LOCAL_PUBLICATION_LEVEL
+        ),
+        packet_dir=tmp_path / "prior-packet",
+    )
+
+    repo.write("src/app.py", "VALUE = 3\n")
+    head = repo.commit("fix: round 2 code change")
+    head_tree = repo.run("rev-parse", f"{head}^{{tree}}").stdout.strip()
+
+    monkeypatch.setattr(
+        cli,
+        "classify_review_from_github",
+        lambda *args, **kwargs: classify.ReviewDecision(
+            mode="first",
+            review_intent="implementation-discovery",
+            reason="no prior bot review found",
+            specialists=cli.DEFAULT_FULL_SPECIALISTS,
+            prior_bot_inline_comments=0,
+            prior_bot_pr_comments=0,
+            latest_bot_verdict=None,
+            latest_bot_activity=None,
+            base_sha=None,
+            head_sha=head,
+            files=(),
+            commits_since_review=(),
+        ),
+    )
+    monkeypatch.setattr(
+        cli,
+        "run_gh",
+        lambda args: json.dumps(
+            {
+                "title": "Round 2",
+                "body": "Follow-up commit.",
+                "base": {"ref": "main", "sha": base},
+                "head": {"ref": "feature", "sha": head},
+            }
+        ),
+    )
+
+    output_dir = tmp_path / "packet"
+    manifest = cli._write_local_packet(
+        repo="supertest-ai/supertest",
+        pr_number=42,
+        head_sha=head,
+        reviewed_tree=head_tree,
+        base_ref=base,
+        output_dir=output_dir,
+    )
+
+    decision = local_packet.ReviewDecisionRecord.model_validate_json(
+        (output_dir / "review-decision.json").read_text()
+    )
+    assert manifest.mode == "escalated"
+    assert manifest.review_intent == "implementation-convergence"
+    if base_has_config:
+        assert decision.specialists == ["security", "behavior", "clarity"]
+    else:
+        assert decision.specialists == list(LocalConvergenceRouting().specialists_for(()))
