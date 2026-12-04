@@ -1,0 +1,3792 @@
+from __future__ import annotations
+
+import concurrent.futures
+import contextlib
+import functools
+import hashlib
+import io
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time as _time
+import uuid
+from contextlib import suppress
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import IO, TYPE_CHECKING, Any, NoReturn, cast
+
+import click
+from pydantic import ValidationError
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator, Sequence
+
+from review_workflow import (
+    breadcrumbs,
+    classify,
+    driver_quota,
+    extract_result,
+    follow_up,
+    governance,
+    local_packet,
+    local_summary,
+    local_validate,
+    planning,
+    run_artifact,
+)
+from review_workflow import prompt as prompt_module
+from review_workflow import required as required_module
+from review_workflow import triage as triage_module
+from review_workflow.classify import (
+    ReviewChangedFile,
+    ReviewCommit,
+    ReviewDecision,
+    classify_review,
+    classify_review_from_github,
+)
+from review_workflow.contract import current_repository, run_gh
+from review_workflow.git_environment import clean_git_env
+from review_workflow.local_packet import ReviewDecisionRecord
+from review_workflow.routing import (
+    CLARITY,
+    CLARITY_MODEL,
+    DEFAULT_FULL_SPECIALISTS,
+    LocalConvergenceRouting,
+    load_local_convergence_routing,
+    load_repo_config,
+    parse_local_convergence_routing,
+    specialist_of,
+)
+
+# ===========================================================================
+# Exit code contract, in one sentence:
+#   0 = the review ran; non-zero = it didn't.
+# The verdict (approve / changes-requested) is NOT here. It lives in the
+# packet, which is where every consumer already reads it — a second channel
+# for one fact only drifts from the first.
+# Codes 11-13 and 15 all mean "the review tooling broke", never "the review
+# found problems". A packet that reports no verdict at all is in this band by
+# construction, and 13 outranks 11: it names the cause rather than the missing
+# evidence that cause produced. 15 outranks 13 for the same reason — a driver
+# with no quota left is WHY the machinery produced nothing, and unlike the
+# rest of the band, rerunning it cannot help until the provider resets. 15 is
+# also the one code in the band that still leaves a usable artifact: the
+# packet needed no driver, so a verdict is reachable without one.
+# ``EXIT_MEANINGS`` below is the single source: the ``--help`` epilog and the
+# line every non-zero exit prints on the way out are both generated from it, so
+# neither can go stale. That includes the exits Click owns (usage errors, and
+# :class:`click.ClickException`) — see :class:`_NamedExitGroup`.
+# ===========================================================================
+# Default reasoning effort for a Codex reviewer. Explicit local-review profiles
+# can override it for triage and specialist subprocesses. An unknown value is
+# rejected by the API with a 400 rather than silently downgrading, so a typo
+# fails the review loudly.
+#
+# Effort stays OUT of the moon cache key, deliberately. It is a producer
+# detail in the sense docs/architecture#code-review-driver-out-of-cache-key
+# gives the term — the same diff, the same specialist set, the same coverage,
+# arrived at by a model that thought for longer — so a packet produced at one
+# effort is a valid attestation for a review requested at another, exactly as
+# a codex packet satisfies a claude one. The wrapper routes explicit model and
+# config arguments through cache-neutral environment state. The inner task
+# restores them only after Moon's cache lookup. They never travel like
+# --no-triage, which is a cache-key argument because it changes specialists.
+CODEX_REVIEW_REASONING_EFFORT = "xhigh"
+
+EXIT_SUCCESS = 0
+EXIT_COMMAND_FAILED = 1
+EXIT_USAGE_ERROR = 2
+EXIT_EVIDENCE_INCOMPLETE = 11
+EXIT_TRUST_VIOLATION = 12
+EXIT_SUBPROCESS_FAILURE = 13
+EXIT_GATE_UNSATISFIED = 14
+EXIT_DRIVER_QUOTA_EXHAUSTED = 15
+EXIT_INTERRUPTED = 130
+
+EXIT_MEANINGS: dict[int, str] = {
+    EXIT_SUCCESS: "the review ran — read the verdict from the packet, not from here",
+    # Every ``click.ClickException`` lands here, and their causes differ: bad
+    # input, an unresolvable ref, an unavailable ``gh``. The seam cannot tell
+    # them apart, so this names the OUTCOME; the ``Error:`` line above it names
+    # the incident.
+    EXIT_COMMAND_FAILED: "the command stopped before doing its job — see the error above",
+    EXIT_USAGE_ERROR: "usage error — bad CLI arguments, nothing ran",
+    EXIT_EVIDENCE_INCOMPLETE: (
+        "evidence incomplete — reviewer output missing or malformed, no verdict was produced"
+    ),
+    EXIT_TRUST_VIOLATION: (
+        "trust violation — a reviewer modified tracked source files, output not trusted"
+    ),
+    EXIT_SUBPROCESS_FAILURE: "reviewer machinery failed — no verdict was produced",
+    EXIT_GATE_UNSATISFIED: "the required-review gate ran and was not satisfied",
+    EXIT_DRIVER_QUOTA_EXHAUSTED: (
+        "the review driver is out of provider quota — no driver verdict was produced"
+    ),
+    EXIT_INTERRUPTED: "interrupted (Ctrl-C or EOF) — nothing ran to completion",
+}
+"""One line per exit code, and the only place they are spelled out. The
+:code:`--help` epilog and every failure path render from this mapping."""
+
+
+def _exit_code_epilog() -> str:
+    """Render the contract for :code:`--help`, straight from :data:`EXIT_MEANINGS`."""
+
+    lines = "\n".join(f"  {code:<4}{meaning}" for code, meaning in sorted(EXIT_MEANINGS.items()))
+    # Leading \b keeps Click from rewrapping the table into a paragraph.
+    return f"\b\nExit codes:\n{lines}"
+
+
+class _NamedExit(click.ClickException):
+    """A failure that names its own exit code, plus where to read the evidence.
+
+    Carrying it as a :class:`click.ClickException` rather than
+    :class:`click.exceptions.Exit` is what lets :class:`_NamedExitGroup` render
+    the meaning in one place for both our codes and Click's own.
+    """
+
+    def __init__(self, code: int, detail: str | None = None) -> None:
+        super().__init__(EXIT_MEANINGS[code])
+        self.exit_code = code
+        self.detail = detail
+
+    def show(self, file: IO[Any] | None = None) -> None:
+        _echo_exit_meaning(self.exit_code, detail=self.detail)
+
+
+def _echo_exit_meaning(code: int, *, detail: str | None = None) -> None:
+    """Print the code's meaning at the point of contact, so a reader gets it
+    without knowing to go look anywhere."""
+
+    meaning = EXIT_MEANINGS.get(code)
+    if meaning is None:
+        return
+    prefix = f"exit {code}:"
+    click.echo(f"{prefix} {meaning}", err=True)
+    if detail is not None:
+        click.echo(f"{' ' * len(prefix)} {detail}", err=True)
+
+
+def _exit(code: int, *, detail: str | None = None) -> NoReturn:
+    raise _NamedExit(code, detail)
+
+
+class _NamedExitGroup(click.Group):
+    """Make every exit this CLI owns describe itself.
+
+    Click handles usage errors (2) and :class:`click.ClickException` (1)
+    internally and exits before returning, so :code:`standalone_mode=False` is the
+    only seam that sees them. A bare :class:`SystemExit` raised inside a command
+    passes through untouched; every code the contract covers is raised through
+    :func:`_exit` instead.
+    """
+
+    def main(
+        self,
+        args: Sequence[str] | None = None,
+        prog_name: str | None = None,
+        complete_var: str | None = None,
+        standalone_mode: bool = True,
+        windows_expand_args: bool = True,
+        # Mirrors ``click.Command.main`` exactly; narrowing either annotation
+        # makes this an invalid override.
+        **extra: Any,  # noqa: ANN401
+    ) -> Any:  # noqa: ANN401
+        """Run the CLI in non-standalone mode, then own the exit ourselves.
+
+        Non-standalone is the only mode in which Click hands back its own
+        usage/config failures instead of exiting on them, which is what lets
+        :func:`_echo_exit_meaning` reach exits 1 and 2.
+        """
+
+        forwarded = {
+            "args": args,
+            "prog_name": prog_name,
+            "complete_var": complete_var,
+            "windows_expand_args": windows_expand_args,
+            **extra,
+        }
+        if not standalone_mode:
+            return super().main(standalone_mode=False, **forwarded)
+        try:
+            code = super().main(standalone_mode=False, **forwarded)
+        except click.ClickException as exc:
+            exc.show()
+            if not isinstance(exc, _NamedExit):
+                _echo_exit_meaning(exc.exit_code)
+            sys.exit(exc.exit_code)
+        except click.exceptions.Abort:
+            # Reachable, and load-bearing: Click re-raises Abort in
+            # non-standalone mode (``if not standalone_mode: raise``) and only
+            # echoes "Aborted!" and exits 1 in standalone mode, so the interrupt
+            # reaches us here rather than being consumed above.
+            # Click exits 1 on an interrupt, which would give code 1 a second
+            # meaning that ``--help`` could not state. 130 is the conventional
+            # SIGINT code and keeps one meaning per code.
+            click.echo("Aborted!", err=True)
+            _echo_exit_meaning(EXIT_INTERRUPTED)
+            sys.exit(EXIT_INTERRUPTED)
+        if isinstance(code, int) and code:
+            _echo_exit_meaning(code)
+            sys.exit(code)
+        sys.exit(0)
+
+
+@click.group(
+    cls=_NamedExitGroup,
+    context_settings={"help_option_names": ["-h", "--help"]},
+    epilog=_exit_code_epilog(),
+)
+def main() -> None:
+    """Review workflow automation for agent PR reviews."""
+
+
+@main.command()
+@click.option("--repo", required=True)
+@click.option("--repo-owner", required=True)
+@click.option("--repo-name", required=True)
+@click.option("--pr", "pr_number", required=True, type=int)
+@click.option("--head", "head_sha", required=True)
+@click.option("--event-name", default="")
+@click.option("--event-action", default="")
+@click.option("--draft", "is_draft", is_flag=True)
+@click.option("--remote-review-requested", is_flag=True)
+@click.option("--force-full", is_flag=True)
+@click.option(
+    "--decision-output", type=click.Path(path_type=Path), default=Path("review-decision.json")
+)
+@click.option(
+    "--context-output", type=click.Path(path_type=Path), default=Path("review-context.json")
+)
+@click.option(
+    "--follow-up-plan-output", type=click.Path(path_type=Path), default=Path("follow-up-plan.json")
+)
+@click.option(
+    "--github-output",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Optional GitHub Actions output file. Defaults to $GITHUB_OUTPUT when set.",
+)
+def prepare(
+    *,
+    repo: str,
+    repo_owner: str,
+    repo_name: str,
+    pr_number: int,
+    head_sha: str,
+    event_name: str,
+    event_action: str,
+    is_draft: bool,
+    remote_review_requested: bool,
+    force_full: bool,
+    decision_output: Path,
+    context_output: Path,
+    follow_up_plan_output: Path,
+    github_output: Path | None,
+) -> None:
+    """Classify a PR review run and write workflow context artifacts."""
+
+    decision = ReviewDecisionRecord.from_decision(
+        classify_review_from_github(
+            repo,
+            pr_number,
+            head_sha,
+            event_name=event_name,
+            event_action=event_action,
+            is_draft=is_draft,
+            remote_review_requested=remote_review_requested,
+            force_full_override=force_full,
+        )
+    )
+    context = _context_payload(
+        repo=repo,
+        repo_owner=repo_owner,
+        repo_name=repo_name,
+        pr_number=pr_number,
+        head_sha=head_sha,
+        decision=decision,
+    )
+
+    decision_output.write_text(decision.model_dump_json(indent=2, exclude_unset=True))
+    context_output.write_text(context.model_dump_json(indent=2, exclude_unset=True))
+
+    if decision.mode == "follow_up":
+        follow_up.plan_context(context, follow_up_plan_output)
+        plan = follow_up.FollowUpPlan.model_validate_json(follow_up_plan_output.read_text())
+        if not plan.viable:
+            specialists = list(DEFAULT_FULL_SPECIALISTS)
+            reason = "bounded follow-up evidence unavailable: " + plan.reason
+            decision.mode = "escalated"
+            decision.reason = reason
+            decision.specialists = specialists
+            decision.follow_up_plan = plan
+            decision_output.write_text(decision.model_dump_json(indent=2, exclude_unset=True))
+
+            context = _context_payload(
+                repo=repo,
+                repo_owner=repo_owner,
+                repo_name=repo_name,
+                pr_number=pr_number,
+                head_sha=head_sha,
+                decision=decision,
+            )
+            context_output.write_text(context.model_dump_json(indent=2, exclude_unset=True))
+
+    _write_github_outputs(github_output, decision)
+    click.echo(decision.model_dump_json(indent=2, exclude_unset=True))
+
+
+@main.command("prefetch-pr")
+@click.option("--repo", required=True)
+@click.option("--pr", "pr_number", required=True, type=int)
+@click.option("--head", "head_sha", required=True)
+@click.option("--output", type=click.Path(path_type=Path), default=Path("pr-payload.json"))
+def prefetch_pr(*, repo: str, pr_number: int, head_sha: str, output: Path) -> None:
+    """Fetch PR metadata and diff into the compact payload file.
+
+    Uses the same diff-fetching fallback as the follow-up review path:
+    when the PR's base/head OIDs are available, fetch the refs locally
+    and :code:`git diff` between them. :code:`gh pr diff` is only used as a
+    fallback when OIDs aren't available — it has an implicit upstream
+    size cap that rejects very large diffs (for example, large subtree
+    deletions). The cap doesn't apply to local git.
+    """
+
+    payload = _prefetch_pr_payload(repo=repo, pr_number=pr_number, head_sha=head_sha)
+    output.write_text(payload.model_dump_json(indent=2))
+
+
+@main.group()
+def packet() -> None:
+    """Build shared review packet layouts from prepared artifacts."""
+
+
+@packet.command("build")
+@click.option("--context", "context_path", required=True, type=click.Path(path_type=Path))
+@click.option("--decision", "decision_path", required=True, type=click.Path(path_type=Path))
+@click.option("--pr-payload", type=click.Path(path_type=Path), default=None)
+@click.option("--output-dir", required=True, type=click.Path(path_type=Path))
+def packet_build(
+    *,
+    context_path: Path,
+    decision_path: Path,
+    pr_payload: Path | None,
+    output_dir: Path,
+) -> None:
+    """Write the package-owned packet directory for local or remote execution."""
+
+    context = local_packet.ReviewContext.model_validate_json(context_path.read_text())
+    decision = ReviewDecisionRecord.model_validate_json(decision_path.read_text())
+    payload: local_packet.PrPayload | None = None
+    if pr_payload is not None and pr_payload.exists():
+        payload = local_packet.PrPayload.model_validate_json(pr_payload.read_text())
+
+    manifest = local_packet.write_packet(
+        context=context,
+        decision=decision,
+        pr_payload=payload,
+        output_dir=output_dir,
+    )
+    click.echo(manifest.model_dump_json(indent=2, exclude_unset=True))
+
+
+@main.group()
+def local() -> None:
+    """Generate and collect local review packets without invoking a model."""
+
+
+@local.command("packet")
+@click.option("--repo", required=True)
+@click.option("--repo-owner", default="")
+@click.option("--repo-name", default="")
+@click.option("--pr", "pr_number", required=True, type=int)
+@click.option("--head", "head_sha", default="")
+@click.option("--base", "base_ref", default="origin/main", show_default=True)
+@click.option("--event-action", default="synchronize")
+@click.option("--force-full", is_flag=True)
+@click.option(
+    "--output-dir",
+    type=click.Path(path_type=Path),
+    default=None,
+    help=(
+        "Review run directory. Defaults to a fresh "
+        "review-workflow/<repo>/<target>/<worktree>/runs/<run> under the system temp directory."
+    ),
+)
+def local_packet_command(
+    *,
+    repo: str,
+    repo_owner: str,
+    repo_name: str,
+    pr_number: int,
+    head_sha: str,
+    base_ref: str,
+    event_action: str,
+    force_full: bool,
+    output_dir: Path | None,
+) -> None:
+    """Write an LLM-friendly packet for a local agent-controlled review."""
+
+    resolved_head = head_sha or _pr_head_sha(repo, pr_number)
+    packet_dir = output_dir or _default_local_review_dir(
+        repo=repo,
+        target=f"pr-{pr_number}",
+        cwd=Path.cwd(),
+        reviewed_oid=resolved_head,
+    )
+    manifest = _write_local_packet(
+        repo=repo,
+        repo_owner=repo_owner,
+        repo_name=repo_name,
+        pr_number=pr_number,
+        head_sha=resolved_head,
+        base_ref=base_ref,
+        event_action=event_action,
+        force_full=force_full,
+        output_dir=packet_dir,
+    )
+    _record_latest_local_review_dir(packet_dir)
+    click.echo(manifest.model_dump_json(indent=2, exclude_unset=True))
+
+
+def _write_local_packet(
+    *,
+    repo: str,
+    repo_owner: str = "",
+    repo_name: str = "",
+    pr_number: int,
+    head_sha: str = "",
+    reviewed_tree: str = "",
+    base_ref: str,
+    event_action: str = "synchronize",
+    force_full: bool = False,
+    output_dir: Path,
+) -> local_packet.PacketManifest:
+    owner, name = _repo_parts(repo, repo_owner=repo_owner, repo_name=repo_name)
+    resolved_head = head_sha or _pr_head_sha(repo, pr_number)
+    decision = ReviewDecisionRecord.from_decision(
+        classify_review_from_github(
+            repo,
+            pr_number,
+            resolved_head,
+            event_action=event_action,
+            force_full_override=force_full,
+            routing=governance.light_routing(
+                load_local_convergence_routing(), branch_base=branch_base, reviewed=resolved_head
+            )
+            if (branch_base := _recorded_branch_base(base_ref, head_sha=resolved_head))
+            else None,
+        )
+    )
+    rebased_diff = None
+    if not force_full:
+        decision, rebased_diff = _apply_local_convergence_context(
+            decision=decision,
+            pr_number=pr_number,
+            head_sha=resolved_head,
+            base_ref=base_ref,
+        )
+    context = _context_payload(
+        repo=repo,
+        repo_owner=owner,
+        repo_name=name,
+        pr_number=pr_number,
+        head_sha=resolved_head,
+        decision=decision,
+        branch_base_sha=_recorded_branch_base(base_ref, head_sha=resolved_head),
+        review_tree_sha=reviewed_tree or None,
+    )
+    if decision.mode == "follow_up":
+        output_dir.mkdir(parents=True, exist_ok=True)
+        follow_up_plan_output = output_dir / "follow-up-plan.json"
+        follow_up.plan_context(context, follow_up_plan_output)
+        plan = follow_up.FollowUpPlan.model_validate_json(follow_up_plan_output.read_text())
+        if not plan.viable:
+            decision.mode = "escalated"
+            decision.reason = "bounded follow-up evidence unavailable: " + plan.reason
+            decision.specialists = list(DEFAULT_FULL_SPECIALISTS)
+            decision.follow_up_plan = plan
+            context = _context_payload(
+                repo=repo,
+                repo_owner=owner,
+                repo_name=name,
+                pr_number=pr_number,
+                head_sha=resolved_head,
+                decision=decision,
+                branch_base_sha=_recorded_branch_base(base_ref, head_sha=resolved_head),
+                review_tree_sha=reviewed_tree or None,
+            )
+    pr_payload: local_packet.PrPayload | None = None
+    if decision.mode in {"first", "escalated"}:
+        pr_payload = _prefetch_pr_payload(
+            repo=repo,
+            pr_number=pr_number,
+            head_sha=resolved_head,
+            diff=rebased_diff,
+        )
+    return local_packet.write_packet(
+        context=context,
+        decision=decision,
+        pr_payload=pr_payload,
+        output_dir=output_dir,
+    )
+
+
+def _apply_local_convergence_context(
+    *,
+    decision: ReviewDecisionRecord,
+    pr_number: int,
+    head_sha: str,
+    base_ref: str,
+) -> tuple[ReviewDecisionRecord, str | None]:
+    """Continue a pull request's review from the last head reviewed locally.
+
+    :param base_ref: what this branch grew from, resolved only if a recorded
+        prior turns up.
+    """
+
+    if decision.mode != "first":
+        return decision, None
+    prior = run_artifact.latest_artifact_for_pr(pr_number=pr_number, exclude_head=head_sha)
+    no_baseline: list[str] = []
+    plan = planning.plan_local_review_from_artifact(
+        artifact=prior,
+        # A pull request reviews its pushed head: the commit is what reviewers
+        # comment on and what the verdict attaches to, and nothing uncommitted
+        # can be in it.
+        reviewed_oid=head_sha,
+        diff_loader=lambda anchor, reviewed: _load_local_diff(
+            anchor,
+            reviewed,
+            head_sha=reviewed,
+            # The prior's own head, because a tree anchor is no commit and
+            # ``git log`` cannot walk from one.
+            commits_from=(prior.head_sha or anchor) if prior else anchor,
+        ),
+        routing_loader=lambda base_sha: _local_convergence_routing(
+            base_sha=base_sha,
+            branch_base=_recorded_branch_base(base_ref, head_sha=head_sha),
+            reviewed=head_sha,
+        ),
+        prior_bot_inline_comments=decision.prior_bot_inline_comments,
+        prior_bot_pr_comments=decision.prior_bot_pr_comments,
+        latest_bot_activity=decision.latest_bot_activity,
+        compare_capped=decision.compare_capped,
+        anchor_resolver=lambda candidate: _resolve_local_anchor(
+            candidate=candidate,
+            prior=prior,
+            base_sha=_resolve_base_sha(base_ref, head_sha=head_sha),
+            head_sha=head_sha,
+            reviewed_oid=head_sha,
+            on_no_baseline=no_baseline.append,
+        ),
+        on_no_baseline=no_baseline.append,
+    )
+    if plan is not None:
+        return plan.decision, plan.rebased_diff
+    return _record_no_baseline(decision, no_baseline, prior), None
+
+
+# Keyed by the planner's reason. ``no_prior_review`` is absent: it is reported
+# only when there is no prior at all, which returns before the lookup.
+_NO_BASELINE_PROSE = {
+    "prior_names_no_head": "the last recorded review names no reviewed head",
+    "prior_reviewed_this_head": "the last recorded review at {head} already covered this head",
+    "anchor_orphaned": ("the review at {head} could not be matched to this branch's history"),
+    "base_moved_past_anchor": (
+        "the base moved past the review at {head}, so diffing from it would review "
+        "what the base brought in"
+    ),
+    "anchor_is_head_unproven": (
+        "the review at {head} could not be proved to carry this head's content"
+    ),
+    "prior_reached_no_verdict": "the last recorded review at {head} reached no verdict",
+}
+
+
+def _record_no_baseline(
+    decision: ReviewDecisionRecord,
+    reasons: list[str],
+    prior: run_artifact.LedgerEntry | None,
+) -> ReviewDecisionRecord:
+    """Say why this pass rediscovered the whole diff instead of converging."""
+
+    if not reasons or decision.mode == "no_review":
+        # Nothing was reviewed because nothing changed. That decision owns its
+        # own reason, and no baseline would have altered it.
+        return decision
+    reason = reasons[0]
+    decision.no_baseline_reason = reason
+    if prior is None:
+        return decision
+    decision.rejected_prior = local_packet.RejectedPrior(
+        run_id=prior.run_id,
+        head_sha=prior.head_sha,
+        verdict=prior.verdict,
+        completed_at=prior.completed_at,
+    )
+    # The classifier decided `first` without knowing a prior existed, so its
+    # prose says none was found while the record beside it names one. Both the
+    # run report and the prompt header read this line.
+    decision.reason = _NO_BASELINE_PROSE[reason].format(head=(prior.head_sha or "unknown")[:12])
+    return decision
+
+
+def _write_branch_local_packet(
+    *,
+    repo: str,
+    branch: str,
+    target_id: str,
+    base_sha: str,
+    head_sha: str,
+    reviewed_tree: str,
+    force_full: bool,
+    output_dir: Path,
+) -> local_packet.PacketManifest:
+    owner, name = _repo_parts(repo, repo_owner="", repo_name="")
+    prior = (
+        None
+        if force_full or branch == "(explicit-shas)"
+        else run_artifact.latest_artifact_for_target(
+            exclude_tree=reviewed_tree,
+            branch=branch,
+        )
+    )
+    no_baseline: list[str] = []
+    plan = planning.plan_local_review_from_artifact(
+        artifact=prior,
+        reviewed_oid=reviewed_tree,
+        diff_loader=lambda anchor, reviewed: _load_local_diff(
+            anchor,
+            reviewed,
+            # Commits are the branch's own, so they come from the checkout's
+            # head rather than from the diff endpoints: a tree has no history,
+            # and the anchor on a convergence pass is the tree a prior pass
+            # read. What that pass had not seen starts at the head it was taken
+            # on.
+            head_sha=head_sha,
+            commits_from=(prior.head_sha or base_sha) if prior else base_sha,
+        ),
+        routing_loader=lambda _anchor: _local_convergence_routing(
+            base_sha=base_sha, branch_base=base_sha, reviewed=reviewed_tree
+        ),
+        prior_bot_inline_comments=0,
+        prior_bot_pr_comments=0,
+        latest_bot_activity=prior.completed_at if prior else None,
+        anchor_resolver=lambda candidate: _resolve_local_anchor(
+            candidate=candidate,
+            prior=prior,
+            base_sha=base_sha,
+            head_sha=head_sha,
+            reviewed_oid=reviewed_tree,
+            on_no_baseline=no_baseline.append,
+        ),
+        on_no_baseline=no_baseline.append,
+    )
+    if plan is not None:
+        review_base_sha = plan.review_base_sha
+        decision = plan.decision
+    else:
+        review_base_sha = base_sha
+        files = _local_changed_files(base_sha=base_sha, reviewed_tree=reviewed_tree)
+        commits = _local_commits_since(base_sha=base_sha, head_sha=head_sha)
+        if not files and not commits:
+            decision = ReviewDecisionRecord.from_decision(
+                ReviewDecision(
+                    mode="no_review",
+                    reason=f"branch `{branch}` has no changes from base {base_sha[:12]}",
+                    specialists=(),
+                    prior_bot_inline_comments=0,
+                    prior_bot_pr_comments=0,
+                    latest_bot_verdict=None,
+                    latest_bot_activity=None,
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    files=(),
+                    commits_since_review=(),
+                )
+            )
+        else:
+            decision = ReviewDecisionRecord.from_decision(
+                classify_review(
+                    prior_bot_inline_comments=0,
+                    prior_bot_pr_comments=0,
+                    latest_bot_activity=None,
+                    base_sha=None,
+                    head_sha=reviewed_tree,
+                    files=files,
+                    commits_since_review=commits,
+                    force_full=force_full,
+                    routing=_local_convergence_routing(
+                        base_sha=base_sha, branch_base=base_sha, reviewed=reviewed_tree
+                    ),
+                )
+            )
+            decision.base_sha = base_sha
+        decision = _record_no_baseline(decision, no_baseline, prior)
+
+    context = _context_payload(
+        repo=repo,
+        repo_owner=owner,
+        repo_name=name,
+        pr_number=None,
+        head_sha=head_sha,
+        decision=decision,
+        target_id=target_id,
+        target_type="branch",
+        branch=branch,
+        base_sha=review_base_sha,
+        branch_base_sha=base_sha,
+        review_tree_sha=reviewed_tree,
+    )
+    payload: local_packet.PrPayload | None = None
+    if decision.mode in {"first", "escalated"}:
+        diff = plan.rebased_diff if plan else None
+        if diff is None:
+            diff = _git_output(
+                ["diff", "--no-ext-diff", "--no-color", review_base_sha, reviewed_tree]
+            )
+        payload = local_packet.PrPayload(
+            pr=follow_up.PrSummary(
+                title=f"Local branch review: {branch}",
+                # A local branch has no pull-request body, and this field is
+                # what both the specialist and triage prompts render as
+                # REVIEW DESCRIPTION. Without the commit messages a reviewer
+                # cannot tell a deliberate deletion from an accidental one.
+                # Staged work has no commit, so a first pass on it renders the
+                # endpoints alone and the diff carries the whole account.
+                body=_git_output(["log", "--reverse", "--format=%B", f"{base_sha}..{head_sha}"])
+                or f"Base: {review_base_sha}\nTree: {reviewed_tree}",
+                baseRefName=review_base_sha,
+                headRefName=branch,
+                baseRefOid=review_base_sha,
+                headRefOid=reviewed_tree,
+            ),
+            pr_number=None,
+            head_sha=head_sha,
+            diff=diff,
+        )
+    return local_packet.write_packet(
+        context=context,
+        decision=decision,
+        pr_payload=payload,
+        output_dir=output_dir,
+    )
+
+
+def _load_local_diff(
+    base_sha: str,
+    reviewed_tree: str,
+    *,
+    head_sha: str,
+    commits_from: str,
+) -> tuple[tuple[ReviewChangedFile, ...], tuple[ReviewCommit, ...]]:
+    if base_sha == reviewed_tree:
+        # An anchor equal to what is being reviewed: nothing differs, and
+        # commits carrying content already read are not a change to read.
+        return (), ()
+    return (
+        _local_changed_files(base_sha=base_sha, reviewed_tree=reviewed_tree),
+        _local_commits_since(base_sha=commits_from, head_sha=head_sha),
+    )
+
+
+def _resolve_local_anchor(
+    *,
+    candidate: str,
+    prior: run_artifact.LedgerEntry | None,
+    base_sha: str,
+    head_sha: str,
+    reviewed_oid: str,
+    on_no_baseline: planning.NoBaselineReporter,
+) -> classify.ReviewAnchor | planning.RebasedReview | None:
+    """Resolve the anchor for a local review, in whatever this pass reviews.
+
+    A pass that recorded a tree is answered in trees. One is sound to diff
+    against exactly when it was read against the base this pass reads: both are
+    whole trees, so their difference is everything that changed since that
+    review and nothing else. Once the base has moved, that difference also
+    carries whatever the base branch landed, which is not this branch's work.
+    Compare the branch's patches per file when both branch bases are known.
+
+    :code:`in_history` is false for a tree anchor because no tree is a commit
+    here. That withholds commit-message suppression in
+    :func:`review_workflow.classify.classify_local_convergence`, which is right
+    for a stronger reason than an amend's: staged work has no commit at all, so
+    no message describes it.
+
+    A commit replay can recover the old base for a commit-only entry. File
+    reuse still requires matching the patch and reviewed blob.
+    """
+
+    if not candidate:
+        return None
+    prior_tree = (prior.review_tree_sha if prior else None) or ""
+    prior_base = (prior.branch_base_sha if prior else None) or ""
+    if candidate == prior_tree:
+        if prior_base == base_sha:
+            return classify.ReviewAnchor(
+                sha=candidate, in_history=False, established_by_replay=False
+            )
+        rebased = _rebased_review(prior_base, candidate, base_sha, reviewed_oid)
+        if rebased is None:
+            on_no_baseline("base_moved_past_anchor")
+        return rebased
+
+    anchor = classify.resolve_review_anchor(
+        candidate,
+        _local_commits_since(base_sha=base_sha, head_sha=head_sha),
+        allow_orphaned_anchor=True,
+    )
+    if prior_base and prior_base != base_sha and (anchor is None or anchor.established_by_replay):
+        return _rebased_review(prior_base, candidate, base_sha, reviewed_oid)
+    if anchor is not None and anchor.established_by_replay:
+        # Older commit-only packets need a unique old branch base even when
+        # replay succeeds, because replay does not attest to the new blobs.
+        old_bases = _git_output(["merge-base", "--all", candidate, base_sha]).splitlines()
+        if len(old_bases) != 1:
+            return None
+        return _rebased_review(old_bases[0], candidate, base_sha, reviewed_oid)
+    if anchor is not None and anchor.in_history and _is_orphaned_base(base_sha, anchor.sha):
+        # Main merged into the branch: the reviewed head is still in history.
+        rebased = _rebased_review(prior_base, candidate, base_sha, reviewed_oid)
+        if rebased is None:
+            on_no_baseline("base_moved_past_anchor")
+        return rebased
+    return anchor
+
+
+def _rebased_review(
+    old_base: str, old_tree: str, base: str, tree: str
+) -> planning.RebasedReview | None:
+    if not old_base:
+        return None
+    changed: list[ReviewChangedFile] = []
+    patches: list[str] = []
+    unchanged: set[str] = set()
+    try:
+        follow_up.run_git(["merge-base", "--is-ancestor", old_base, base])
+        old_paths, paths = [
+            set(
+                follow_up.run_git(
+                    [
+                        "diff",
+                        "--name-only",
+                        "-z",
+                        "--no-renames",
+                        "--ignore-submodules=none",
+                        before,
+                        after,
+                    ]
+                ).split("\0")[:-1]
+            )
+            for before, after in ((old_base, old_tree), (base, tree))
+        ]
+        old_files = _local_changed_files(base_sha=old_base, reviewed_tree=old_tree)
+        files = _local_changed_files(base_sha=base, reviewed_tree=tree)
+        old_status = {file.filename: file.status for file in old_files}
+        status = {file.filename: file.status for file in files}
+        if status.keys() != paths or old_status.keys() != old_paths:
+            return None
+        shared_paths = old_paths & paths
+        old_blobs = _reviewed_blobs(old_tree, shared_paths)
+        blobs = _reviewed_blobs(tree, shared_paths)
+        for file in files:
+            path = file.filename
+            patch = _review_file_patch(base, tree, path)
+            if (
+                old_status.get(path) == file.status
+                and path in blobs
+                and old_blobs.get(path) == blobs[path]
+                and _patch_identity(_review_file_patch(old_base, old_tree, path))
+                == _patch_identity(patch)
+            ):
+                unchanged.add(path)
+            else:
+                changed.append(file)
+                patches.append(patch.decode())
+    except (subprocess.CalledProcessError, OSError, RuntimeError, ValueError):
+        return None
+    if not unchanged:
+        return None
+    return planning.RebasedReview(
+        base_sha=base, files=tuple(changed), diff="".join(patches), unchanged=frozenset(unchanged)
+    )
+
+
+def _reviewed_blobs(tree: str, paths: set[str]) -> dict[str, tuple[str, str]]:
+    entries = follow_up.run_git(["ls-tree", "-r", "-z", "--full-tree", tree])
+    blobs: dict[str, tuple[str, str]] = {}
+    for entry in entries.split("\0")[:-1]:
+        metadata, path = entry.split("\t", 1)
+        mode, kind, oid = metadata.split()
+        if kind == "blob" and path in paths:
+            blobs[path] = (mode, oid)
+    return blobs
+
+
+def _review_file_patch(base: str, tree: str, path: str) -> bytes:
+    return subprocess.check_output(
+        [
+            "git",
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--full-index",
+            "--no-renames",
+            "--ignore-submodules=none",
+            "--submodule=short",
+            base,
+            tree,
+            "--",
+            f":(top,literal){path}",
+        ],
+        stderr=subprocess.PIPE,
+        env=clean_git_env(),
+    )
+
+
+def _patch_identity(patch: bytes) -> tuple[bytes, tuple[bytes, ...]]:
+    result = subprocess.check_output(
+        ["git", "patch-id", "--verbatim"],
+        input=patch,
+        stderr=subprocess.PIPE,
+        env=clean_git_env(),
+    )
+    ids = result.splitlines()
+    if len(ids) != 1:
+        raise ValueError("Expected a patch ID for exactly one file")
+    # Patch IDs ignore hunk offsets, including a move to identical context.
+    offsets = tuple(
+        line.split(b" @@", 1)[0] for line in patch.split(b"\n") if line.startswith(b"@@ ")
+    )
+    return ids[0].split()[0], offsets
+
+
+def _is_orphaned_base(base_sha: str, head_sha: str) -> bool:
+    """Whether git says the base is definitively not an ancestor of the head.
+
+    :code:`merge-base --is-ancestor` exits 1 for that answer and above 1 for a
+    question it could not answer — an unreadable object, no repository. Only
+    the definitive answer changes the comparison; anything else keeps the
+    symmetric diff every caller has always got, because switching on a failed
+    query would silently re-scope a review.
+    """
+
+    try:
+        follow_up.run_git(["merge-base", "--is-ancestor", base_sha, head_sha])
+    except subprocess.CalledProcessError as error:
+        return error.returncode == 1
+    except (RuntimeError, OSError):
+        return False
+    return False
+
+
+def _local_changed_files(*, base_sha: str, reviewed_tree: str) -> tuple[ReviewChangedFile, ...]:
+    """What differs between the base and the reviewed tree.
+
+    Two endpoints, not a range: a tree has no history for a range to walk. The
+    base is already the merge base this branch grew from, so comparing the two
+    directly reports the branch's own work and nothing the base branch landed
+    meanwhile.
+    """
+
+    numstat = _git_output(["diff", "--numstat", "--find-renames", base_sha, reviewed_tree])
+    statuses = _git_output(["diff", "--name-status", "--find-renames", base_sha, reviewed_tree])
+    status_lines = statuses.splitlines()
+    status_filenames = {parts[-1] for line in status_lines if len(parts := line.split("\t")) >= 2}
+    line_counts: dict[str, tuple[int, int]] = {}
+    for line in numstat.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 3:
+            continue
+        filename = _numstat_filename(parts[-1], known_filenames=status_filenames)
+        line_counts[filename] = (_int_stat(parts[0]), _int_stat(parts[1]))
+
+    files: list[ReviewChangedFile] = []
+    seen: set[str] = set()
+    for line in status_lines:
+        parts = line.split("\t")
+        if len(parts) < 2:
+            continue
+        raw_status = parts[0]
+        filename = parts[-1]
+        additions, deletions = line_counts.get(filename, (0, 0))
+        files.append(
+            ReviewChangedFile(
+                filename=filename,
+                status=_github_file_status(raw_status),
+                additions=additions,
+                deletions=deletions,
+            )
+        )
+        seen.add(filename)
+
+    for filename, (additions, deletions) in line_counts.items():
+        if filename in seen:
+            continue
+        files.append(
+            ReviewChangedFile(
+                filename=filename,
+                status="modified",
+                additions=additions,
+                deletions=deletions,
+            )
+        )
+    return tuple(files)
+
+
+def _local_commits_since(*, base_sha: str, head_sha: str) -> tuple[ReviewCommit, ...]:
+    """The commits this branch added since the base, oldest first.
+
+    The order is the contract, not a presentation choice. The replay walks a
+    series against its counterpart by position and reads the last entry as the
+    tip, and the pull-request classifier finds its base by scanning forward.
+    Both are oldest-first, which is what the GitHub API hands them; :code:`git
+    log` defaults to newest-first, so this asks for the other one.
+    """
+
+    output = _git_output(
+        ["log", "--reverse", "--format=%H%x00%s%x00%cI", f"{base_sha}..{head_sha}"],
+    )
+    commits: list[ReviewCommit] = []
+    for line in output.splitlines():
+        parts = line.split("\x00")
+        if len(parts) != 3:
+            continue
+        commits.append(ReviewCommit(oid=parts[0], message=parts[1], committed_at=parts[2]))
+    return tuple(commits)
+
+
+def _local_convergence_routing(
+    *, base_sha: str, branch_base: str | None, reviewed: str
+) -> LocalConvergenceRouting:
+    # Use the reviewed base policy for convergence so a follow-up commit cannot
+    # relax its own routing. If the base predates the config file, _git_output
+    # returns an empty string and we fall back to package defaults.
+    config = _git_output(["show", f"{base_sha}:.review-workflow.toml"])
+    routing = (
+        parse_local_convergence_routing(config) if config.strip() else LocalConvergenceRouting()
+    )
+    # No branch base means no main commit to read tags from, so the full set.
+    if branch_base is None:
+        return routing
+    return governance.light_routing(routing, branch_base=branch_base, reviewed=reviewed)
+
+
+def _git_output(args: list[str]) -> str:
+    try:
+        return follow_up.run_git(args)
+    except (RuntimeError, subprocess.CalledProcessError):
+        return ""
+
+
+def _note_driver_quota(driver: str, log_paths: tuple[Path, ...]) -> None:
+    """Mark :code:`driver` out of commission if its own output says it is out of quota.
+
+    Reads each log whole. The provider's line lands after unrelated startup
+    noise, so the excerpt that reaches an error message routinely misses it —
+    which is how quota exhaustion came to be diagnosed as a concurrency bug.
+    """
+
+    for path in log_paths:
+        try:
+            text = path.read_text()
+        except OSError:
+            continue
+        block = driver_quota.detect(driver, text)
+        if block is None:
+            continue
+        driver_quota.record(block, state_dir=driver_quota.state_dir())
+        click.echo(f"[{driver}] out of provider quota until {block.reset_at}", err=True)
+        return
+
+
+def _echo_driver_quota_block(block: driver_quota.QuotaBlock) -> None:
+    click.echo(driver_quota.describe(block), err=True)
+    path = driver_quota.state_path(block.driver, state_dir=driver_quota.state_dir())
+    click.echo(f"To lift this mark early (the provider reset sooner): rm {path}", err=True)
+
+
+def _acquire_local_packet(
+    *,
+    repo: str,
+    target: ReviewTarget,
+    head_sha: str,
+    reviewed_tree: str,
+    event_action: str,
+    force_full: bool,
+    packet_dir: Path,
+    driver_is_blocked: bool,
+) -> local_packet.PacketManifest:
+    """Build the review packet, or reuse the one already sitting there.
+
+    Reuse only matters while the driver is blocked, and then it matters a lot:
+    the standard invocation writes to a fixed :code:`./.review/run`, and
+    :func:`~review_workflow.local_packet.write_packet` opens by removing
+    :code:`results/`. A second run between the handoff and :code:`local finalize`
+    would silently delete every hand-written result and reprint the same
+    recipe. A packet for a DIFFERENT tree is never reused — rebuilding is what
+    clears results belonging to code nobody is reviewing any more.
+    """
+
+    reusable = (
+        _packet_already_built_for(packet_dir, reviewed_tree=reviewed_tree)
+        if driver_is_blocked
+        else None
+    )
+    if reusable is not None:
+        click.echo(
+            f"Reusing the packet already built for tree {reviewed_tree[:12]} in "
+            f"{packet_dir} — any results written there are untouched."
+        )
+        manifest = reusable
+    elif isinstance(target, BranchTarget):
+        manifest = _write_branch_local_packet(
+            repo=repo,
+            branch=target.branch,
+            target_id=target.target_id,
+            base_sha=target.base_sha,
+            head_sha=head_sha,
+            reviewed_tree=reviewed_tree,
+            force_full=force_full,
+            output_dir=packet_dir,
+        )
+    else:
+        manifest = _write_local_packet(
+            repo=repo,
+            pr_number=target.pr_number,
+            head_sha=head_sha,
+            reviewed_tree=reviewed_tree,
+            base_ref=target.base_ref,
+            event_action=event_action,
+            force_full=force_full,
+            output_dir=packet_dir,
+        )
+    reason = manifest.reason.strip()
+    click.echo(
+        f"Built local review for {_review_target_label(repo, target)} "
+        f"at tree {reviewed_tree[:12]} in {packet_dir} "
+        f"({manifest.kind}, {manifest.mode}){f' — {reason}' if reason else ''}."
+    )
+    _record_latest_local_review_dir(packet_dir)
+    return manifest
+
+
+def _packet_already_built_for(
+    packet_dir: Path, *, reviewed_tree: str
+) -> local_packet.PacketManifest | None:
+    """The packet sitting at :code:`packet_dir` for this tree, or :data:`None`.
+
+    Only ever used to AVOID rebuilding. A packet for a different tree is not
+    reusable and must be rebuilt, which is what clears results belonging to
+    code nobody is reviewing any more.
+    """
+
+    try:
+        manifest = local_packet.PacketManifest.model_validate_json(
+            (packet_dir / "manifest.json").read_text()
+        )
+    except (OSError, ValueError):
+        return None
+    if (manifest.review_tree_sha or "") != reviewed_tree:
+        return None
+    return manifest
+
+
+def _hand_off_to_in_session_review(
+    *,
+    block: driver_quota.QuotaBlock,
+    manifest: local_packet.PacketManifest,
+    packet_dir: Path,
+    detail: str | None = None,
+) -> NoReturn:
+    """Give the built packet to the session that is already running, and stop.
+
+    A shell-out driver with no quota cannot review, but nothing about the
+    PACKET needed it — routing, prompts, and the diff are all computed
+    locally. Throwing that away to report a failure wastes the expensive half
+    of the run and leaves the review undone until the provider resets.
+
+    So the run ends by naming the manual path: the reviewers this packet still
+    expects, the result contract it carries, and a finalize call that writes
+    the same artifacts a driver run would have. Model execution stays in the
+    session that invoked this, which is already paid for, so the fallback
+    costs no additional provider spend. The other shell-out driver is
+    deliberately not offered — it bills per call.
+
+    On CI there is no such session to hand to, so that context gets the
+    guidance that is true there instead: the packet is unreachable once the
+    runner is gone, and the lane simply has no verdict.
+    """
+
+    _echo_driver_quota_block(block)
+    click.echo("", err=True)
+    if manifest.review_origin != "ci":
+        # The driver stamped two lines earlier never reviewed this packet, and
+        # the attribution rides into local-validation.json, the run ledger, and
+        # the summary's "Final pass" line. Whoever picks the packet up is who
+        # reviewed it.
+        manifest.review_driver = "manual"
+        (packet_dir / "manifest.json").write_text(
+            manifest.model_dump_json(indent=2, exclude_unset=True)
+        )
+    if manifest.review_origin == "ci":
+        click.echo(
+            "This lane has no verdict: an in-session review is not available here, and "
+            "the packet goes with the runner. Re-run after the reset, or review locally "
+            "and push, which is what populates the cache this lane reads.",
+            err=True,
+        )
+    else:
+        _echo_in_session_recipe(manifest=manifest, packet_dir=packet_dir)
+    _exit(EXIT_DRIVER_QUOTA_EXHAUSTED, detail=detail)
+
+
+def _echo_in_session_recipe(*, manifest: local_packet.PacketManifest, packet_dir: Path) -> None:
+    """Spell out the manual path over an already-built packet.
+
+    Every pair below comes from :func:`_scripted_review_tasks` — the same
+    resolution the driver run would have used, so the reviewer is pointed at
+    exactly the files :code:`local finalize` will look for, including a follow-up
+    packet's single JSON result. Deriving it a second time here is how the
+    handoff would come to promise a set finalize disagrees with.
+    """
+
+    tasks = _scripted_review_tasks(manifest, packet_dir)
+    contract = manifest.result_contract.strip()
+    click.echo(
+        "The packet is built and needs no driver — review it in this session instead:", err=True
+    )
+    click.echo(
+        f"  1. Read each prompt and write its result to the path beside it ({len(tasks)}):",
+        err=True,
+    )
+    for task in tasks:
+        click.echo(f"       {task.prompt_path}  ->  {task.result_path}", err=True)
+    click.echo(f"     {contract or 'See the packet README for the result contract.'}", err=True)
+    click.echo(
+        "  2. mise exec -- packages/review-workflow/.venv/bin/review-workflow"
+        f" local finalize --packet-dir {packet_dir}",
+        err=True,
+    )
+    click.echo(
+        "     Finalize is what records the round, and it reports any result still "
+        "missing. Skip it and the ledger holds no reviewed head, so the next pass "
+        "reviews the whole diff again instead of converging.",
+        err=True,
+    )
+    click.echo("", err=True)
+    click.echo(
+        "This is the sanctioned `--driver manual` path: it keeps model execution in the "
+        "session that is already running, so it spends nothing extra with the provider. "
+        "A manual packet does not populate the shared cache, so the remote review will "
+        "run fresh rather than hit it.",
+        err=True,
+    )
+
+
+def _recorded_branch_base(base: str, *, head_sha: str) -> str | None:
+    """The merge base to record beside a packet, or :data:`None` if git cannot say.
+
+    What the next pass compares to decide whether what this one read still
+    bounds the branch's own work. A checkout that cannot resolve the ref — no
+    :code:`origin/main`, a detached probe — records nothing, and the pass after
+    it declines the anchor rather than trusting a base it cannot check.
+    """
+
+    try:
+        return _resolve_base_sha(base, head_sha=head_sha)
+    except click.ClickException:
+        return None
+
+
+def _resolve_base_sha(base: str, *, head_sha: str = "HEAD") -> str:
+    """Resolve a base ref to a concrete SHA.
+
+    Accepts already-resolved SHAs (returned as-is) and refs like
+    :code:`origin/main` (resolved against the head being reviewed).
+    """
+    base = base.strip()
+    if not base:
+        raise click.ClickException("--base must be a ref or SHA, got empty string")
+    if len(base) == 40 and all(c in "0123456789abcdef" for c in base.lower()):
+        return base
+    resolved = _git_output(["merge-base", base, head_sha]).strip()
+    if not resolved:
+        raise click.ClickException(f"Could not resolve merge-base for {base} and HEAD.")
+    return resolved
+
+
+def _int_stat(value: str) -> int:
+    try:
+        return int(value)
+    except ValueError:
+        return 0
+
+
+def _numstat_filename(filename: str, *, known_filenames: set[str]) -> str:
+    if filename in known_filenames or "=>" not in filename:
+        return filename
+    if "{" in filename and "}" in filename:
+        prefix, rest = filename.split("{", 1)
+        rename, suffix = rest.split("}", 1)
+        for candidate in _rename_candidates(rename, prefix=prefix, suffix=suffix):
+            if candidate in known_filenames:
+                return candidate
+        return filename
+    for candidate in _rename_candidates(filename):
+        if candidate in known_filenames:
+            return candidate
+    return filename
+
+
+def _rename_candidates(value: str, *, prefix: str = "", suffix: str = "") -> tuple[str, ...]:
+    candidates: list[str] = []
+    start = 0
+    while True:
+        index = value.find("=>", start)
+        if index == -1:
+            break
+        candidates.append(prefix + value[index + 2 :].strip() + suffix)
+        start = index + 2
+    return tuple(candidates)
+
+
+def _github_file_status(raw_status: str) -> str:
+    status_code = raw_status[:1]
+    if status_code == "A":
+        return "added"
+    if status_code == "D":
+        return "removed"
+    if status_code == "R":
+        return "renamed"
+    return "modified"
+
+
+@local.command("summarize")
+@click.option(
+    "--packet-dir",
+    type=click.Path(path_type=Path),
+    required=True,
+    help="Review run directory produced by local packet or scripted local-review.",
+)
+@click.option(
+    "--json-output",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Optional path for the machine-readable summary JSON.",
+)
+@click.option(
+    "--markdown-output",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Optional path for the Markdown summary.",
+)
+@click.option(
+    "--format",
+    "output_format",
+    type=click.Choice(["markdown", "json"]),
+    default="markdown",
+)
+def local_summarize_command(
+    *,
+    packet_dir: Path,
+    json_output: Path | None,
+    markdown_output: Path | None,
+    output_format: str,
+) -> None:
+    """Summarize local reviewer result files for a packet."""
+
+    summary = local_summary.write_summary(
+        packet_dir=packet_dir,
+        json_output=json_output,
+        markdown_output=markdown_output,
+    )
+    if output_format == "json":
+        click.echo(summary.model_dump_json(indent=2, exclude_unset=True))
+    else:
+        click.echo(str(summary.markdown).rstrip())
+
+
+@local.command("finalize")
+@click.option(
+    "--packet-dir",
+    type=click.Path(path_type=Path),
+    required=True,
+    help="Review run directory produced by local packet or scripted local-review.",
+)
+@click.option(
+    "--validation-json",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Validation JSON path. Defaults to <packet-dir>/local-validation.json.",
+)
+@click.option(
+    "--json-output",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Summary JSON path. Defaults to <packet-dir>/local-summary.json.",
+)
+@click.option(
+    "--markdown-output",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Markdown summary path. Defaults to <packet-dir>/local-summary.md.",
+)
+@click.option(
+    "--format",
+    "output_format",
+    type=click.Choice(["markdown", "json"]),
+    default="markdown",
+)
+@click.option(
+    "--dismiss-finding",
+    "dismiss_finding",
+    multiple=True,
+    callback=lambda _ctx, _param, value: _parse_dismissal_options(value),
+    help="Dismiss a current packet finding as finding-id:rationale. May be repeated.",
+)
+def local_finalize_command(
+    *,
+    packet_dir: Path,
+    validation_json: Path | None,
+    json_output: Path | None,
+    markdown_output: Path | None,
+    output_format: str,
+    dismiss_finding: tuple[local_validate.Dismissal, ...],
+) -> None:
+    """Validate, summarize, and record a complete local review attempt.
+
+    The output paths default into the packet rather than to :data:`None`. Left
+    unset they wrote nothing at all, so the flagless form this repository
+    documents — and every manual review that followed it — produced a verdict
+    on stdout and no :code:`local-summary.md`, which is the file the playbooks
+    then send the reader to open.
+    """
+
+    validation_json = validation_json or packet_dir / "local-validation.json"
+    result = _finalize_local_review(
+        packet_dir=packet_dir,
+        validation_json=validation_json,
+        json_output=json_output,
+        markdown_output=markdown_output,
+        dismissals=dismiss_finding,
+    )
+    if result.summary is None:
+        click.echo(result.report.model_dump_json(indent=2, exclude_unset=True))
+    elif output_format == "json":
+        click.echo(result.summary.model_dump_json(indent=2, exclude_unset=True))
+    else:
+        click.echo(result.summary.markdown.rstrip())
+    if result.exit_code:
+        _exit(result.exit_code, detail=_validation_pointer(validation_json))
+
+
+@dataclass(frozen=True)
+class PrTarget:
+    """A local review of a pull request's pushed head."""
+
+    pr_number: int
+    head_sha: str
+    base_ref: str
+
+
+@dataclass(frozen=True)
+class BranchTarget:
+    """A local review of a branch with no open pull request."""
+
+    branch: str
+    target_id: str
+    base_sha: str
+
+
+ReviewTarget = PrTarget | BranchTarget
+
+
+@dataclass(frozen=True)
+class ReviewTask:
+    """One reviewer subprocess to run: its prompt, where it answers, and the answer's schema."""
+
+    name: str
+    prompt_path: Path
+    result_path: Path
+    schema: str
+
+
+@dataclass(frozen=True)
+class ReviewerOutcome:
+    """How one reviewer subprocess ended."""
+
+    name: str
+    exit_code: int
+    result_path: Path
+
+
+@dataclass(frozen=True)
+class FinalizeResult:
+    """A finalized packet: its validation report, its summary when it has evidence, and the exit."""
+
+    report: local_validate.ValidationReport
+    summary: local_summary.LocalSummary | None
+    exit_code: int
+
+
+def _finalize_local_review(
+    *,
+    packet_dir: Path,
+    validation_json: Path | None = None,
+    json_output: Path | None = None,
+    markdown_output: Path | None = None,
+    dismissals: tuple[local_validate.Dismissal, ...] = (),
+) -> FinalizeResult:
+    """Validate a packet and write the artifacts a reader is sent to open.
+
+    Unset output paths resolve into the packet, so the flagless invocation this
+    repository documents writes :code:`local-summary.md` as well as the verdict.
+    """
+
+    validation_json = validation_json or packet_dir / "local-validation.json"
+    json_output = json_output or packet_dir / "local-summary.json"
+    markdown_output = markdown_output or packet_dir / "local-summary.md"
+    decline_failure = local_validate.snapshot_declines(packet_dir)
+    if decline_failure is not None:
+        json_output.unlink(missing_ok=True)
+        markdown_output.unlink(missing_ok=True)
+    report = decline_failure or local_validate.validate_packet(packet_dir, dismissals=dismissals)
+    validation_payload = report.model_dump_json(indent=2, exclude_unset=True)
+    # The packet directory is normally the caller's own; a mistyped
+    # --packet-dir would otherwise crash here on the first write, exiting
+    # outside the documented band instead of reporting the missing manifest
+    # the validation report already describes.
+    validation_json.parent.mkdir(parents=True, exist_ok=True)
+    validation_json.write_text(validation_payload)
+
+    if local_validate.evidence_incomplete(report):
+        # The ledger records EVERY local review attempt, including the ones
+        # that produced no evidence — the ledger is how a broken run is
+        # accounted for at all. It gets no summary, so nothing downstream can
+        # mistake it for a review; the validation report it is built from
+        # carries a null verdict.
+        review_run = run_artifact.write_review_run(
+            packet_dir=packet_dir,
+            summary=report,
+            publication_level=run_artifact.LOCAL_PUBLICATION_LEVEL,
+        )
+        report.review_run = review_run
+        _publish_review_run(review_run)
+        return FinalizeResult(report=report, summary=None, exit_code=EXIT_EVIDENCE_INCOMPLETE)
+
+    summary = local_summary.write_summary(
+        packet_dir=packet_dir,
+        json_output=json_output,
+        markdown_output=markdown_output,
+        dismissals=dismissals,
+    )
+    review_run = summary.review_run
+    assert review_run is not None, "write_summary records the run it summarizes"
+    _publish_review_run(review_run)
+    # Findings are not a failure: the review ran. ``summary.valid`` (the
+    # verdict) is carried by the packet alone — see the exit code contract.
+    return FinalizeResult(report=report, summary=summary, exit_code=EXIT_SUCCESS)
+
+
+def _publish_review_run(
+    artifact: run_artifact.ReviewRun | run_artifact.DeclineRecord,
+    *,
+    prefix: str = "review-runs",
+    name: str | None = None,
+) -> None:
+    """Send one local record to the run-report sink; a pass restored from cache never reaches here.
+
+    Never in CI: there the checkout is a pull request's head, and the uploader
+    would be its code running with the job's credentials. A local pass already
+    runs its own checkout's review code.
+    """
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        return
+    uploader = _review_run_uploader()
+    if uploader is not None:
+        run_artifact.publish_review_run(artifact, uploader=uploader, prefix=prefix, name=name)
+
+
+def _review_run_uploader() -> Path | None:
+    root = _git_output(["rev-parse", "--show-toplevel"]).strip()
+    uploader = Path(root) / "scripts" / "upload-moon-run-report.sh"
+    return uploader if root and uploader.is_file() else None
+
+
+def _validation_pointer(validation_json: Path | None) -> str | None:
+    return None if validation_json is None else f"See {validation_json}"
+
+
+def _parse_dismissal_options(values: tuple[str, ...]) -> tuple[local_validate.Dismissal, ...]:
+    dismissals: list[local_validate.Dismissal] = []
+    for raw_value in values:
+        if not raw_value.strip():
+            raise click.BadParameter("must use finding-id:rationale")
+        dismissals.append(local_validate.RawDismissal(raw=raw_value.strip()))
+    return tuple(dismissals)
+
+
+@local.command("decline")
+@click.option(
+    "--packet-dir",
+    type=click.Path(path_type=Path),
+    required=True,
+    help="Finalized review run directory whose finding is being answered.",
+)
+@click.option("--finding", "finding_id", required=True, help="Finding id from the packet summary.")
+@click.option("--reason", required=True, help="Why this finding is not being acted on.")
+def local_decline_command(*, packet_dir: Path, finding_id: str, reason: str) -> None:
+    """Record why a finding was not acted on, for the next convergence round.
+
+    The packet and its verdict are updated only when it is finalized again.
+    """
+
+    try:
+        artifact = run_artifact.ReviewRun.model_validate_json(
+            (packet_dir / run_artifact.PACKET_ARTIFACT_NAME).read_text()
+        )
+    except (OSError, ValidationError):
+        artifact = None
+    ledger_path = artifact.ledger_artifact_path if artifact is not None else None
+    if artifact is None or not ledger_path:
+        _exit(
+            EXIT_COMMAND_FAILED,
+            detail=(
+                f"{packet_dir} holds no finalized run to answer. "
+                "Run `review-workflow local finalize` first."
+            ),
+        )
+    if not reason.strip():
+        _exit(EXIT_USAGE_ERROR, detail="--reason must not be empty.")
+    findings = artifact.findings
+    finding = next((item for item in findings if item.id == finding_id), None)
+    if finding is None:
+        known = ", ".join(sorted(item.id for item in findings)) or "none"
+        _exit(
+            EXIT_USAGE_ERROR,
+            detail=f"No finding `{finding_id}` in this run. Findings: {known}.",
+        )
+    try:
+        recorded = run_artifact.record_disposition(
+            ledger_artifact_path=Path(ledger_path),
+            finding_id=finding_id,
+            reason=reason.strip(),
+            finding=finding,
+        )
+    except FileNotFoundError as missing:
+        _exit(
+            EXIT_COMMAND_FAILED,
+            detail=(
+                f"{missing} is gone, so nothing would read this answer back. "
+                "Re-run the review from the repository root."
+            ),
+        )
+    record = run_artifact.build_decline_record(
+        artifact=artifact,
+        finding_id=finding_id,
+        reason=reason.strip(),
+        finding=finding,
+        dispositions_on_head=len(recorded),
+    )
+    _publish_review_run(
+        record,
+        prefix="review-declines",
+        name=run_artifact.decline_object_name(record),
+    )
+    click.echo(
+        f"Recorded `{finding_id}` as declined for {str(artifact.head_sha)[:12]} "
+        f"({len(recorded)} disposition(s) on this head)."
+    )
+
+
+@local.command("validate")
+@click.option(
+    "--packet-dir",
+    type=click.Path(path_type=Path),
+    required=True,
+    help="Review run directory produced by local packet or scripted local-review.",
+)
+@click.option(
+    "--json-output",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Optional path for the machine-readable validation JSON.",
+)
+def local_validate_command(
+    *,
+    packet_dir: Path,
+    json_output: Path | None,
+) -> None:
+    """Validate local packet/result artifacts before trusting a review verdict."""
+
+    report = local_validate.validate_packet(
+        packet_dir, dismissals=local_summary.packet_dismissals(packet_dir)
+    )
+    payload = report.model_dump_json(indent=2, exclude_unset=True)
+    if json_output is not None:
+        json_output.write_text(payload)
+    click.echo(payload)
+    # ``valid`` tracks the VERDICT (approve), not the evidence. Only a packet
+    # that lost its evidence is a failure here; a complete changes-requested
+    # packet is a review that ran, and exits 0 like any other.
+    if local_validate.evidence_incomplete(report):
+        _exit(EXIT_EVIDENCE_INCOMPLETE, detail=_validation_pointer(json_output))
+
+
+@local.command("post")
+@click.option(
+    "--packet-dir",
+    type=click.Path(path_type=Path),
+    required=True,
+    help="Review run directory produced by local packet or scripted local-review.",
+)
+@click.option(
+    "--pr",
+    "pr_number",
+    type=int,
+    default=None,
+    help=(
+        "PR number to post the review to. Required when the packet is "
+        "PR-agnostic (built via the cacheable moon task); overrides any "
+        "PR identity already in the manifest."
+    ),
+)
+@click.option(
+    "--repo",
+    default=None,
+    help="Repository owner/name override. Defaults to manifest or gh repo view.",
+)
+@click.option(
+    "--head",
+    "head_sha",
+    default=None,
+    help=(
+        "Commit the reviewed tree is published against. Required when the "
+        "packet was produced before that commit existed, which staged work is."
+    ),
+)
+@click.option(
+    "--from-cache/--no-from-cache",
+    "from_cache",
+    default=False,
+    help=(
+        "Mark the posted comment as restored from BuildBuddy cache (adds the "
+        "⚡ cached badge to the header). The workflow detects cache hits by "
+        "parsing moon's stdout and passes this flag automatically."
+    ),
+)
+@click.option(
+    "--cache-hash",
+    "cache_hash",
+    default=None,
+    help="moon cache hash, surfaced in a hidden marker comment for tooling.",
+)
+def local_post_command(
+    *,
+    packet_dir: Path,
+    pr_number: int | None,
+    repo: str | None,
+    head_sha: str | None,
+    from_cache: bool,
+    cache_hash: str | None,
+) -> None:
+    """Post the local packet summary to the PR."""
+
+    try:
+        summary = local_summary.post_summary(
+            packet_dir,
+            pr_number=pr_number,
+            repo=repo,
+            head_sha=head_sha,
+            from_cache=from_cache,
+            cache_hash=cache_hash,
+        )
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(
+        f"Posted local review summary for {summary.repo}#{summary.pr_number} at {summary.head_sha}"
+    )
+
+
+@main.group()
+def scripted() -> None:
+    """Drive local reviews through scripted local reviewer subprocesses."""
+
+
+@scripted.command("local-review")
+@click.option("--repo", default=None, help="Repository owner/name. Defaults to gh repo view.")
+@click.option(
+    "--pr", "pr_number", type=int, default=None, help="PR number. Defaults to gh pr view."
+)
+@click.option(
+    "--tree",
+    "tree_sha_arg",
+    default=None,
+    help=(
+        "Tree SHA to review, which the index must describe. Pair with --base for "
+        "the cacheable review task."
+    ),
+)
+@click.option(
+    "--head",
+    "head_sha_arg",
+    default=None,
+    help=(
+        "Commit the reviewed tree sits on. Provenance, not identity: a review "
+        "reads a diff from a base to a tree. When --pr is also supplied, PR "
+        "review history still informs the mode."
+    ),
+)
+@click.option("--event-action", default="synchronize")
+@click.option("--force-full", is_flag=True)
+@click.option("--base", "base_ref", default="origin/main", show_default=True)
+@click.option(
+    "--output-dir",
+    type=click.Path(path_type=Path),
+    default=None,
+    help=(
+        "Review run directory. Defaults to a fresh "
+        "review-workflow/<repo>/<target>/<worktree>/runs/<run> under the system temp directory."
+    ),
+)
+@click.option(
+    "--codex-bin",
+    default="codex",
+    show_default=True,
+    help="Resolved to the version this package pins unless given as an absolute path.",
+)
+@click.option("--codex-model", default=None, help="Optional model passed to codex exec.")
+@click.option(
+    "--extra-codex-arg",
+    multiple=True,
+    help="Additional argument passed through to each codex exec invocation.",
+)
+@click.option(
+    "--driver",
+    "review_driver",
+    type=click.Choice(["codex", "claude"]),
+    default="codex",
+    show_default=True,
+    help="Scripted reviewer driver to use for model-backed local review execution.",
+)
+@click.option(
+    "--claude-bin",
+    default="claude",
+    show_default=True,
+    help="Resolved to the version this package pins unless given as an absolute path.",
+)
+@click.option("--claude-model", default=None, help="Optional model passed to claude -p.")
+@click.option(
+    "--extra-claude-arg",
+    multiple=True,
+    help="Additional argument passed through before the claude -p prompt argument.",
+)
+@click.option("--sequential", is_flag=True, help="Run reviewers sequentially.")
+@click.option(
+    "--triage/--no-triage",
+    "triage_enabled",
+    default=True,
+    show_default=True,
+    help=(
+        "Before fan-out, run a single triage subprocess to narrow the specialist "
+        "set to those actually implicated by the diff. This is the DEFAULT; pass "
+        "--no-triage to run the full specialist set. Audit lands in "
+        "review-triage.json. On any triage failure the run falls back to the "
+        "unfiltered specialist set."
+    ),
+)
+@click.option(
+    "--json-output",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Optional path for the machine-readable summary JSON.",
+)
+@click.option(
+    "--markdown-output",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Optional path for the Markdown summary.",
+)
+@click.option(
+    "--dismiss-finding",
+    "dismiss_finding",
+    multiple=True,
+    callback=lambda _ctx, _param, value: _parse_dismissal_options(value),
+    help="Dismiss a current packet finding as finding-id:rationale. May be repeated.",
+)
+def scripted_local_review_command(
+    *,
+    repo: str | None,
+    pr_number: int | None,
+    tree_sha_arg: str | None,
+    head_sha_arg: str | None,
+    event_action: str,
+    force_full: bool,
+    base_ref: str,
+    output_dir: Path | None,
+    codex_bin: str,
+    codex_model: str | None,
+    extra_codex_arg: tuple[str, ...],
+    review_driver: str,
+    claude_bin: str,
+    claude_model: str | None,
+    extra_claude_arg: tuple[str, ...],
+    sequential: bool,
+    triage_enabled: bool,
+    json_output: Path | None,
+    markdown_output: Path | None,
+    dismiss_finding: tuple[local_validate.Dismissal, ...],
+) -> None:
+    """Run one local review pass using scripted local reviewers."""
+
+    # A driver already known to be out of quota cannot review. Note it now, so
+    # nothing below pays to rediscover it, but keep going: building the packet
+    # needs no driver, and the packet is what the fallback reviews.
+    quota_block = driver_quota.active_block(review_driver, state_dir=driver_quota.state_dir())
+    resolved_repo = repo or current_repository()
+    reviewed_tree = _reviewed_tree(tree_sha_arg)
+    resolved_pr = pr_number
+    target: ReviewTarget
+    if tree_sha_arg is not None or head_sha_arg is not None:
+        # Cacheable task mode: caller passed explicit --tree/--base. If a PR
+        # number is also available, keep that PR identity so prior review
+        # comments/statuses can drive follow-up/no-op classification.
+        local_head = _git_output(["rev-parse", "HEAD"]).strip()
+        if head_sha_arg is not None and local_head and local_head != head_sha_arg:
+            raise click.ClickException(
+                "Local HEAD does not match --head; refusing to review stale code. "
+                f"local={local_head[:12]} --head={head_sha_arg[:12]}. Check out the "
+                "expected SHA before invoking, or update --head."
+            )
+        head_sha = head_sha_arg or local_head
+        if resolved_pr is not None:
+            remote_head = _pr_head_sha(resolved_repo, resolved_pr)
+            if remote_head != head_sha:
+                raise click.ClickException(
+                    f"PR #{resolved_pr} head is {remote_head[:12]} but --head is "
+                    f"{head_sha[:12]}. Use the PR's current head or omit --pr."
+                )
+            target = PrTarget(pr_number=resolved_pr, head_sha=remote_head, base_ref=base_ref)
+        else:
+            resolved_base_sha = _resolve_base_sha(base_ref)
+            # Key the convergence baseline on the branch (head-independent),
+            # not on the (base, head) pair. The pair is unique per commit, so a
+            # diff-<base>-<head> target_id makes every fix-iteration a fresh
+            # `mode: first` full review — the baseline lookup
+            # (latest_artifact_for_target) never finds the prior review in this
+            # branch's lineage, so convergence (delta-only re-review against
+            # the last reviewed head) can never engage. A detached HEAD with no
+            # PR falls back to the diff-keyed id, so no prior is found and the
+            # review runs full.
+            branch_name = _git_output(["branch", "--show-current"]).strip()
+            if branch_name:
+                target = BranchTarget(
+                    branch=branch_name,
+                    target_id=(
+                        f"branch-{_safe_target_part(branch_name)}"
+                        f"-{_safe_target_part(resolved_base_sha[:12])}"
+                    ),
+                    base_sha=resolved_base_sha,
+                )
+            else:
+                target = BranchTarget(
+                    branch="(explicit-shas)",
+                    target_id=f"diff-{resolved_base_sha[:12]}-{reviewed_tree[:12]}",
+                    base_sha=resolved_base_sha,
+                )
+            resolved_pr = None
+    else:
+        if resolved_pr is None:
+            target = _resolve_branch_review_target(repo=resolved_repo, base_ref=base_ref)
+        else:
+            target = PrTarget(
+                pr_number=resolved_pr,
+                head_sha=_pr_head_sha(resolved_repo, resolved_pr),
+                base_ref=base_ref,
+            )
+        local_head = _git_output(["rev-parse", "HEAD"]).strip()
+        if isinstance(target, PrTarget):
+            remote_head = target.head_sha
+            resolved_pr = target.pr_number
+            if local_head != remote_head:
+                raise click.ClickException(
+                    "Local HEAD does not match the PR head; refusing to review stale remote code. "
+                    f"local={local_head[:12]} pr={remote_head[:12]}. Push the branch as draft first."
+                )
+            head_sha = remote_head
+        else:
+            resolved_pr = None
+            head_sha = local_head
+
+    if resolved_pr is not None:
+        # A pull-request review answers for the pushed head, and the verdict is
+        # published against that commit. Staged work sits on top of it and
+        # nobody else can see it, so reviewing it here would attest to a tree
+        # the pull request does not carry.
+        pushed_tree = _git_output(["rev-parse", f"{head_sha}^{{tree}}"]).strip()
+        if pushed_tree and pushed_tree != reviewed_tree:
+            raise click.ClickException(
+                f"The index does not match the tree of PR #{resolved_pr}'s head "
+                f"{head_sha[:12]}. Commit and push staged work, or review the branch "
+                "without --pr."
+            )
+
+    target_scope = f"pr-{target.pr_number}" if isinstance(target, PrTarget) else target.target_id
+    packet_dir = output_dir or _default_local_review_dir(
+        repo=resolved_repo,
+        target=target_scope,
+        cwd=Path.cwd(),
+        reviewed_oid=reviewed_tree,
+    )
+    manifest = _acquire_local_packet(
+        repo=resolved_repo,
+        target=target,
+        head_sha=head_sha,
+        reviewed_tree=reviewed_tree,
+        event_action=event_action,
+        force_full=force_full,
+        packet_dir=packet_dir,
+        driver_is_blocked=quota_block is not None,
+    )
+    # Neither the quota handoff nor a packet with no reviewers launches a driver.
+    if quota_block is None and manifest.kind != "none":
+        claude_bin, codex_bin = _driver_bins(
+            review_driver, claude_bin=claude_bin, codex_bin=codex_bin
+        )
+    if triage_enabled and quota_block is None:
+        if _record_deterministic_convergence_triage_skip(
+            manifest=manifest,
+            packet_dir=packet_dir,
+        ):
+            click.echo("triage skipped: deterministic single-specialist convergence plan.")
+        else:
+            manifest = _run_triage_step(
+                manifest=manifest,
+                review_driver=review_driver,
+                claude_bin=claude_bin,
+                claude_model=claude_model,
+                extra_claude_args=extra_claude_arg,
+                codex_bin=codex_bin,
+                codex_model=codex_model,
+                extra_codex_args=extra_codex_arg,
+                cwd=Path.cwd(),
+            )
+            # Triage runs one subprocess on the same driver and falls back quietly
+            # on any failure — including the failure that means every reviewer
+            # after it is doomed. Read what it just learned before fanning out.
+            quota_block = driver_quota.active_block(
+                review_driver, state_dir=driver_quota.state_dir()
+            )
+    # Stamp producer provenance into the cached packet so a later CI cache hit
+    # can explain where the review actually ran. Both fields are deliberately
+    # cache-neutral metadata: the driver and execution environment do not
+    # change coverage, but the restored packet should still tell their story.
+    # Triage coverage is an LLM decision made with this driver, and the driver
+    # is intentionally out of the moon cache key (cross-driver reuse), so a
+    # cache hit can serve a packet whose coverage another driver chose.
+    # We don't make coverage deterministic — review is inherently so — we just
+    # record which driver produced the packet, here and in the triage audit.
+    # This runs AFTER triage so triage's own manifest.json rewrite can never
+    # drop the attribution — this is the last write to manifest.json.
+    manifest.review_driver = review_driver
+    manifest.review_origin = "ci" if os.environ.get("GITHUB_ACTIONS") == "true" else "local"
+    (packet_dir / "manifest.json").write_text(
+        manifest.model_dump_json(indent=2, exclude_unset=True)
+    )
+    # A `none` packet has no reviewers to run, so the driver's quota is
+    # irrelevant to it: it validates to approve on its own. Refusing the one
+    # case that provably needs no driver would be the wrong place to stop.
+    if quota_block is not None and manifest.kind != "none":
+        # Triage was skipped or never completed, so the packet still carries
+        # the full routed specialist set — broader coverage than a triaged
+        # run, which is the safe direction to fail in.
+        _hand_off_to_in_session_review(block=quota_block, manifest=manifest, packet_dir=packet_dir)
+    if review_driver == "claude":
+        review_exit = _run_claude_reviewers(
+            manifest=manifest,
+            packet_dir=packet_dir,
+            claude_bin=claude_bin,
+            claude_model=claude_model,
+            extra_claude_args=extra_claude_arg,
+            sequential=sequential,
+            cwd=Path.cwd(),
+        )
+    else:
+        review_exit = _run_codex_reviewers(
+            manifest=manifest,
+            packet_dir=packet_dir,
+            codex_bin=codex_bin,
+            claude_bin=claude_bin,
+            codex_model=codex_model,
+            extra_codex_args=extra_codex_arg,
+            sequential=sequential,
+            cwd=Path.cwd(),
+        )
+    validation_json = packet_dir / "local-validation.json"
+    summary_json = json_output or packet_dir / "local-summary.json"
+    summary_md = markdown_output or packet_dir / "local-summary.md"
+    result = _finalize_local_review(
+        packet_dir=packet_dir,
+        validation_json=validation_json,
+        json_output=summary_json,
+        markdown_output=summary_md,
+        dismissals=dismiss_finding,
+    )
+    summary = result.summary
+    if summary is None:
+        click.echo(result.report.model_dump_json(indent=2, exclude_unset=True))
+    else:
+        click.echo(summary.markdown.rstrip())
+    # A reviewer failure (13) or trust violation (12) is the CAUSE; the
+    # finalizer's evidence-incomplete (11) is only its downstream symptom. Report
+    # the cause, so "the review tooling broke" never reads as "the review has
+    # something to say".
+    exit_code = review_exit or result.exit_code
+    if exit_code:
+        # A driver that ran out of quota mid-fan-out leaves the same wreckage
+        # as broken machinery. It is marked by now, so name the real cause —
+        # and the packet is still on disk, so offer the same fallback.
+        #
+        # Never over a trust violation, though: that exit means a reviewer
+        # edited tracked source, so the packet is exactly what we refuse to
+        # trust. Handing it on would turn "output not trusted" into an
+        # instruction to finalize it. The validation pointer rides along
+        # either way — the partial results and their errors are still there.
+        quota_block = (
+            None
+            if exit_code == EXIT_TRUST_VIOLATION
+            else driver_quota.active_block(review_driver, state_dir=driver_quota.state_dir())
+        )
+        if quota_block is not None:
+            _hand_off_to_in_session_review(
+                block=quota_block,
+                manifest=manifest,
+                packet_dir=packet_dir,
+                detail=_validation_pointer(validation_json),
+            )
+        _exit(exit_code, detail=_validation_pointer(validation_json))
+
+
+@scripted.command("local-follow-up")
+@click.option("--repo", default=None, help="Repository owner/name. Defaults to gh repo view.")
+@click.option("--pr", "pr_number", type=int, required=True)
+@click.option(
+    "--driver",
+    "review_driver",
+    type=click.Choice(["codex", "claude"]),
+    default="codex",
+    show_default=True,
+)
+@click.option(
+    "--claude-bin",
+    default="claude",
+    show_default=True,
+    help="Resolved to the version this package pins unless given as an absolute path.",
+)
+@click.option(
+    "--codex-bin",
+    default="codex",
+    show_default=True,
+    help="Resolved to the version this package pins unless given as an absolute path.",
+)
+@click.option("--codex-model", default=None)
+@click.option("--extra-codex-arg", multiple=True)
+@click.option("--output-dir", type=click.Path(path_type=Path), default=None)
+def scripted_local_follow_up_command(
+    *,
+    repo: str | None,
+    pr_number: int,
+    review_driver: str,
+    claude_bin: str,
+    codex_bin: str,
+    codex_model: str | None,
+    extra_codex_arg: tuple[str, ...],
+    output_dir: Path | None,
+) -> None:
+    """Judge whether committed HEAD, pushed or not, addresses the PR's open review threads.
+
+    The verdict is never written to the review ledger: the next local review
+    would read an approval there as a reviewed diff, and this pass reads threads.
+    """
+
+    resolved_repo = repo or current_repository()
+    owner, name = _repo_parts(resolved_repo, repo_owner="", repo_name="")
+    head_sha = _git_output(["rev-parse", "HEAD"]).strip()
+    pushed_head = _pr_head_sha(resolved_repo, pr_number)
+    follow_up._ensure_commit_available(Path.cwd(), pushed_head)
+    try:
+        follow_up.run_git(["merge-base", "--is-ancestor", pushed_head, head_sha])
+    except subprocess.CalledProcessError as error:
+        if error.returncode != 1:
+            raise
+        raise click.ClickException(
+            f"HEAD {head_sha[:12]} does not build on PR #{pr_number}'s head "
+            f"{pushed_head[:12]}; check out the PR branch before judging its threads."
+        ) from error
+    decision = ReviewDecisionRecord.from_decision(
+        ReviewDecision(
+            mode="follow_up",
+            reason=f"local follow-up of PR #{pr_number} threads since {pushed_head[:12]}",
+            specialists=(),
+            prior_bot_inline_comments=0,
+            prior_bot_pr_comments=0,
+            latest_bot_verdict=None,
+            latest_bot_activity=None,
+            base_sha=pushed_head,
+            head_sha=head_sha,
+            files=(),
+            commits_since_review=(),
+        )
+    )
+    context = _context_payload(
+        repo=resolved_repo,
+        repo_owner=owner,
+        repo_name=name,
+        pr_number=pr_number,
+        head_sha=head_sha,
+        decision=decision,
+        base_sha=pushed_head,
+    )
+    packet_dir = output_dir or _default_local_review_dir(
+        repo=resolved_repo,
+        target=f"pr-{pr_number}-follow-up",
+        cwd=Path.cwd(),
+        reviewed_oid=head_sha,
+    )
+    manifest = local_packet.write_packet(
+        context=context, decision=decision, pr_payload=None, output_dir=packet_dir
+    )
+    click.echo(f"Built local follow-up for PR #{pr_number} at {head_sha[:12]} in {packet_dir}.")
+    quota_block = driver_quota.active_block(review_driver, state_dir=driver_quota.state_dir())
+    if quota_block is not None:
+        # Not the in-session handoff: its recipe ends in `local finalize`,
+        # which writes the ledger this pass must stay out of.
+        _echo_driver_quota_block(quota_block)
+        _exit(EXIT_DRIVER_QUOTA_EXHAUSTED)
+    claude_bin, codex_bin = _driver_bins(review_driver, claude_bin=claude_bin, codex_bin=codex_bin)
+    if review_driver == "claude":
+        review_exit = _run_claude_reviewers(
+            manifest=manifest,
+            packet_dir=packet_dir,
+            claude_bin=claude_bin,
+            claude_model=None,
+            extra_claude_args=(),
+            sequential=True,
+            cwd=Path.cwd(),
+        )
+    else:
+        review_exit = _run_codex_reviewers(
+            manifest=manifest,
+            packet_dir=packet_dir,
+            codex_bin=codex_bin,
+            claude_bin=claude_bin,
+            codex_model=codex_model,
+            extra_codex_args=extra_codex_arg,
+            sequential=True,
+            cwd=Path.cwd(),
+        )
+    summary = local_summary.summarize_packet(packet_dir)
+    (packet_dir / "local-validation.json").write_text(
+        summary.model_dump_json(indent=2, exclude_unset=True)
+    )
+    if review_exit or local_validate.evidence_incomplete(summary):
+        _exit(
+            review_exit or EXIT_EVIDENCE_INCOMPLETE,
+            detail=_validation_pointer(packet_dir / "local-validation.json"),
+        )
+    (packet_dir / "local-summary.md").write_text(str(summary.markdown))
+    click.echo(str(summary.markdown).rstrip())
+
+
+@main.group(hidden=True)
+def codex() -> None:
+    """Deprecated alias for scripted commands."""
+
+
+codex.add_command(scripted_local_review_command, "local-review")
+
+
+def _default_local_review_dir(*, repo: str, target: object, cwd: Path, reviewed_oid: str) -> Path:
+    repo_slug = repo.replace("/", "-")
+    worktree_slug = hashlib.sha256(str(cwd.resolve()).encode()).hexdigest()[:12]
+    target_slug = _safe_target_part(str(target))
+    timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S.%fZ")
+    nonce = uuid.uuid4().hex[:8]
+    run_slug = (
+        f"{timestamp}-{_safe_target_part(reviewed_oid[:12] or 'unknown')}-{os.getpid()}-{nonce}"
+    )
+    return (
+        Path(tempfile.gettempdir())
+        / "review-workflow"
+        / repo_slug
+        / target_slug
+        / worktree_slug
+        / "runs"
+        / run_slug
+    )
+
+
+def _record_latest_local_review_dir(packet_dir: Path) -> None:
+    runs_dir = packet_dir.parent
+    if runs_dir.name != "runs":
+        return
+    scope_dir = runs_dir.parent
+    latest_file = scope_dir / "latest"
+    with suppress(OSError):
+        latest_file.write_text(str(packet_dir) + "\n")
+
+
+def _run_codex_reviewers(
+    *,
+    packet_dir: Path,
+    manifest: local_packet.PacketManifest,
+    codex_bin: str,
+    codex_model: str | None,
+    extra_codex_args: tuple[str, ...],
+    claude_bin: str,
+    sequential: bool,
+    cwd: Path,
+) -> int:
+    kind = manifest.kind
+    tasks = _scripted_review_tasks(manifest, packet_dir)
+    if os.environ.get("HARNESS_AGENT_DRIVER"):
+        # The harness runs only the Codex model it declares; clarity is advisory.
+        tasks = [task for task in tasks if specialist_of(task.name) != CLARITY]
+    if not tasks:
+        click.echo("No Codex reviewer needed for this review.")
+        return 0
+    packet_dir = Path(manifest.output_dir)
+    logs_dir = packet_dir / "codex-logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    claude_logs_dir = packet_dir / "claude-logs"
+    claude_logs_dir.mkdir(parents=True, exist_ok=True)
+    tracked_state_before = _tracked_worktree_state(cwd)
+    click.echo(
+        f"Running {len(tasks)} Codex reviewer(s)"
+        f"{' sequentially' if sequential else ' in parallel'} for {kind} review."
+    )
+    with _reviewer_read_root(manifest, repo=cwd) as read_root:
+
+        def run(task: ReviewTask) -> ReviewerOutcome:
+            if specialist_of(task.name) == CLARITY:
+                return _run_claude_review_task(
+                    task,
+                    claude_bin=claude_bin,
+                    claude_model=CLARITY_MODEL,
+                    extra_claude_args=(),
+                    cwd=cwd,
+                    logs_dir=claude_logs_dir,
+                    read_root=read_root,
+                )
+            return _run_codex_review_task(
+                task,
+                codex_bin=codex_bin,
+                codex_model=codex_model,
+                extra_codex_args=extra_codex_args,
+                cwd=cwd,
+                read_root=read_root,
+                logs_dir=logs_dir,
+                reasoning_effort=CODEX_REVIEW_REASONING_EFFORT,
+            )
+
+        if sequential:
+            results = [run(task) for task in tasks]
+        else:
+            with concurrent.futures.ThreadPoolExecutor(
+                max_workers=min(len(tasks), MAX_PARALLEL_REVIEWERS)
+            ) as executor:
+                results = list(executor.map(run, tasks))
+    failed = [
+        result
+        for result in results
+        if result.exit_code != 0 and specialist_of(result.name) != CLARITY
+    ]
+    for result in results:
+        click.echo(f"{result.name}: exit {result.exit_code} -> {result.result_path}")
+    if _tracked_worktree_state(cwd) != tracked_state_before:
+        click.echo("A Codex reviewer modified tracked source files; refusing to trust this review.")
+        return EXIT_TRUST_VIOLATION
+    return EXIT_SUBPROCESS_FAILURE if failed else 0
+
+
+def _run_claude_reviewers(
+    *,
+    packet_dir: Path,
+    manifest: local_packet.PacketManifest,
+    claude_bin: str,
+    claude_model: str | None,
+    extra_claude_args: tuple[str, ...],
+    sequential: bool,
+    cwd: Path,
+) -> int:
+    kind = manifest.kind
+    tasks = _scripted_review_tasks(manifest, packet_dir)
+    if not tasks:
+        click.echo("No Claude reviewer needed for this review.")
+        return 0
+    packet_dir = Path(manifest.output_dir)
+    logs_dir = packet_dir / "claude-logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    tracked_state_before = _tracked_worktree_state(cwd)
+    click.echo(
+        f"Running {len(tasks)} Claude reviewer(s)"
+        f"{' sequentially' if sequential else ' in parallel'} for {kind} review."
+    )
+    with _reviewer_read_root(manifest, repo=cwd) as tree:
+        read_root = tree if kind == "specialist" else None
+
+        def run(task: ReviewTask) -> ReviewerOutcome:
+            clarity = specialist_of(task.name) == CLARITY
+            return _run_claude_review_task(
+                task,
+                claude_bin=claude_bin,
+                claude_model=CLARITY_MODEL if clarity else claude_model,
+                extra_claude_args=() if clarity else extra_claude_args,
+                cwd=cwd,
+                logs_dir=logs_dir,
+                read_root=read_root,
+            )
+
+        if sequential:
+            results = [run(task) for task in tasks]
+        else:
+            with concurrent.futures.ThreadPoolExecutor(
+                max_workers=min(len(tasks), MAX_PARALLEL_REVIEWERS)
+            ) as executor:
+                results = list(executor.map(run, tasks))
+    failed = [
+        result
+        for result in results
+        if result.exit_code != 0 and specialist_of(result.name) != CLARITY
+    ]
+    for result in results:
+        click.echo(f"{result.name}: exit {result.exit_code} -> {result.result_path}")
+    if _tracked_worktree_state(cwd) != tracked_state_before:
+        click.echo(
+            "A Claude reviewer modified tracked source files; refusing to trust this review."
+        )
+        return EXIT_TRUST_VIOLATION
+    return EXIT_SUBPROCESS_FAILURE if failed else 0
+
+
+@contextlib.contextmanager
+def _reviewer_read_root(manifest: local_packet.PacketManifest, *, repo: Path) -> Iterator[Path]:
+    """A temporary directory holding what a reviewer may read.
+
+    Specialists get the reviewed head's tracked files; every other packet gets
+    an empty directory, because its prompt is complete.
+    """
+    with tempfile.TemporaryDirectory(prefix="review-read-root-") as tree:
+        if manifest.kind == "specialist":
+            # The reviewed tree, not the head: staged work is reviewed on the
+            # commit it will sit on top of, so a read root built from that
+            # commit would show the specialist the files as they were before
+            # the change it is reviewing.
+            _extract_tree(
+                manifest.review_tree_sha or manifest.head_sha,
+                repo=repo,
+                destination=Path(tree),
+            )
+        yield Path(tree)
+
+
+def _extract_tree(revision: str, *, repo: Path, destination: Path) -> None:
+    """Write the tracked files of :code:`revision` to :code:`destination`.
+
+    This directory is everything a Claude specialist can read. The checkout
+    itself also holds :code:`.env*` files, :code:`.git/config` credentials and other
+    ignored state that untrusted PR text could ask the reviewer to quote.
+    """
+    archive = subprocess.Popen(
+        ["git", "archive", revision], cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    )
+    stdout, stderr = archive.communicate()
+    if archive.returncode != 0:
+        raise click.ClickException(
+            f"git archive {revision} failed: {stderr.decode(errors='replace').strip()}"
+        )
+    with tarfile.open(fileobj=io.BytesIO(stdout)) as tar:
+        tar.extractall(destination, filter="data")
+
+
+def _tracked_worktree_state(repo: Path) -> tuple[str, str]:
+    return (
+        _git_output(["-C", str(repo), "diff", "--binary", "--full-index"]),
+        _git_output(["-C", str(repo), "diff", "--cached", "--binary", "--full-index"]),
+    )
+
+
+def _record_deterministic_convergence_triage_skip(
+    *,
+    manifest: local_packet.PacketManifest,
+    packet_dir: Path,
+) -> bool:
+    if (
+        manifest.kind != "specialist"
+        or manifest.mode != "escalated"
+        or manifest.review_intent != "implementation-convergence"
+    ):
+        return False
+    prompt_paths = tuple(
+        path for path in manifest.prompt_paths if path and specialist_of(Path(path).stem) != CLARITY
+    )
+    if len(prompt_paths) != 1:
+        return False
+    specialist = Path(prompt_paths[0]).stem
+    if specialist not in DEFAULT_FULL_SPECIALISTS:
+        return False
+
+    try:
+        text = (packet_dir / "review-decision.json").read_text()
+    except OSError:
+        return False
+    decision = ReviewDecisionRecord.model_validate_json(text)
+    selected = triage_module.candidates(decision)
+    if (
+        decision.mode != "escalated"
+        or decision.review_intent != "implementation-convergence"
+        or selected != (specialist,)
+    ):
+        return False
+
+    reason = (
+        "repository convergence planning selected exactly one valid specialist; "
+        "model triage cannot narrow the set further"
+    )
+    audit = triage_module.TriageAudit(
+        candidates=[specialist],
+        engaged=[specialist],
+        model_invoked=False,
+        reason=reason,
+        reasons={specialist: reason},
+        skipped=[],
+    )
+    (packet_dir / "review-triage.json").write_text(
+        audit.model_dump_json(indent=2, exclude_unset=True)
+    )
+    return True
+
+
+def _run_triage_step(
+    *,
+    manifest: local_packet.PacketManifest,
+    review_driver: str,
+    claude_bin: str,
+    claude_model: str | None,
+    extra_claude_args: tuple[str, ...],
+    codex_bin: str,
+    codex_model: str | None,
+    extra_codex_args: tuple[str, ...],
+    cwd: Path,
+) -> local_packet.PacketManifest:
+    """Run a single triage subprocess and apply the result to :code:`manifest`.
+
+    Returns the manifest the caller should hand to the reviewer dispatcher.
+    On any failure the original manifest is returned so the run falls back
+    to the unfiltered specialist set — triage is a token-saving
+    optimization, not a precondition for review.
+    """
+
+    packet_dir = Path(manifest.output_dir)
+    if manifest.kind != "specialist":
+        click.echo("triage skipped: packet kind is not specialist.")
+        return manifest
+
+    context = local_packet.ReviewContext.model_validate_json(
+        (packet_dir / "review-context.json").read_text()
+    )
+    decision = ReviewDecisionRecord.model_validate_json(
+        (packet_dir / "review-decision.json").read_text()
+    )
+    pr_payload_path = packet_dir / "pr-payload.json"
+    pr_payload: local_packet.PrPayload | None = None
+    if pr_payload_path.exists():
+        pr_payload = local_packet.PrPayload.model_validate_json(pr_payload_path.read_text())
+    candidates = triage_module.candidates(decision)
+    if not candidates:
+        click.echo("triage skipped: no specialist candidates.")
+        return manifest
+
+    # write_packet clears these on every rebuild, so the only stale copies
+    # reachable here belong to an earlier triage over the SAME packet. Clear
+    # them anyway: the "did the subprocess write a result?" check below would
+    # otherwise accept a previous attempt's answer for this run.
+    triage_prompt = packet_dir / "triage-prompt.md"
+    triage_result = packet_dir / "triage-result.json"
+    triage_audit = packet_dir / "review-triage.json"
+    for stale in (triage_result, triage_audit):
+        if stale.exists():
+            stale.unlink()
+    triage_prompt.write_text(
+        triage_module.build_triage_prompt(
+            context=context,
+            pr_payload=pr_payload,
+            candidates=candidates,
+            rules=prompt_module.repository_rules(
+                context.head_sha, pr_payload.diff if pr_payload else ""
+            ),
+        )
+    )
+
+    logs_dir = packet_dir / ("claude-logs" if review_driver == "claude" else "codex-logs")
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    task = ReviewTask(
+        name="triage",
+        prompt_path=triage_prompt,
+        result_path=triage_result,
+        schema=json.dumps(triage_module.TriageAnswer.model_json_schema()),
+    )
+    click.echo(f"Running 1 {review_driver} triage step.")
+    # Snapshot worktree state around the triage subprocess. Triage runs
+    # with the same sandbox as reviewers, so it can edit tracked files;
+    # the reviewer dispatcher's snapshot runs AFTER triage and would
+    # silently baseline any triage edits as expected state.
+    tracked_state_before = _tracked_worktree_state(cwd)
+    if review_driver == "claude":
+        result = _run_claude_review_task(
+            task,
+            claude_bin=claude_bin,
+            claude_model=claude_model,
+            extra_claude_args=extra_claude_args,
+            cwd=cwd,
+            logs_dir=logs_dir,
+        )
+    else:
+        with tempfile.TemporaryDirectory(prefix="review-read-root-") as empty:
+            result = _run_codex_review_task(
+                task,
+                codex_bin=codex_bin,
+                codex_model=codex_model,
+                extra_codex_args=extra_codex_args,
+                cwd=cwd,
+                read_root=Path(empty),
+                logs_dir=logs_dir,
+            )
+    if _tracked_worktree_state(cwd) != tracked_state_before:
+        click.echo(
+            "Triage subprocess modified tracked source files; "
+            "falling back to unfiltered specialist set."
+        )
+        return manifest
+    if result.exit_code != 0:
+        click.echo(
+            f"triage subprocess failed (exit {result.exit_code}); "
+            "falling back to unfiltered specialist set."
+        )
+        return manifest
+    if not triage_result.exists():
+        click.echo(
+            "triage subprocess succeeded but wrote no result file; "
+            "falling back to unfiltered specialist set."
+        )
+        return manifest
+
+    try:
+        parsed = triage_module.parse_triage_result(
+            triage_result.read_text(),
+            expected=candidates,
+        )
+    except triage_module.TriageParseError as exc:
+        click.echo(f"triage response could not be parsed ({exc}); falling back.")
+        return manifest
+
+    updated = triage_module.apply_triage(decision=decision, triage=parsed)
+    audit = updated.triage
+    if audit is None:
+        click.echo("triage produced no audit payload; falling back.")
+        return manifest
+    # Record which driver made this coverage decision. Triage is an LLM call
+    # run with review_driver, and the driver is out of the cache key, so the
+    # engaged/skipped set in this audit is driver-dependent — surface which
+    # driver produced it rather than leaving the choice unattributed.
+    audit.driver = review_driver
+    if not audit.engaged:
+        # An all-skipped triage outcome leaves manifest.prompt_paths
+        # empty, which the specialist-validation step rejects as
+        # `specialist.prompts.empty`. Path-based routing has already
+        # narrowed obvious skips before triage runs, so an empty engaged
+        # set here is more often a triage misfire than a real "diff is
+        # so trivial it needs no review" signal. Fall back loud to the
+        # unfiltered set so review still happens.
+        triage_audit.write_text(audit.model_dump_json(indent=2, exclude_unset=True))
+        click.echo("triage engaged no specialists; falling back to unfiltered specialist set.")
+        return manifest
+
+    triage_audit.write_text(audit.model_dump_json(indent=2, exclude_unset=True))
+    (packet_dir / "review-decision.json").write_text(
+        updated.model_dump_json(indent=2, exclude_unset=True)
+    )
+
+    engaged = set(updated.specialists)
+    engaged_paths = [
+        path for path in manifest.prompt_paths if specialist_of(Path(path).stem) in engaged
+    ]
+    new_manifest = manifest.model_copy(update={"prompt_paths": engaged_paths})
+    (packet_dir / "manifest.json").write_text(
+        new_manifest.model_dump_json(indent=2, exclude_unset=True)
+    )
+    click.echo(f"triage engaged={list(audit.engaged)} skipped={list(audit.skipped)}")
+    return new_manifest
+
+
+def _scripted_review_tasks(
+    manifest: local_packet.PacketManifest, packet_dir: Path
+) -> list[ReviewTask]:
+    """Resolve task paths from the manifest, prepending :code:`packet_dir` when
+    stored paths are relative. Manifests store paths relative to packet_dir
+    so cached outputs survive cross-machine restoration; :code:`packet_dir / abs`
+    returns :code:`abs` so older absolute-path manifests still work."""
+    kind = manifest.kind
+    results_dir = packet_dir / manifest.results_dir
+    prompt_paths = [packet_dir / path for path in manifest.prompt_paths]
+    if kind == "specialist":
+        answer_model = extract_result.specialist_answer_model(manifest.review_intent)
+        schema = json.dumps(answer_model.model_json_schema())
+        return [
+            ReviewTask(
+                name=prompt_path.stem,
+                prompt_path=prompt_path,
+                result_path=results_dir / f"{prompt_path.stem}.json",
+                schema=schema,
+            )
+            for prompt_path in prompt_paths
+        ]
+    if kind == "follow_up" and prompt_paths:
+        return [
+            ReviewTask(
+                name="follow-up",
+                prompt_path=prompt_paths[0],
+                result_path=results_dir / "follow-up.json",
+                schema=json.dumps(follow_up.FollowUpAnswer.model_json_schema()),
+            )
+        ]
+    return []
+
+
+def _discard_stale_task_logs(logs_dir: Path, name: str) -> None:
+    """Drop this task's logs from any earlier pass over the same packet dir.
+
+    :code:`.review/run` is reused run over run, so a previous pass's last-message
+    would otherwise be read as this pass's diagnosis. Both drivers' directories
+    are cleared, not just the active one: the driver is cache-neutral, so the
+    same packet dir legitimately sees a Codex pass followed by a Claude one,
+    and the log reader checks Codex's last-message first. Scoped to the one
+    task, because triage and the reviewers share a directory within a run.
+    """
+
+    packet_dir = logs_dir.parent
+    for driver_logs in ("codex-logs", "claude-logs"):
+        for suffix in ("last-message.md", "stdout.log", "stderr.log"):
+            (packet_dir / driver_logs / f"{name}.{suffix}").unlink(missing_ok=True)
+
+
+def _empty_result_reason(result_path: Path, reason_paths: tuple[Path, ...]) -> str | None:
+    """Why a reviewer that exited 0 still left no usable result, or :data:`None`.
+
+    A driver can refuse the work and exit 0 — a missing vendored binary, a
+    denied sandbox. Left to aggregation that reads as a
+    :code:`changes-requested` verdict over an empty packet, so catch it here,
+    where the driver's own explanation is still at hand.
+    """
+
+    if result_path.exists() and result_path.read_text().strip():
+        return None
+    for path in reason_paths:
+        excerpt = local_validate.reviewer_log_excerpt(path)
+        if excerpt:
+            return excerpt
+    return "reviewer exited 0 but wrote no result and gave no reason"
+
+
+@contextlib.contextmanager
+def _codex_reviewer_home() -> Iterator[Path]:
+    """A Codex home holding only the user's credentials and config.
+
+    Codex prepends the AGENTS.md in its home to every session, and no setting
+    turns that off. That file is one person's working instructions, not the
+    repository's, and can send a reviewer after files its sandbox cannot read.
+    """
+
+    user_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    scratch = tempfile.TemporaryDirectory(prefix="review-codex-home-")
+    home = Path(scratch.name)
+    try:
+        for name in ("auth.json", "config.toml"):
+            if (user_home / name).exists():
+                # Linked, not copied: a token refresh rotates the refresh token,
+                # and a copy would leave the user's own login holding a spent one.
+                (home / name).symlink_to(user_home / name)
+        yield home
+    finally:
+        try:
+            scratch.cleanup()
+        except OSError as exc:
+            with suppress(OSError):
+                click.echo(
+                    f"Warning: could not clean up Codex reviewer home {home}: {exc}", err=True
+                )
+
+
+def _driver_bins(review_driver: str, *, claude_bin: str, codex_bin: str) -> tuple[str, str]:
+    """:code:`claude_bin` and :code:`codex_bin`, with each one this review may launch pinned."""
+
+    if review_driver == "claude":
+        return _pinned_driver_bin(claude_bin), codex_bin
+    # A harness driver runs in Codex's place, so Codex never launches.
+    if os.environ.get("HARNESS_AGENT_DRIVER"):
+        return claude_bin, codex_bin
+    # Clarity runs on Claude under the Codex driver too.
+    return _pinned_driver_bin(claude_bin), _pinned_driver_bin(codex_bin)
+
+
+def _pinned_driver_bin(bin_name: str) -> str:
+    """The absolute path of :code:`bin_name` at this package's pin, unless it is one already."""
+
+    if Path(bin_name).is_absolute():
+        return bin_name
+    package_root = Path(__file__).resolve().parents[2]
+    if (package_root / "mise.toml").is_file():
+        # Asked here, in the checkout that trusts the pin: on PATH, a mise shim
+        # would resolve in the reviewer's read root, whose config mise refuses.
+        command = ["mise", "-C", str(package_root), "which", bin_name]
+        try:
+            return subprocess.run(
+                command, check=True, capture_output=True, text=True
+            ).stdout.strip()
+        except (OSError, subprocess.CalledProcessError) as exc:
+            detail = getattr(exc, "stderr", None) or exc
+            raise click.ClickException(f"`{shlex.join(command)}` failed: {detail}") from exc
+
+    # Wheel installs (for example via uvx) ship no mise.toml beside the package;
+    # prefer mise's resolved binary when available so reviewers avoid untrusted shims.
+    if shutil.which("mise"):
+        resolved = subprocess.run(
+            ["mise", "which", bin_name], check=False, capture_output=True, text=True
+        )
+        if resolved.returncode == 0 and resolved.stdout.strip():
+            return resolved.stdout.strip()
+    found = shutil.which(bin_name)
+    if found:
+        return found
+    raise click.ClickException(f"Could not locate `{bin_name}` on PATH or via mise.")
+
+
+@functools.cache
+def _codex_executable_dir(codex_bin: str) -> str | None:
+    """The directory of the native binary :code:`codex_bin` runs as, or :data:`None`."""
+
+    # Asked of Codex, not resolved on PATH: npm's codex is a launcher.
+    try:
+        try:
+            output = subprocess.check_output(
+                [codex_bin, "doctor", "--json"], text=True, stderr=subprocess.DEVNULL, timeout=60
+            )
+        except subprocess.CalledProcessError as failed:
+            # A failing check elsewhere, such as the network, still reports the install.
+            output = failed.output
+        report = json.loads(output)
+        return str(Path(report["checks"]["installation"]["details"]["current executable"]).parent)
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
+        click.echo(
+            f"`{codex_bin} doctor --json` did not name Codex's binary ({exc!r}); "
+            "on Linux a reviewer's shell commands may fail to start",
+            err=True,
+        )
+        return None
+
+
+def _run_codex_review_task(
+    task: ReviewTask,
+    *,
+    codex_bin: str,
+    codex_model: str | None,
+    extra_codex_args: tuple[str, ...],
+    cwd: Path,
+    read_root: Path,
+    logs_dir: Path,
+    reasoning_effort: str | None = None,
+) -> ReviewerOutcome:
+    """Run one Codex reviewer that may read files under :code:`read_root` and nothing else."""
+    name = task.name
+    prompt_path = task.prompt_path
+    result_path = task.result_path
+    # Absolute: Codex resolves the path against its own working directory, the read root.
+    last_message_path = (logs_dir / f"{name}.last-message.md").resolve()
+    schema_path = (logs_dir / f"{name}.schema.json").resolve()
+    schema_path.write_text(task.schema)
+    _discard_stale_task_logs(logs_dir, name)
+    click.echo(f"[{name}] reviewer started", err=False)
+    _start = _time.monotonic()
+    prompt = _inline_task_prompt(name=name, prompt_path=prompt_path)
+    isolation = contextlib.ExitStack()
+    environment: dict[str, str] | None = None
+    driver_bin = os.environ.get("HARNESS_AGENT_DRIVER")
+    harness_operation = os.environ.get("HARNESS_MODEL_OPERATION_ID")
+    if harness_operation and not driver_bin:
+        raise click.ClickException(
+            "Harness-declared review model work requires HARNESS_AGENT_DRIVER"
+        )
+    if driver_bin:
+        required_environment = {
+            key: os.environ.get(key)
+            for key in (
+                "HARNESS_MODEL_OPERATION_ID",
+                "HARNESS_MODEL_AUTHORITY_SHA256",
+                "HARNESS_MODEL_USAGE_MANIFEST",
+                "HARNESS_MODEL_MAX_SESSIONS",
+                "HARNESS_MODEL_MAX_TOTAL_TOKENS",
+                "HARNESS_CODEX_MODEL",
+            )
+        }
+        missing = [key for key, value in required_environment.items() if not value]
+        if missing:
+            raise click.ClickException(
+                "Harness review driver is missing " + ", ".join(sorted(missing))
+            )
+        driver_environment = cast("dict[str, str]", required_environment)
+        model = driver_environment["HARNESS_CODEX_MODEL"]
+        session_operation = f"{harness_operation}:{name}:{os.getpid()}"
+        artifacts_dir = logs_dir / f"{name}.driver-{os.getpid()}"
+        request_path = logs_dir / f"{name}.driver-request-{os.getpid()}.json"
+        request = {
+            "schema": "harness.repository_model_request",
+            "version": 3,
+            "session_operation_id": session_operation,
+            "command_operation_id": harness_operation,
+            "authority_sha256": driver_environment["HARNESS_MODEL_AUTHORITY_SHA256"],
+            "cwd": str(cwd),
+            "prompt_path": str(prompt_path),
+            "result_path": str(result_path),
+            "artifacts_dir": str(artifacts_dir),
+            "last_message_path": str(last_message_path),
+            "usage_manifest": driver_environment["HARNESS_MODEL_USAGE_MANIFEST"],
+            "title": f"Repository review · {name}",
+            "role": "review-triage" if name == "triage" else "review-specialist",
+            "input": prompt,
+            "output_schema": json.loads(task.schema),
+            "model_profile": {
+                "model": model,
+                "effort": (os.environ.get("HARNESS_CODEX_EFFORT") or reasoning_effort or "low"),
+                "service_tier": os.environ.get("HARNESS_CODEX_SERVICE_TIER", "default"),
+                "sandbox": "read-only",
+                "project_doc_max_bytes": 0,
+            },
+            "budget": {
+                "max_sessions": int(driver_environment["HARNESS_MODEL_MAX_SESSIONS"]),
+                "max_total_tokens": int(driver_environment["HARNESS_MODEL_MAX_TOTAL_TOKENS"]),
+                "max_tool_starts": 0,
+            },
+        }
+        request_path.write_text(json.dumps(request, indent=2, sort_keys=True) + "\n")
+        command = [driver_bin, "--request", str(request_path)]
+        subprocess_input = None
+    else:
+        # A named permission profile, not --sandbox: the built-in sandbox modes
+        # restrict writes only and leave the whole disk readable. This profile
+        # reads system binaries and the read root, and writes nothing; Codex
+        # itself writes the last message. macOS still lets any sandbox read /tmp.
+        # On Linux the sandbox starts every shell command through Codex's own
+        # binary, which :minimal omits when it is installed under the home
+        # directory; without that grant no command starts.
+        readable = '":minimal"="read", ":workspace_roots"={"."="read"}'
+        executable_dir = _codex_executable_dir(codex_bin)
+        if executable_dir:
+            readable += f', {json.dumps(executable_dir)}="read"'
+        command = [
+            codex_bin,
+            "exec",
+            "--cd",
+            str(read_root),
+            "--skip-git-repo-check",
+            "-c",
+            'default_permissions="review"',
+            "-c",
+            f"permissions.review.filesystem={{{readable}}}",
+            "-c",
+            'web_search="disabled"',
+            "-c",
+            'shell_environment_policy.inherit="core"',
+            "--output-schema",
+            str(schema_path),
+            "--output-last-message",
+            str(last_message_path),
+        ]
+        if reasoning_effort:
+            command.extend(["-c", f"model_reasoning_effort={reasoning_effort}"])
+        if codex_model:
+            command.extend(["--model", codex_model])
+        command.extend(extra_codex_args)
+        # A fresh home would install enabled plugins from the linked config.
+        command.extend(["--disable", "plugins", "-"])
+        subprocess_input = prompt
+        environment = {
+            **os.environ,
+            "CODEX_HOME": str(isolation.enter_context(_codex_reviewer_home())),
+        }
+    with isolation:
+        try:
+            completed = subprocess.run(
+                command,
+                input=subprocess_input,
+                text=True,
+                capture_output=True,
+                cwd=cwd if driver_bin else read_root,
+                env=environment,
+                check=False,
+            )
+        except OSError as exc:
+            (logs_dir / f"{name}.stdout.log").write_text("")
+            (logs_dir / f"{name}.stderr.log").write_text(f"Failed to launch Codex reviewer: {exc}")
+            _elapsed = _time.monotonic() - _start
+            click.echo(f"[{name}] reviewer failed to launch ({_elapsed:.1f}s)", err=False)
+            return ReviewerOutcome(
+                name=name, exit_code=EXIT_SUBPROCESS_FAILURE, result_path=result_path
+            )
+        (logs_dir / f"{name}.stdout.log").write_text(completed.stdout)
+        (logs_dir / f"{name}.stderr.log").write_text(completed.stderr)
+        if not driver_bin and completed.returncode == 0 and last_message_path.exists():
+            message = last_message_path.read_text()
+            # The schema binds the model's answer. A run Codex could not complete
+            # leaves Codex's own account here instead, which is no result.
+            try:
+                json.loads(message)
+            except json.JSONDecodeError:
+                pass
+            else:
+                result_path.write_text(message)
+    _elapsed = _time.monotonic() - _start
+    click.echo(f"[{name}] reviewer done (exit {completed.returncode}, {_elapsed:.1f}s)", err=False)
+    return _reviewer_outcome(
+        name=name,
+        returncode=completed.returncode,
+        result_path=result_path,
+        # stdout trails the two the reviewer uses to explain itself, so the
+        # quoted excerpt is unchanged; it is here because a driver's refusal
+        # is not guaranteed to pick a stream.
+        reason_paths=(
+            last_message_path,
+            logs_dir / f"{name}.stderr.log",
+            logs_dir / f"{name}.stdout.log",
+        ),
+        driver="codex",
+    )
+
+
+def _reviewer_outcome(
+    *,
+    name: str,
+    returncode: int,
+    result_path: Path,
+    reason_paths: tuple[Path, ...],
+    driver: str,
+) -> ReviewerOutcome:
+    exit_code = returncode
+    if returncode == 0:
+        reason = _empty_result_reason(result_path, reason_paths)
+        if reason is not None:
+            click.echo(f"[{name}] reviewer produced no result: {reason}", err=True)
+            exit_code = EXIT_SUBPROCESS_FAILURE
+    if exit_code != 0:
+        # Only a reviewer that failed can have hit its quota. A reviewer that
+        # answered may have been reading code about quotas, and must never
+        # take its own driver out of commission.
+        _note_driver_quota(driver, reason_paths)
+    return ReviewerOutcome(name=name, exit_code=exit_code, result_path=result_path)
+
+
+def _run_claude_review_task(
+    task: ReviewTask,
+    *,
+    claude_bin: str,
+    claude_model: str | None,
+    extra_claude_args: tuple[str, ...],
+    cwd: Path,
+    logs_dir: Path,
+    read_root: Path | None = None,
+) -> ReviewerOutcome:
+    """Run one Claude reviewer; with :code:`read_root` it may read files under it and nothing else.
+
+    Without :code:`read_root` the reviewer has no tools and answers from its prompt.
+    """
+    name = task.name
+    prompt_path = task.prompt_path
+    result_path = task.result_path
+    repo_cwd = cwd
+    if read_root is None:
+        tools = ["--tools", ""]
+    else:
+        # dontAsk refuses every call that would need approval, and a read
+        # outside the working directory is one. Running out of turns exits
+        # non-zero with no result, which validation reports.
+        tools = [
+            "--tools",
+            "Read,Glob,Grep",
+            "--permission-mode",
+            "dontAsk",
+            "--max-turns",
+            str(_READING_REVIEWER_MAX_TURNS),
+        ]
+        cwd = read_root
+    command = [
+        claude_bin,
+        *tools,
+        "--no-session-persistence",
+        # No setting source at all. The working directory is PR-controlled, and
+        # its .claude/settings.json can declare hooks that run shell commands
+        # with the review job's tokens. The user source carries one person's
+        # CLAUDE.md, whose instructions can push an answer off its contract.
+        "--setting-sources",
+        "",
+        # No --mcp-config accompanies this, so the reviewer loads no MCP server
+        # at all. Without it the child reads the project's .mcp.json and starts
+        # every server there, whose startup shells out to the repo's env loader
+        # and resolves each 1Password reference in .env.local.
+        "--strict-mcp-config",
+    ]
+    if claude_model:
+        command.extend(["--model", claude_model])
+    command.extend(extra_claude_args)
+    command.extend(["--output-format", "json", "--json-schema", task.schema, "-p"])
+    prompt = _claude_task_prompt(name=name, prompt_path=prompt_path)
+    _discard_stale_task_logs(logs_dir, name)
+    click.echo(f"[{name}] reviewer started", err=False)
+    _start = _time.monotonic()
+    # Auto memory is one person's notes, and no setting source turns it off.
+    environment = {**os.environ, "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
+    # Read the subscription OAuth token only for reviewer subprocesses so ambient
+    # workers in the same shell do not inherit it.
+    token_dir = os.environ.get("AGENT_IDENTITY_KEY_DIR") or (
+        load_repo_config(repo_cwd).claude.token_dir
+    )
+    oauth_token_file = Path(token_dir).expanduser() / "claude-oauth-token" if token_dir else None
+    if (
+        not environment.get("CLAUDE_CODE_OAUTH_TOKEN")
+        and oauth_token_file
+        and oauth_token_file.is_file()
+    ):
+        environment["CLAUDE_CODE_OAUTH_TOKEN"] = oauth_token_file.read_text().strip()
+    if environment.get("CLAUDE_CODE_OAUTH_TOKEN"):
+        # -p always prefers an API key, which bills per call.
+        environment.pop("ANTHROPIC_API_KEY", None)
+    try:
+        completed = _claude_answer(command, prompt, cwd=cwd, env=environment, name=name)
+    except OSError as exc:
+        (logs_dir / f"{name}.stdout.log").write_text("")
+        (logs_dir / f"{name}.stderr.log").write_text(f"Failed to launch Claude reviewer: {exc}")
+        _elapsed = _time.monotonic() - _start
+        click.echo(f"[{name}] reviewer failed to launch ({_elapsed:.1f}s)", err=False)
+        return ReviewerOutcome(
+            name=name, exit_code=EXIT_SUBPROCESS_FAILURE, result_path=result_path
+        )
+    (logs_dir / f"{name}.stdout.log").write_text(completed.stdout)
+    (logs_dir / f"{name}.stderr.log").write_text(completed.stderr)
+    # Only write a result the reviewer actually produced. Leaving the file
+    # absent puts a run with no answer on the same missing-result path as
+    # Codex, where the driver's own reason is quoted.
+    answer = _claude_structured_output(completed.stdout)
+    if completed.returncode == 0 and answer is not None:
+        result_path.write_text(json.dumps(answer, indent=2))
+    _elapsed = _time.monotonic() - _start
+    click.echo(f"[{name}] reviewer done (exit {completed.returncode}, {_elapsed:.1f}s)", err=False)
+    return _reviewer_outcome(
+        name=name,
+        returncode=completed.returncode,
+        result_path=result_path,
+        reason_paths=(
+            logs_dir / f"{name}.stderr.log",
+            logs_dir / f"{name}.stdout.log",
+        ),
+        driver="claude",
+    )
+
+
+# An architecture review of a few hundred lines runs to tens of turns; hitting
+# the cap ends the review with no verdict.
+_READING_REVIEWER_MAX_TURNS = 60
+
+# Clarity adds a reviewer per changed file, so a large change would otherwise
+# start dozens of agent processes at once.
+MAX_PARALLEL_REVIEWERS = 12
+
+
+def _claude_structured_output(stdout: str) -> object | None:
+    """The schema-valid answer in :code:`claude -p --output-format json` output, or :data:`None`.
+
+    A run that ends without one, such as on a tool call the driver cannot
+    serve (#4720), has no :code:`structured_output` field.
+    """
+    try:
+        envelope = json.loads(stdout)
+    except json.JSONDecodeError:
+        return None
+    return envelope.get("structured_output") if isinstance(envelope, dict) else None
+
+
+_NO_RESULT_REMINDER = (
+    "\n\nYour previous attempt ended before producing the result the prompt asks "
+    "for. Answer now, in the result contract.\n"
+)
+
+
+def _claude_answer(
+    command: list[str], prompt: str, *, cwd: Path, env: dict[str, str], name: str
+) -> subprocess.CompletedProcess[str]:
+    """Run the reviewer, and once more if it exited cleanly with no result."""
+    completed = subprocess.run(
+        command, input=prompt, text=True, capture_output=True, cwd=cwd, env=env, check=False
+    )
+    if completed.returncode != 0 or _claude_structured_output(completed.stdout) is not None:
+        return completed
+    click.echo(f"[{name}] reviewer stopped before a result; retrying once", err=True)
+    return subprocess.run(
+        command,
+        input=prompt + _NO_RESULT_REMINDER,
+        text=True,
+        capture_output=True,
+        cwd=cwd,
+        env=env,
+        check=False,
+    )
+
+
+def _inline_task_prompt(*, name: str, prompt_path: Path) -> str:
+    prompt = prompt_path.read_text()
+    return f"""You are the {name} reviewer for a repo-owned local review.
+
+The complete review prompt is included below. Follow it exactly and do not attempt
+to write files. Answer with the JSON object its result contract asks for.
+
+{prompt}
+"""
+
+
+def _claude_task_prompt(*, name: str, prompt_path: Path) -> str:
+    prompt = prompt_path.read_text()
+    return f"""You are the {name} reviewer for a repo-owned local review.
+
+The review prompt is included below. Follow it exactly and do not attempt to write
+files. Answer with the JSON object its result contract asks for.
+
+<review-prompt>
+{prompt}
+</review-prompt>
+"""
+
+
+@main.group()
+def triage() -> None:
+    """Decide which specialist reviewers to engage on a packet's diff.
+
+    The packet's classification step picks every specialist for first and
+    escalated reviews. Triage narrows that set with a single cheap model
+    call before reviewers fan out, on the principle that engagement is a
+    semantic question and crude path-based proxies miss the high-value
+    catches.
+    """
+
+
+@triage.command("prompt")
+@click.option(
+    "--packet-dir",
+    type=click.Path(path_type=Path),
+    required=True,
+    help="Review run directory produced by local packet or scripted local-review.",
+)
+@click.option(
+    "--output",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Where to write the triage prompt (defaults to <packet-dir>/triage-prompt.md).",
+)
+def triage_prompt(*, packet_dir: Path, output: Path | None) -> None:
+    """Build the triage prompt for a packet and write it to disk."""
+
+    context = local_packet.ReviewContext.model_validate_json(
+        (packet_dir / "review-context.json").read_text()
+    )
+    decision = ReviewDecisionRecord.model_validate_json(
+        (packet_dir / "review-decision.json").read_text()
+    )
+    pr_payload_path = packet_dir / "pr-payload.json"
+    pr_payload: local_packet.PrPayload | None = None
+    if pr_payload_path.exists():
+        pr_payload = local_packet.PrPayload.model_validate_json(pr_payload_path.read_text())
+    candidates = triage_module.candidates(decision)
+    rendered = triage_module.build_triage_prompt(
+        context=context,
+        pr_payload=pr_payload,
+        candidates=candidates,
+        rules=prompt_module.repository_rules(
+            context.head_sha, pr_payload.diff if pr_payload else ""
+        ),
+    )
+    target = output or packet_dir / "triage-prompt.md"
+    target.write_text(rendered)
+    click.echo(str(target))
+
+
+@triage.command("apply")
+@click.option(
+    "--packet-dir",
+    type=click.Path(path_type=Path),
+    required=True,
+    help="Review run directory produced by local packet or scripted local-review.",
+)
+@click.option(
+    "--result",
+    "result_path",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Triage response file (defaults to <packet-dir>/triage-result.json).",
+)
+def triage_apply(*, packet_dir: Path, result_path: Path | None) -> None:
+    """Apply a triage response to a packet: filter specialists, write audit."""
+
+    manifest_path = packet_dir / "manifest.json"
+    manifest = local_packet.PacketManifest.model_validate_json(manifest_path.read_text())
+    if manifest.kind != "specialist":
+        # Follow-up and no-review packets do not fan out specialists, so
+        # triage is structurally inapplicable. Exit cleanly so callers can
+        # wire triage unconditionally without branching on packet kind.
+        click.echo(f"triage is a no-op for kind={manifest.kind!r}")
+        return
+
+    decision_path = packet_dir / "review-decision.json"
+    decision = ReviewDecisionRecord.model_validate_json(decision_path.read_text())
+    candidates = triage_module.candidates(decision)
+    response = (result_path or packet_dir / "triage-result.json").read_text()
+    parsed = triage_module.parse_triage_result(response, expected=candidates)
+
+    updated = triage_module.apply_triage(decision=decision, triage=parsed)
+    audit = updated.triage
+    if audit is None:
+        raise click.ClickException("triage application produced no audit payload")
+
+    (packet_dir / "review-triage.json").write_text(
+        audit.model_dump_json(indent=2, exclude_unset=True)
+    )
+    decision_path.write_text(updated.model_dump_json(indent=2, exclude_unset=True))
+
+    engaged = set(updated.specialists)
+    manifest.prompt_paths = [
+        path for path in manifest.prompt_paths if specialist_of(Path(path).stem) in engaged
+    ]
+    manifest_path.write_text(manifest.model_dump_json(indent=2, exclude_unset=True))
+    click.echo(f"engaged={list(audit.engaged)} skipped={list(audit.skipped)}")
+
+
+@main.group()
+def render() -> None:
+    """Render review reports to local or remote surfaces."""
+
+
+@render.command("markdown")
+@click.option(
+    "--packet-dir",
+    type=click.Path(path_type=Path),
+    required=True,
+    help="Review run directory produced by local packet or scripted local-review.",
+)
+def render_markdown(*, packet_dir: Path) -> None:
+    """Render a local review packet as Markdown."""
+
+    click.echo(str(local_summary.summarize_packet(packet_dir).markdown).rstrip())
+
+
+@render.command("github-pr")
+@click.option(
+    "--packet-dir",
+    type=click.Path(path_type=Path),
+    required=True,
+    help="Review run directory produced by local packet or scripted local-review.",
+)
+def render_github_pr(*, packet_dir: Path) -> None:
+    """Render a local review packet to the GitHub PR surface."""
+
+    try:
+        summary = local_summary.post_summary(packet_dir)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(
+        f"Rendered local review to GitHub PR for {summary.repo}#{summary.pr_number} "
+        f"at {summary.head_sha}"
+    )
+
+
+@main.group()
+def breadcrumb() -> None:
+    """Publish small PR-visible review workflow breadcrumbs."""
+
+
+@breadcrumb.command("remote-skip")
+@click.option("--repo", required=True)
+@click.option("--pr", "pr_number", required=True, type=int)
+@click.option("--head", "head_sha", required=True)
+@click.option("--reason", required=True)
+def breadcrumb_remote_skip(
+    *,
+    repo: str,
+    pr_number: int,
+    head_sha: str,
+    reason: str,
+) -> None:
+    """Post why the remote review skipped a current-head run."""
+
+    result = breadcrumbs.post_remote_skip_record(
+        repo=repo,
+        pr_number=pr_number,
+        head_sha=head_sha,
+        reason=reason,
+    )
+    payload = {key: value for key, value in asdict(result).items() if value is not None}
+    click.echo(json.dumps(payload, indent=2, sort_keys=True))
+
+
+def _prefetch_pr_payload(
+    *, repo: str, pr_number: int, head_sha: str, diff: str | None = None
+) -> local_packet.PrPayload:
+    rest = json.loads(run_gh(["api", f"repos/{repo}/pulls/{pr_number}"]))
+    # The packet keeps the field names gh pr view gave it; readers of a
+    # pr-payload.json already written depend on them.
+    pr = follow_up.PrSummary(
+        title=rest["title"],
+        body=rest.get("body") or "",
+        baseRefName=rest["base"]["ref"],
+        headRefName=rest["head"]["ref"],
+        baseRefOid=rest["base"]["sha"],
+        headRefOid=rest["head"]["sha"],
+    )
+    return local_packet.PrPayload(
+        pr=pr,
+        pr_number=pr_number,
+        head_sha=head_sha,
+        diff=follow_up._pr_diff(pr_number, repo, pr) if diff is None else diff,
+    )
+
+
+def _resolve_branch_review_target(*, repo: str, base_ref: str) -> ReviewTarget:
+    branch = _git_output(["branch", "--show-current"]).strip()
+    if not branch:
+        raise click.ClickException("Could not resolve current branch for local review.")
+    pr = _current_branch_pr(repo=repo, branch=branch)
+    if pr is not None:
+        state = str(pr.get("state") or "")
+        number = pr.get("number")
+        if state == "OPEN" and number is not None:
+            return PrTarget(
+                pr_number=int(str(number)),
+                head_sha=str(pr.get("head_sha") or ""),
+                base_ref=base_ref,
+            )
+        if state in {"MERGED", "CLOSED"}:
+            raise click.ClickException(
+                f"Current branch `{branch}` is attached to {state.lower()} PR #{number}; "
+                "create a fresh branch from current main before running local review."
+            )
+    base_sha = _git_output(["merge-base", base_ref, "HEAD"]).strip()
+    if not base_sha:
+        raise click.ClickException(f"Could not resolve merge-base for {base_ref} and HEAD.")
+    return BranchTarget(
+        branch=branch,
+        target_id=f"branch-{_safe_target_part(branch)}-{_safe_target_part(base_sha[:12])}",
+        base_sha=base_sha,
+    )
+
+
+def _unstaged_tracked_changes() -> list[str]:
+    """Tracked paths whose worktree content differs from the index.
+
+    A review covers the index, so an edit left unstaged is content the packet
+    does not attest to while sitting in the same files it does. Refusing names
+    the one action that makes the two agree.
+    """
+
+    return [line for line in _git_output(["diff", "--name-only"]).splitlines() if line]
+
+
+def _reviewed_tree(tree_sha_arg: str | None) -> str:
+    """The tree this pass reviews, or a refusal naming what to do about it.
+
+    One place answers it for every caller shape, because the two refusals
+    belong to the same question: what is on disk has to be what the index
+    holds, and a caller naming a tree has to name that one.
+    """
+
+    unstaged_paths = _unstaged_tracked_changes()
+    if unstaged_paths:
+        preview = ", ".join(unstaged_paths[:5])
+        suffix = "" if len(unstaged_paths) <= 5 else f", and {len(unstaged_paths) - 5} more"
+        raise click.ClickException(
+            "A review covers the index, which is the tree a commit records. Stage the "
+            f"changes you want reviewed. Unstaged tracked paths: {preview}{suffix}"
+        )
+    reviewed_tree = _index_tree_sha()
+    if tree_sha_arg is not None and tree_sha_arg != reviewed_tree:
+        raise click.ClickException(
+            "The index does not describe --tree; refusing to review a tree nothing here "
+            f"carries. index={reviewed_tree[:12]} --tree={tree_sha_arg[:12]}."
+        )
+    return reviewed_tree
+
+
+def _index_tree_sha() -> str:
+    """The tree the index describes, which is the tree a commit would record.
+
+    :code:`git write-tree` writes that tree object and prints its id, leaving
+    the index alone. With nothing staged it is :code:`HEAD^{tree}`, so review
+    of a committed head and review of staged work reach one key by one path.
+    An index with unmerged entries has no tree, and git says so.
+    """
+
+    try:
+        return follow_up.run_git(["write-tree"]).strip()
+    except (RuntimeError, subprocess.CalledProcessError) as exc:
+        detail = getattr(exc, "stderr", "") or exc
+        raise click.ClickException(
+            f"Could not write the index as a tree, so there is nothing to review: {detail}"
+        ) from exc
+
+
+def _current_branch_pr(*, repo: str, branch: str) -> dict[str, object] | None:
+    """The branch's open PR, else its newest; :code:`gh pr view <branch>` chose the same."""
+    owner = repo.split("/", 1)[0]
+    try:
+        pulls = json.loads(
+            run_gh(
+                [
+                    "api",
+                    "--method",
+                    "GET",
+                    f"repos/{repo}/pulls",
+                    "-f",
+                    "state=all",
+                    "-f",
+                    f"head={owner}:{branch}",
+                ]
+            )
+        )
+    except (subprocess.CalledProcessError, json.JSONDecodeError) as exc:
+        raise click.ClickException(
+            "Could not determine whether the current branch has a PR; refusing to "
+            f"fall back to branch-only review. {getattr(exc, 'stderr', '') or exc}"
+        ) from exc
+    if not pulls:
+        return None
+    pr = next((pull for pull in pulls if pull["state"] == "open"), pulls[0])
+    state = "OPEN" if pr["state"] == "open" else "MERGED" if pr.get("merged_at") else "CLOSED"
+    return {"number": pr["number"], "state": state, "head_sha": pr["head"]["sha"]}
+
+
+def _safe_target_part(value: object) -> str:
+    return "".join(ch if ch.isalnum() or ch in "._-" else "-" for ch in str(value)) or "unknown"
+
+
+def _review_target_label(repo: str, target: ReviewTarget) -> str:
+    if isinstance(target, PrTarget):
+        return f"{repo}#{target.pr_number}"
+    return f"{repo} branch `{target.branch}`"
+
+
+def _pr_head_sha(repo: str, pr_number: int) -> str:
+    head = run_gh(["api", f"repos/{repo}/pulls/{pr_number}", "--jq", ".head.sha"]).strip()
+    if not head:
+        raise click.ClickException(f"Could not resolve head SHA for {repo}#{pr_number}")
+    return head
+
+
+def _repo_parts(repo: str, *, repo_owner: str, repo_name: str) -> tuple[str, str]:
+    if repo_owner and repo_name:
+        return repo_owner, repo_name
+    if "/" not in repo:
+        raise click.ClickException("--repo must be OWNER/NAME when owner/name are omitted")
+    owner, name = repo.split("/", 1)
+    return repo_owner or owner, repo_name or name
+
+
+@main.group()
+def prompt() -> None:
+    """Generate model prompts."""
+
+
+@prompt.command("specialist")
+@click.option("--context", "context_path", required=True, type=click.Path(path_type=Path))
+@click.option("--specialist", required=True)
+@click.option("--pr-payload", type=click.Path(path_type=Path), default=None)
+@click.option("--output", required=True, type=click.Path(path_type=Path))
+def prompt_specialist(
+    *,
+    context_path: Path,
+    specialist: str,
+    pr_payload: Path | None,
+    output: Path,
+) -> None:
+    context = local_packet.ReviewContext.model_validate_json(context_path.read_text())
+    payload: local_packet.PrPayload | None = None
+    if pr_payload and pr_payload.exists():
+        payload = local_packet.PrPayload.model_validate_json(pr_payload.read_text())
+    rules = prompt_module.repository_rules(context.head_sha, payload.diff if payload else "")
+    output.write_text(prompt_module.specialist_prompt(context, specialist, payload, rules))
+
+
+@main.group("follow-up")
+def follow_up_group() -> None:
+    """Prepare, run, and publish bounded follow-up reviews."""
+
+
+@follow_up_group.command("plan")
+@click.option("--context", "context_path", required=True, type=click.Path(path_type=Path))
+@click.option("--output", required=True, type=click.Path(path_type=Path))
+def follow_up_plan(*, context_path: Path, output: Path) -> None:
+    follow_up.plan_context(
+        local_packet.ReviewContext.model_validate_json(context_path.read_text()), output
+    )
+
+
+@follow_up_group.command("prepare")
+@click.option("--context", "context_path", required=True, type=click.Path(path_type=Path))
+@click.option("--output", required=True, type=click.Path(path_type=Path))
+def follow_up_prepare(*, context_path: Path, output: Path) -> None:
+    follow_up.prepare_context(
+        local_packet.ReviewContext.model_validate_json(context_path.read_text()), output
+    )
+
+
+@follow_up_group.command("prompt")
+@click.option("--context", "context_path", required=True, type=click.Path(path_type=Path))
+@click.option(
+    "--follow-up-context",
+    "follow_up_context_path",
+    required=True,
+    type=click.Path(path_type=Path),
+)
+@click.option("--output", required=True, type=click.Path(path_type=Path))
+def follow_up_prompt(
+    *,
+    context_path: Path,
+    follow_up_context_path: Path,
+    output: Path,
+) -> None:
+    context = local_packet.ReviewContext.model_validate_json(context_path.read_text())
+    diff = follow_up.FollowUpContext.model_validate_json(follow_up_context_path.read_text()).diff
+    rules = prompt_module.repository_rules(context.head_sha, diff)
+    output.write_text(follow_up.build_prompt(context, follow_up_context_path, rules))
+
+
+@follow_up_group.command("post")
+@click.option("--context", "context_path", required=True, type=click.Path(path_type=Path))
+@click.option(
+    "--follow-up-context",
+    "follow_up_context_path",
+    required=True,
+    type=click.Path(path_type=Path),
+)
+@click.option("--result", "result_path", required=True, type=click.Path(path_type=Path))
+def follow_up_post(
+    *,
+    context_path: Path,
+    follow_up_context_path: Path,
+    result_path: Path,
+) -> None:
+    follow_up.post_follow_up(
+        local_packet.ReviewContext.model_validate_json(context_path.read_text()),
+        follow_up_context_path,
+        result_path,
+    )
+
+
+@main.group()
+def required() -> None:
+    """Evaluate required review state."""
+
+
+@required.command("evaluate")
+@click.option("--repo", required=True)
+@click.option("--pr", "pr_number", required=True)
+@click.option("--head", "head_sha", required=True)
+@click.option("--timeout-seconds", type=int, default=1200)
+@click.option("--poll-seconds", type=int, default=30)
+def required_evaluate(
+    *,
+    repo: str,
+    pr_number: str,
+    head_sha: str,
+    timeout_seconds: int,
+    poll_seconds: int,
+) -> None:
+    # The gate prints its own reason as it decides. Its rejection gets a code of
+    # its own rather than borrowing 1, which would give that code a second
+    # meaning the contract could not state.
+    if required_module.gate(
+        repository=repo,
+        pr_number=pr_number,
+        head_sha=head_sha,
+        timeout_seconds=timeout_seconds,
+        poll_seconds=poll_seconds,
+        max_consecutive_errors=3,
+    ):
+        _exit(EXIT_GATE_UNSATISFIED)
+
+
+def _context_payload(
+    *,
+    repo: str,
+    repo_owner: str,
+    repo_name: str,
+    pr_number: int | None,
+    head_sha: str,
+    decision: ReviewDecisionRecord,
+    target_id: str | None = None,
+    target_type: str | None = None,
+    branch: str | None = None,
+    base_sha: str | None = None,
+    branch_base_sha: str | None = None,
+    review_tree_sha: str | None = None,
+) -> local_packet.ReviewContext:
+    return local_packet.ReviewContext(
+        repo=repo,
+        repo_owner=repo_owner,
+        repo_name=repo_name,
+        pr_number=pr_number,
+        target_id=target_id,
+        target_type=target_type or ("pr" if pr_number is not None else None),
+        branch=branch,
+        base_sha=base_sha,
+        # The merge base this pass was taken against, which `base_sha` stops
+        # being as soon as a convergence pass anchors on what was reviewed
+        # before. The next pass compares it to decide whether that anchor still
+        # bounds the branch's own work.
+        branch_base_sha=branch_base_sha,
+        review_tree_sha=review_tree_sha,
+        head_sha=head_sha,
+        mode=decision.mode,
+        review_intent=decision.review_intent,
+        reason=decision.reason,
+        specialists=decision.specialists,
+        decision=decision,
+    )
+
+
+def _write_github_outputs(path: Path | None, decision: ReviewDecisionRecord) -> None:
+    output_path = path or (
+        Path(os.environ["GITHUB_OUTPUT"]) if os.environ.get("GITHUB_OUTPUT") else None
+    )
+    if output_path is None:
+        return
+    reason = decision.reason.replace("\r", " ").replace("\n", " ")
+    with output_path.open("a") as fh:
+        fh.write(f"mode={decision.mode}\n")
+        fh.write(f"specialists={json.dumps(decision.specialists)}\n")
+        fh.write(f"reason={reason}\n")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,234 @@
+from __future__ import annotations
+
+import fnmatch
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+DEFAULT_FULL_SPECIALISTS: tuple[str, ...] = (
+    "security",
+    "compliance",
+    "behavior",
+    "runtime",
+    "schema",
+    "tests",
+    "economy",
+    "coherence",
+    "architecture",
+    "design",
+    "clarity",
+)
+
+# Reviews each changed file's new comments and docstrings on its own, so the
+# packet holds one prompt per file, named ``clarity--<file>``.
+CLARITY = "clarity"
+CLARITY_MODEL = "haiku"
+"""The Claude model every driver but the harness runs clarity on."""
+
+
+def specialist_of(prompt_name: str) -> str:
+    """The specialist a packet prompt or result belongs to, from its file stem."""
+    return prompt_name.partition("--")[0]
+
+
+@dataclass(frozen=True)
+class RoutingRule:
+    name: str
+    paths: tuple[str, ...]
+    specialists: tuple[str, ...]
+    match: str = "any"
+
+    def matches(self, paths: tuple[str, ...]) -> bool:
+        if not paths:
+            return False
+        if self.match == "all":
+            return all(self.matches_path(path) for path in paths)
+        return any(self.matches_path(path) for path in paths)
+
+    def matches_path(self, path: str) -> bool:
+        normalized = path.replace("\\", "/")
+        return any(fnmatch.fnmatchcase(normalized, pattern) for pattern in self.paths)
+
+
+@dataclass(frozen=True)
+class FullReviewRule:
+    name: str
+    all_rules_match: tuple[str, ...]
+    reason: str
+
+    def matches(self, matched_rule_names: set[str]) -> bool:
+        return bool(self.all_rules_match) and set(self.all_rules_match).issubset(matched_rule_names)
+
+
+@dataclass(frozen=True)
+class LocalConvergenceRouting:
+    full_specialists: tuple[str, ...] = DEFAULT_FULL_SPECIALISTS
+    default_specialists: tuple[str, ...] = ("behavior", "tests")
+    light_specialists: tuple[str, ...] = ("security", "compliance")
+    max_files_before_full: int = 20
+    max_changed_lines_before_full: int = 500
+    max_production_additions_before_full: int = 200
+    new_production_files: str = "full"
+    rules: tuple[RoutingRule, ...] = ()
+    full_review_rules: tuple[FullReviewRule, ...] = ()
+
+    def matching_rules(self, paths: tuple[str, ...]) -> tuple[RoutingRule, ...]:
+        return tuple(rule for rule in self.rules if rule.matches(paths))
+
+    def specialists_for(self, matched_rules: tuple[RoutingRule, ...]) -> tuple[str, ...]:
+        selected: list[str] = []
+        for rule in matched_rules:
+            for specialist in rule.specialists:
+                if specialist not in selected:
+                    selected.append(specialist)
+        if not selected:
+            selected.extend(self.default_specialists)
+        # Whether clarity has anything to read depends on the diff's comments,
+        # not on its paths, so the packet decides per file.
+        selected.append(CLARITY)
+        return tuple(
+            specialist for specialist in self.full_specialists if specialist in set(selected)
+        )
+
+
+def load_local_convergence_routing(start: Path | None = None) -> LocalConvergenceRouting:
+    path = _find_config(start or Path.cwd())
+    if path is None:
+        return LocalConvergenceRouting()
+    return parse_local_convergence_routing(path.read_text())
+
+
+def parse_local_convergence_routing(config: str) -> LocalConvergenceRouting:
+    if not config.strip():
+        return LocalConvergenceRouting()
+    raw = tomllib.loads(config)
+    return _parse_config(raw)
+
+
+def _find_config(start: Path) -> Path | None:
+    current = start.resolve()
+    if current.is_file():
+        current = current.parent
+    for directory in (current, *current.parents):
+        candidate = directory / ".review-workflow.toml"
+        if candidate.exists():
+            return candidate
+    return None
+
+
+class _Config(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class RoutingRuleConfig(_Config):
+    """One :code:`[[local_convergence.rules]]` entry."""
+
+    name: str = Field(min_length=1)
+    paths: tuple[str, ...] = Field(min_length=1)
+    specialists: tuple[str, ...] = ()
+    match: Literal["any", "all"] = "any"
+
+
+class FullReviewRuleConfig(_Config):
+    """One :code:`[[local_convergence.full_review_when]]` entry."""
+
+    name: str = Field(min_length=1)
+    all_rules_match: tuple[str, ...] = Field(min_length=1)
+    reason: str | None = None
+
+
+class EscapeHatchesConfig(_Config):
+    """The :code:`[local_convergence.escape_hatches]` table."""
+
+    max_files_before_full: int = LocalConvergenceRouting.max_files_before_full
+    max_changed_lines_before_full: int = LocalConvergenceRouting.max_changed_lines_before_full
+    max_production_additions_before_full: int = (
+        LocalConvergenceRouting.max_production_additions_before_full
+    )
+    new_production_files: str = LocalConvergenceRouting.new_production_files
+
+
+class LocalConvergenceConfig(_Config):
+    """The :code:`[local_convergence]` table."""
+
+    full_specialists: tuple[str, ...] = DEFAULT_FULL_SPECIALISTS
+    default_specialists: tuple[str, ...] = LocalConvergenceRouting.default_specialists
+    light_specialists: tuple[str, ...] = LocalConvergenceRouting.light_specialists
+    escape_hatches: EscapeHatchesConfig = EscapeHatchesConfig()
+    rules: tuple[RoutingRuleConfig, ...] = ()
+    full_review_when: tuple[FullReviewRuleConfig, ...] = ()
+
+    @model_validator(mode="after")
+    def _light_specialists_are_known(self) -> LocalConvergenceConfig:
+        unknown = set(self.light_specialists) - set(DEFAULT_FULL_SPECIALISTS)
+        if not self.light_specialists or unknown:
+            raise ValueError(f"light_specialists must name known specialists: {sorted(unknown)}")
+        return self
+
+
+class GhConfig(_Config):
+    """The :code:`[gh]` table."""
+
+    require_wrapper: bool = False
+
+
+class ClaudeConfig(_Config):
+    """The :code:`[claude]` table."""
+
+    token_dir: str | None = None
+
+
+class ReviewWorkflowConfig(_Config):
+    """A :code:`.review-workflow.toml`.
+
+    :func:`review_workflow.prompt.parse_prompt_config` checks the :code:`[prompts]` table.
+    """
+
+    local_convergence: LocalConvergenceConfig = LocalConvergenceConfig()
+    gh: GhConfig = GhConfig()
+    claude: ClaudeConfig = ClaudeConfig()
+    prompts: dict[str, Any] = {}
+
+
+def parse_repo_config(config: str) -> ReviewWorkflowConfig:
+    if not config.strip():
+        return ReviewWorkflowConfig()
+    return ReviewWorkflowConfig.model_validate(tomllib.loads(config))
+
+
+def load_repo_config(start: Path | None = None) -> ReviewWorkflowConfig:
+    path = _find_config(start or Path.cwd())
+    if path is None:
+        return ReviewWorkflowConfig()
+    return parse_repo_config(path.read_text())
+
+
+def _parse_config(raw: dict[str, Any]) -> LocalConvergenceRouting:
+    local = ReviewWorkflowConfig.model_validate(raw).local_convergence
+    hatches = local.escape_hatches
+    return LocalConvergenceRouting(
+        full_specialists=local.full_specialists,
+        default_specialists=local.default_specialists,
+        light_specialists=local.light_specialists,
+        max_files_before_full=hatches.max_files_before_full,
+        max_changed_lines_before_full=hatches.max_changed_lines_before_full,
+        max_production_additions_before_full=hatches.max_production_additions_before_full,
+        new_production_files=hatches.new_production_files,
+        rules=tuple(
+            RoutingRule(
+                name=rule.name, paths=rule.paths, specialists=rule.specialists, match=rule.match
+            )
+            for rule in local.rules
+        ),
+        full_review_rules=tuple(
+            FullReviewRule(
+                name=rule.name,
+                all_rules_match=rule.all_rules_match,
+                reason=rule.reason or rule.name,
+            )
+            for rule in local.full_review_when
+        ),
+    )

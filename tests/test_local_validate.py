@@ -1,0 +1,460 @@
+from __future__ import annotations
+
+import json
+from typing import TYPE_CHECKING
+
+import pytest
+from conftest import (
+    NO_ISSUES,
+    finding,
+    follow_up_context,
+    follow_up_result,
+    packet_manifest,
+    specialist_answer,
+    thread_item,
+    write_manifest,
+)
+from review_workflow import local_validate
+from review_workflow.follow_up import FollowUpAnswer
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+
+def test_validate_follow_up_approves_complete_resolution(tmp_path) -> None:
+    packet_dir, results_dir = _follow_up_packet(tmp_path)
+    _write_follow_up_context(packet_dir, ["T1"])
+    _write_follow_up_result(
+        results_dir,
+        FollowUpAnswer(
+            verdict="approve",
+            overall_assessment="Fixed.",
+            resolved_item_ids=["T1"],
+            unresolved=[],
+            needs_full_review=[],
+        ),
+    )
+
+    report = local_validate.validate_packet(packet_dir)
+
+    assert report.valid is True
+    assert report.verdict == "approve"
+    assert report.errors == []
+
+
+@pytest.fixture(scope="module")
+def follow_up_packet(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
+    packet_dir, results_dir = _follow_up_packet(tmp_path_factory.mktemp("follow-up"))
+    _write_follow_up_context(packet_dir, ["T1"])
+    return packet_dir, results_dir
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        None,
+        "{not json",
+        json.dumps({"verdict": "approve", "overall_assessment": "Partial JSON."}),
+        json.dumps(
+            {
+                "verdict": "approve",
+                "overall_assessment": "Malformed decision.",
+                "resolved_item_ids": ["T1"],
+                "unresolved": ["T1"],
+                "needs_full_review": [],
+            }
+        ),
+        json.dumps(
+            {
+                "verdict": "approve",
+                "overall_assessment": "Unknown decision.",
+                "resolved_item_ids": ["T999"],
+                "unresolved": [],
+                "needs_full_review": [],
+            }
+        ),
+        json.dumps(
+            {
+                "verdict": "approve",
+                "overall_assessment": "Conflicting decision.",
+                "resolved_item_ids": ["T1"],
+                "unresolved": [{"item_id": "T1", "reason": "Still broken."}],
+                "needs_full_review": [],
+            }
+        ),
+    ],
+    ids=[
+        "missing",
+        "invalid-json",
+        "missing-decisions",
+        "malformed-item",
+        "unknown-item",
+        "conflict",
+    ],
+)
+def test_follow_up_untrustworthy_evidence_produces_no_verdict(follow_up_packet, result) -> None:
+    packet_dir, results_dir = follow_up_packet
+    result_path = results_dir / "follow-up.json"
+    if result is None:
+        result_path.unlink(missing_ok=True)
+    else:
+        result_path.write_text(result)
+
+    report = local_validate.validate_packet(packet_dir)
+
+    assert report.valid is False
+    assert report.verdict is None
+    assert local_validate.evidence_incomplete(report)
+
+
+def test_validate_follow_up_rejects_missing_expected_decision(follow_up_packet) -> None:
+    packet_dir, results_dir = follow_up_packet
+    _write_follow_up_result(
+        results_dir,
+        FollowUpAnswer(
+            verdict="approve",
+            overall_assessment="Fixed.",
+            resolved_item_ids=[],
+            unresolved=[],
+            needs_full_review=[],
+        ),
+    )
+
+    report = local_validate.validate_packet(packet_dir)
+
+    assert report.valid is False
+    assert report.verdict == "changes-requested"
+    assert [item.item_id for item in report.follow_up_unresolved] == ["T1"]
+
+
+def test_validate_follow_up_rejects_malformed_context(tmp_path) -> None:
+    packet_dir, results_dir = _follow_up_packet(tmp_path)
+    (packet_dir / "follow-up-context.json").write_text(
+        json.dumps({"unresolved_threads": "T1", "thread_ids": {}})
+    )
+    _write_follow_up_result(
+        results_dir,
+        FollowUpAnswer(
+            verdict="approve",
+            overall_assessment="Fixed.",
+            resolved_item_ids=[],
+            unresolved=[],
+            needs_full_review=[],
+        ),
+    )
+
+    report = local_validate.validate_packet(packet_dir)
+
+    assert report.valid is False
+    assert report.verdict is None
+    assert local_validate.evidence_incomplete(report)
+
+
+@pytest.fixture(scope="module")
+def specialist_packet(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    packet_dir = tmp_path_factory.mktemp("specialist-packet")
+    (packet_dir / "results").mkdir()
+    write_manifest(
+        packet_manifest(packet_dir, "prompts/security.md", kind="specialist", mode="first")
+    )
+    return packet_dir
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        "Seems okay to me.",
+        "NO_ISSUES",
+        "Here is my review:\n" + NO_ISSUES,
+        '{"findings": []}',
+        specialist_answer(finding("a.py", 1, "low", "Cosmetic.")).replace(
+            '"line": 1', '"line": "1 (near guard)"'
+        ),
+        specialist_answer(finding("a.py", 1, "high", "Broken.")).replace('"high"', '"critical"'),
+        specialist_answer(finding("a.py", 1, "low", "Cosmetic.")).replace('"issue"', '"comment"'),
+    ],
+)
+def test_validate_specialist_rejects_a_result_off_its_schema(
+    specialist_packet: Path, result: str
+) -> None:
+    packet_dir = specialist_packet
+    (packet_dir / "results/security.json").write_text(result)
+
+    report = local_validate.validate_packet(packet_dir)
+
+    assert report.valid is False
+    assert report.verdict is None
+    assert report.status == "incomplete"
+
+
+def test_a_specialist_that_cannot_review_fails_validation_with_its_reason(tmp_path) -> None:
+    packet_dir = tmp_path / "packet"
+    prompts_dir = packet_dir / "prompts"
+    results_dir = packet_dir / "results"
+    prompts_dir.mkdir(parents=True)
+    results_dir.mkdir()
+    write_manifest(
+        packet_manifest(
+            packet_dir,
+            str(prompts_dir / "architecture.md"),
+            kind="specialist",
+            mode="first",
+            results_dir=str(results_dir),
+        )
+    )
+    # Findings alongside a refusal must not turn it into a verdict.
+    (results_dir / "architecture.json").write_text(
+        specialist_answer(
+            finding("a.py", 1, "low", "Cosmetic."),
+            cannot_review="the AGENTS.md chain for apps/x is not readable here",
+        )
+    )
+
+    report = local_validate.validate_packet(packet_dir)
+
+    assert report.valid is False
+    assert report.verdict is None
+    [error] = report.errors
+    assert "the AGENTS.md chain for apps/x is not readable here" in error.message
+
+
+def test_validate_rejects_missing_manifest(tmp_path) -> None:
+    packet_dir = tmp_path / "packet"
+    packet_dir.mkdir()
+
+    report = local_validate.validate_packet(packet_dir)
+
+    assert report.valid is False
+    assert report.verdict is None
+
+
+def test_validate_rejects_invalid_manifest_json(tmp_path) -> None:
+    packet_dir = tmp_path / "packet"
+    packet_dir.mkdir()
+    (packet_dir / "manifest.json").write_text("{not json")
+
+    report = local_validate.validate_packet(packet_dir)
+
+    assert report.valid is False
+    assert report.verdict is None
+
+
+def test_validate_rejects_unknown_packet_kind(tmp_path) -> None:
+    packet_dir = tmp_path / "packet"
+    packet_dir.mkdir()
+    manifest: dict[str, object] = {
+        **packet_manifest(packet_dir, kind="none").model_dump(),
+        "kind": "folow_up",
+    }
+    (packet_dir / "manifest.json").write_text(json.dumps(manifest))
+
+    report = local_validate.validate_packet(packet_dir)
+
+    assert report.valid is False
+    assert report.verdict is None
+
+
+def test_validate_rejects_unknown_review_intent(tmp_path) -> None:
+    packet_dir = tmp_path / "packet"
+    packet_dir.mkdir()
+    manifest: dict[str, object] = {
+        **packet_manifest(packet_dir, kind="none").model_dump(),
+        "review_intent": "surprise-me",
+    }
+    (packet_dir / "manifest.json").write_text(json.dumps(manifest))
+
+    report = local_validate.validate_packet(packet_dir)
+
+    assert report.valid is False
+    assert report.verdict is None
+
+
+def test_validate_rejects_specialist_packet_without_expected_reviewers(tmp_path) -> None:
+    packet_dir = tmp_path / "packet"
+    results_dir = packet_dir / "results"
+    results_dir.mkdir(parents=True)
+    write_manifest(
+        packet_manifest(packet_dir, kind="specialist", mode="first", results_dir=str(results_dir))
+    )
+
+    report = local_validate.validate_packet(packet_dir)
+
+    assert report.valid is False
+    assert report.verdict is None
+
+
+def test_validate_resolves_relative_results_dir_from_packet_dir(tmp_path, monkeypatch) -> None:
+    packet_dir, results_dir = _follow_up_packet(tmp_path, results_dir="results")
+    _write_follow_up_context(packet_dir, ["T1"])
+    _write_follow_up_result(
+        results_dir,
+        FollowUpAnswer(
+            verdict="approve",
+            overall_assessment="Fixed.",
+            resolved_item_ids=["T1"],
+            unresolved=[],
+            needs_full_review=[],
+        ),
+    )
+    other_cwd = tmp_path / "other"
+    other_cwd.mkdir()
+    monkeypatch.chdir(other_cwd)
+
+    report = local_validate.validate_packet(packet_dir)
+
+    assert report.valid is True
+    assert report.verdict == "approve"
+
+
+def _follow_up_packet(tmp_path: Path, *, results_dir: str | None = None) -> tuple[Path, Path]:
+    packet_dir = tmp_path / "packet"
+    result_path = packet_dir / "results"
+    result_path.mkdir(parents=True)
+    write_manifest(
+        packet_manifest(
+            packet_dir,
+            str(packet_dir / "prompts" / "follow-up.md"),
+            kind="follow_up",
+            mode="follow_up",
+            results_dir=results_dir or str(result_path),
+        )
+    )
+    return packet_dir, result_path
+
+
+def _write_follow_up_context(packet_dir: Path, item_ids: list[str]) -> None:
+    context = follow_up_context(
+        *(
+            thread_item(item_id, path="CLAUDE.md", line=150, body=f"Fix {item_id}")
+            for item_id in item_ids
+        )
+    )
+    (packet_dir / "follow-up-context.json").write_text(context.model_dump_json(exclude_unset=True))
+
+
+def _write_follow_up_result(results_dir: Path, payload: FollowUpAnswer) -> None:
+    (results_dir / "follow-up.json").write_text(follow_up_result(payload))
+
+
+def test_validate_specialist_missing_results_emits_no_verdict(tmp_path) -> None:
+    packet_dir = tmp_path / "packet"
+    prompts_dir = packet_dir / "prompts"
+    results_dir = packet_dir / "results"
+    prompts_dir.mkdir(parents=True)
+    results_dir.mkdir()
+    write_manifest(
+        packet_manifest(
+            packet_dir,
+            str(prompts_dir / "security.md"),
+            str(prompts_dir / "tests.md"),
+            kind="specialist",
+            mode="first",
+            results_dir=str(results_dir),
+        )
+    )
+
+    report = local_validate.validate_packet(packet_dir)
+
+    assert report.verdict is None
+    assert report.valid is False
+    assert report.status == "incomplete"
+    assert report.specialist_results == {}
+    assert report.blocking_count == 0
+
+
+def test_a_missing_clarity_result_is_reported_but_leaves_the_review_complete(tmp_path) -> None:
+    packet_dir = tmp_path / "packet"
+    prompts_dir = packet_dir / "prompts"
+    results_dir = packet_dir / "results"
+    prompts_dir.mkdir(parents=True)
+    results_dir.mkdir()
+    (results_dir / "tests.json").write_text(NO_ISSUES)
+    write_manifest(
+        packet_manifest(
+            packet_dir,
+            str(prompts_dir / "tests.md"),
+            str(prompts_dir / "clarity--money-py.md"),
+            kind="specialist",
+            mode="first",
+            results_dir=str(results_dir),
+        )
+    )
+
+    report = local_validate.validate_packet(packet_dir)
+
+    assert report.status == "complete"
+    assert report.verdict == "approve"
+    assert report.warnings
+
+
+@pytest.fixture(scope="module")
+def diagnostic_packet(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    packet_dir = tmp_path_factory.mktemp("diagnostic-packet")
+    write_manifest(
+        packet_manifest(packet_dir, "prompts/security.md", kind="specialist", mode="first")
+    )
+    return packet_dir
+
+
+@pytest.mark.parametrize(
+    "log_path",
+    [
+        "codex-logs/security.last-message.md",
+        "codex-logs/security.stderr.log",
+        "claude-logs/security.stderr.log",
+    ],
+)
+def test_missing_result_reports_the_reviewers_diagnostic(
+    diagnostic_packet: Path, log_path: str
+) -> None:
+    log = diagnostic_packet / log_path
+    log.parent.mkdir(exist_ok=True)
+    diagnostic = "The reviewer could not read its checkout."
+    log.write_text(diagnostic)
+    try:
+        report = local_validate.validate_packet(diagnostic_packet)
+        assert report.verdict is None
+        assert diagnostic in report.errors[0].message
+    finally:
+        log.unlink()
+
+
+def test_missing_result_reports_the_end_of_a_long_reviewer_log(diagnostic_packet: Path) -> None:
+    log = diagnostic_packet / "codex-logs/security.stderr.log"
+    log.parent.mkdir(exist_ok=True)
+    diagnostic = "stream disconnected before completion"
+    log.write_text("\x1b[2mworkdir:\x1b[0m /repo\n" + "prompt echo line\n" * 400 + diagnostic)
+    try:
+        message = local_validate.validate_packet(diagnostic_packet).errors[0].message
+        assert diagnostic in message
+        assert "\x1b" not in message
+    finally:
+        log.unlink()
+
+
+@pytest.mark.parametrize(
+    ("result", "verdict", "blocking_count"),
+    [
+        (NO_ISSUES, "approve", 0),
+        (specialist_answer(finding("a.py", 1, "low", "Cosmetic.")), "approve", 0),
+        (
+            specialist_answer(
+                finding("a.py", 1, "low", "Cosmetic."),
+                finding("b.py", 2, "high", "Missing authorization."),
+            ),
+            "changes-requested",
+            1,
+        ),
+    ],
+)
+def test_validate_specialist_derives_verdict_from_complete_results(
+    specialist_packet: Path, result: str, verdict: str, blocking_count: int
+) -> None:
+    packet_dir = specialist_packet
+    (packet_dir / "results/security.json").write_text(result)
+
+    report = local_validate.validate_packet(packet_dir)
+
+    assert report.verdict == verdict
+    assert report.status == "complete"
+    assert report.blocking_count == blocking_count

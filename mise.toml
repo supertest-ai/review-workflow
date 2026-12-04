@@ -1,0 +1,19 @@
+# Auto-activate this project's venv for anyone working in this directory.
+# mise resolves `_.python.venv.path` relative to this file, so `python` and
+# `pytest` on PATH here are this project's. Nothing above declares a venv —
+# the workspace root deliberately has none — so this is the only activation
+# in play, and it is scoped to the directory that owns the environment.
+#
+# UV_PROJECT_ENVIRONMENT points an ad-hoc `uv sync` in this directory at this
+# project's own venv. Without it uv's default for a workspace member is a venv
+# at the workspace root — which must not exist, because anything run from the
+# root would find it on PATH ahead of the project it actually means to use.
+[env]
+_.python.venv = { path = ".venv", create = true }
+UV_PROJECT_ENVIRONMENT = "{{config_root}}/.venv"
+
+# The CLIs the review drivers run. run-local-review-task.sh installs them on a
+# review that runs, and commissioning installs them on a dev box.
+[tools]
+"npm:@anthropic-ai/claude-code" = { version = "2.1.322", allow_builds = ["@anthropic-ai/claude-code"] }
+"npm:@openai/codex" = "0.167.2"
