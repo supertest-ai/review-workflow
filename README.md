@@ -11,16 +11,45 @@ Run directly from GitHub with `uvx`:
 uvx --from git+https://github.com/supertest-ai/review-workflow.git review-workflow --help
 ```
 
-Run a local review against the current branch or pull request:
+Run a local review against the current branch or pull request (writes to `.review/run`
+and records the run in `.reviews/review-workflow/runs/`):
 
 ```bash
-uvx --from git+https://github.com/supertest-ai/review-workflow.git   review-workflow scripted local-review --pr <number>
+uvx --from git+https://github.com/supertest-ai/review-workflow.git \
+  review-workflow local run --pr <number>
 ```
 
-Post the validated summary and Risk profile to the pull request:
+Post the validated summary and Risk profile from `.review/run` to the pull request
+(defaults to `--packet-dir .review/run` and `--head HEAD`):
 
 ```bash
-uvx --from git+https://github.com/supertest-ai/review-workflow.git   review-workflow local post --packet-dir <packet-dir> --pr <number>
+uvx --from git+https://github.com/supertest-ai/review-workflow.git \
+  review-workflow local post --pr <number>
+```
+
+Check whether an approving, untracked local review exists in any branch worktree ledger:
+
+```bash
+uvx --from git+https://github.com/supertest-ai/review-workflow.git \
+  review-workflow local check-approval --pr <number>
+```
+
+## Example `mise.toml`
+
+Pin a commit SHA and wire standalone review tasks with zero shell wrappers:
+
+```toml
+[env]
+REVIEW_WORKFLOW_REF = "<pinned-sha>"
+
+[tasks.review]
+run = 'uvx --from "git+https://github.com/supertest-ai/review-workflow.git@${REVIEW_WORKFLOW_REF}" review-workflow local run'
+
+[tasks.review-post]
+run = 'uvx --from "git+https://github.com/supertest-ai/review-workflow.git@${REVIEW_WORKFLOW_REF}" review-workflow local post'
+
+[tasks.check-approval]
+run = 'uvx --from "git+https://github.com/supertest-ai/review-workflow.git@${REVIEW_WORKFLOW_REF}" review-workflow local check-approval'
 ```
 
 ## Repository configuration

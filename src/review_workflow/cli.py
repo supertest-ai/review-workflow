@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import contextlib
+import fcntl
 import functools
 import hashlib
 import io
@@ -34,7 +35,9 @@ from review_workflow import (
     extract_result,
     follow_up,
     governance,
+    local_approval,
     local_packet,
+    local_run,
     local_summary,
     local_validate,
     planning,
@@ -397,7 +400,7 @@ def packet_build(
 
 @main.group()
 def local() -> None:
-    """Generate and collect local review packets without invoking a model."""
+    """Run, validate, post, and check local reviews."""
 
 
 @local.command("packet")
@@ -1748,8 +1751,9 @@ def local_validate_command(
 @click.option(
     "--packet-dir",
     type=click.Path(path_type=Path),
-    required=True,
-    help="Review run directory produced by local packet or scripted local-review.",
+    default=Path(".review/run"),
+    show_default=True,
+    help="Review run directory produced by local run, local packet, or scripted local-review.",
 )
 @click.option(
     "--pr",
@@ -1772,8 +1776,8 @@ def local_validate_command(
     "head_sha",
     default=None,
     help=(
-        "Commit the reviewed tree is published against. Required when the "
-        "packet was produced before that commit existed, which staged work is."
+        "Commit SHA or ref the reviewed tree is published against. Defaults to "
+        "HEAD when inside a git checkout."
     ),
 )
 @click.option(
@@ -1803,20 +1807,495 @@ def local_post_command(
 ) -> None:
     """Post the local packet summary to the PR."""
 
-    try:
-        summary = local_summary.post_summary(
-            packet_dir,
-            pr_number=pr_number,
-            repo=repo,
-            head_sha=head_sha,
-            from_cache=from_cache,
-            cache_hash=cache_hash,
+    if not packet_dir.is_dir():
+        raise click.ClickException(
+            f"Packet directory {packet_dir} not found; run `review-workflow local run` first."
         )
-    except ValueError as exc:
-        raise click.ClickException(str(exc)) from exc
+    with _packet_dir_lock(packet_dir):
+        manifest = _load_packet_manifest(packet_dir)
+        resolved_head = _resolve_post_head_sha(head_sha, manifest=manifest)
+        _verify_packet_covers_head(manifest, resolved_head)
+        resolved_repo = _resolve_post_repo(manifest, repo)
+        try:
+            summary = local_summary.post_summary(
+                packet_dir,
+                pr_number=pr_number,
+                repo=resolved_repo,
+                head_sha=resolved_head,
+                from_cache=from_cache,
+                cache_hash=cache_hash,
+            )
+        except ValueError as exc:
+            raise click.ClickException(str(exc)) from exc
     click.echo(
         f"Posted local review summary for {summary.repo}#{summary.pr_number} at {summary.head_sha}"
     )
+
+
+@contextlib.contextmanager
+def _packet_dir_lock(packet_dir: Path) -> Iterator[None]:
+    """Serialize concurrent runs and publications sharing a fixed packet directory."""
+
+    resolved = packet_dir.resolve()
+    lock_path = resolved.parent / f"{resolved.name}.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+", encoding="utf-8") as handle:
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise click.ClickException(
+                f"Another review-workflow run is using {packet_dir} (lock {lock_path}). "
+                "Wait for it to finish or pass a distinct --output-dir."
+            ) from exc
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def _load_packet_manifest(packet_dir: Path) -> local_packet.PacketManifest | None:
+    try:
+        return local_packet.PacketManifest.model_validate_json(
+            (packet_dir / "manifest.json").read_text()
+        )
+    except (OSError, ValidationError):
+        return None
+
+
+def _resolve_post_head_sha(
+    head_sha: str | None, *, manifest: local_packet.PacketManifest | None
+) -> str | None:
+    if head_sha is not None:
+        candidate = head_sha.strip()
+        if not candidate:
+            raise click.ClickException("--head must not be empty.")
+        if len(candidate) == 40 and all(c in "0123456789abcdef" for c in candidate.lower()):
+            return candidate
+        resolved = _git_output(["rev-parse", "--verify", f"{candidate}^{{commit}}"]).strip()
+        return resolved or candidate
+    # Head-only packets (produced without review_tree_sha) keep their recorded head
+    # unless the caller explicitly overrides --head, so advancing HEAD never stamps
+    # an unreviewed commit.
+    if manifest is not None and not manifest.review_tree_sha and manifest.head_sha:
+        return None
+    return _git_output(["rev-parse", "--verify", "HEAD^{commit}"]).strip() or None
+
+
+def _verify_packet_covers_head(
+    manifest: local_packet.PacketManifest | None, head_sha: str | None
+) -> None:
+    if not head_sha or manifest is None:
+        return
+    if manifest.review_tree_sha:
+        commit_tree = _git_output(["rev-parse", "--verify", f"{head_sha}^{{tree}}"]).strip()
+        if not commit_tree:
+            raise click.ClickException(
+                f"Cannot verify that commit {head_sha[:12]} matches packet tree "
+                f"{manifest.review_tree_sha[:12]}: commit not found locally."
+            )
+        if commit_tree != manifest.review_tree_sha:
+            raise click.ClickException(
+                f"Packet tree {manifest.review_tree_sha[:12]} does not match "
+                f"{head_sha[:12]}'s tree ({commit_tree[:12]}). "
+                "Re-run `review-workflow local run` for this commit before posting."
+            )
+        return
+    if manifest.head_sha and head_sha != manifest.head_sha:
+        head_tree = _git_output(["rev-parse", "--verify", f"{head_sha}^{{tree}}"]).strip()
+        recorded_tree = _git_output(
+            ["rev-parse", "--verify", f"{manifest.head_sha}^{{tree}}"]
+        ).strip()
+        if not head_tree or not recorded_tree or head_tree != recorded_tree:
+            raise click.ClickException(
+                f"Packet recorded head {manifest.head_sha[:12]} (with no review_tree_sha) "
+                f"and cannot be proved to cover {head_sha[:12]}."
+            )
+
+
+def _resolve_post_repo(
+    manifest: local_packet.PacketManifest | None, repo: str | None
+) -> str | None:
+    if repo is not None:
+        return repo
+    if manifest is not None and manifest.repo:
+        return None
+    return current_repository()
+
+
+@local.command("run")
+@click.option("--repo", default=None, help="Repository owner/name. Defaults to gh repo view.")
+@click.option("--pr", "pr_number", type=int, default=None, help="Pull request number.")
+@click.option(
+    "--base",
+    "base_ref",
+    default=None,
+    help="Base ref or commit SHA. Defaults to merge-base with the PR's base branch or origin/main.",
+)
+@click.option(
+    "--head",
+    "head_sha_arg",
+    default=None,
+    help="Commit SHA the reviewed tree sits on. Defaults to HEAD.",
+)
+@click.option(
+    "--tree",
+    "tree_sha_arg",
+    default=None,
+    help="Tree SHA to review (index must match).",
+)
+@click.option(
+    "--output-dir",
+    type=click.Path(path_type=Path),
+    default=Path(".review/run"),
+    show_default=True,
+    help="Review run directory.",
+)
+@click.option(
+    "--driver",
+    "review_driver",
+    type=click.Choice(["auto", "claude", "codex"]),
+    default="auto",
+    show_default=True,
+    help=(
+        "Reviewer driver. `auto` checks REVIEW_DRIVER, REVIEW_DRIVER_PREFERENCE, "
+        ".env.local, then defaults to claude."
+    ),
+)
+@click.option(
+    "--follow-up",
+    "follow_up_mode",
+    is_flag=True,
+    help="Judge whether committed HEAD addresses the PR's open review threads. Requires --pr.",
+)
+@click.option(
+    "--triage/--no-triage",
+    "triage_enabled",
+    default=True,
+    show_default=True,
+    help="Narrow specialists with triage before fan-out. Pass --no-triage for all specialists.",
+)
+@click.option("--force-full", is_flag=True)
+@click.option("--event-action", default="synchronize")
+@click.option("--sequential", is_flag=True, help="Run reviewers sequentially.")
+@click.option("--codex-bin", default="codex", show_default=True)
+@click.option("--codex-model", default=None, help="Optional model passed to codex exec.")
+@click.option(
+    "--extra-codex-arg",
+    multiple=True,
+    help="Additional argument passed through to each codex exec invocation.",
+)
+@click.option("--claude-bin", default="claude", show_default=True)
+@click.option("--claude-model", default=None, help="Optional model passed to claude -p.")
+@click.option(
+    "--extra-claude-arg",
+    multiple=True,
+    help="Additional argument passed through before the claude -p prompt argument.",
+)
+@click.option(
+    "--json-output",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Optional path for the machine-readable summary JSON.",
+)
+@click.option(
+    "--markdown-output",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Optional path for the Markdown summary.",
+)
+@click.option(
+    "--dismiss-finding",
+    "dismiss_finding",
+    multiple=True,
+    callback=lambda _ctx, _param, value: _parse_dismissal_options(value),
+    help="Dismiss a current packet finding as finding-id:rationale. May be repeated.",
+)
+def local_run_command(
+    *,
+    repo: str | None,
+    pr_number: int | None,
+    base_ref: str | None,
+    head_sha_arg: str | None,
+    tree_sha_arg: str | None,
+    output_dir: Path,
+    review_driver: str,
+    follow_up_mode: bool,
+    triage_enabled: bool,
+    force_full: bool,
+    event_action: str,
+    sequential: bool,
+    codex_bin: str,
+    codex_model: str | None,
+    extra_codex_arg: tuple[str, ...],
+    claude_bin: str,
+    claude_model: str | None,
+    extra_claude_arg: tuple[str, ...],
+    json_output: Path | None,
+    markdown_output: Path | None,
+    dismiss_finding: tuple[local_validate.Dismissal, ...],
+) -> None:
+    """Run one ergonomic local review pass with auto-resolved driver, PR base, and output dir."""
+
+    resolved = _resolve_local_run_or_fail(
+        driver_arg=review_driver,
+        repo=repo,
+        pr_number=pr_number,
+        head_arg=head_sha_arg,
+        base_arg=base_ref,
+        tree_arg=tree_sha_arg,
+        follow_up=follow_up_mode,
+        no_triage=not triage_enabled,
+        codex_model=codex_model,
+        extra_codex_args=extra_codex_arg,
+        claude_model=claude_model,
+        extra_claude_args=extra_claude_arg,
+    )
+    if resolved.follow_up:
+        assert resolved.pr_number is not None
+        with _packet_dir_lock(output_dir):
+            _execute_local_follow_up(
+                repo=repo,
+                pr_number=resolved.pr_number,
+                review_driver=resolved.driver,
+                claude_bin=claude_bin,
+                claude_model=resolved.claude_model,
+                extra_claude_arg=tuple(resolved.extra_claude_args),
+                codex_bin=codex_bin,
+                codex_model=resolved.codex_model,
+                extra_codex_arg=tuple(resolved.extra_codex_args),
+                output_dir=output_dir,
+            )
+        return
+
+    assert resolved.base_sha is not None
+    with _packet_dir_lock(output_dir):
+        _execute_scripted_local_review(
+            repo=repo,
+            pr_number=resolved.pr_number,
+            tree_sha_arg=resolved.tree_sha,
+            head_sha_arg=resolved.head_sha,
+            event_action=event_action,
+            force_full=force_full,
+            base_ref=resolved.base_sha,
+            output_dir=output_dir,
+            codex_bin=codex_bin,
+            codex_model=resolved.codex_model,
+            extra_codex_arg=tuple(resolved.extra_codex_args),
+            review_driver=resolved.driver,
+            claude_bin=claude_bin,
+            claude_model=resolved.claude_model,
+            extra_claude_arg=tuple(resolved.extra_claude_args),
+            sequential=sequential,
+            triage_enabled=triage_enabled,
+            json_output=json_output,
+            markdown_output=markdown_output,
+            dismiss_finding=dismiss_finding,
+            known_pr_head_sha=resolved.head_sha if resolved.pr_number is not None else None,
+        )
+
+
+@local.command("resolve")
+@click.option("--repo", default=None, help="Repository owner/name override.")
+@click.option("--pr", "pr_number", type=int, default=None, help="Pull request number.")
+@click.option("--base", "base_ref", default=None, help="Base ref or commit SHA.")
+@click.option("--head", "head_sha_arg", default=None, help="Commit SHA override.")
+@click.option("--tree", "tree_sha_arg", default=None, help="Tree SHA override.")
+@click.option(
+    "--driver",
+    "review_driver",
+    type=click.Choice(["auto", "claude", "codex"]),
+    default="auto",
+    show_default=True,
+)
+@click.option("--follow-up", "follow_up_mode", is_flag=True)
+@click.option("--triage/--no-triage", "triage_enabled", default=True, show_default=True)
+@click.option("--codex-model", default=None)
+@click.option("--extra-codex-arg", multiple=True)
+@click.option("--claude-model", default=None)
+@click.option("--extra-claude-arg", multiple=True)
+@click.option(
+    "--format",
+    "output_format",
+    type=click.Choice(["json", "shell"]),
+    default="json",
+    show_default=True,
+)
+def local_resolve_command(
+    *,
+    repo: str | None,
+    pr_number: int | None,
+    base_ref: str | None,
+    head_sha_arg: str | None,
+    tree_sha_arg: str | None,
+    review_driver: str,
+    follow_up_mode: bool,
+    triage_enabled: bool,
+    codex_model: str | None,
+    extra_codex_arg: tuple[str, ...],
+    claude_model: str | None,
+    extra_claude_arg: tuple[str, ...],
+    output_format: str,
+) -> None:
+    """Resolve local review inputs (driver, base, tree, head) for thin wrapper scripts."""
+
+    resolved = _resolve_local_run_or_fail(
+        driver_arg=review_driver,
+        repo=repo,
+        pr_number=pr_number,
+        head_arg=head_sha_arg,
+        base_arg=base_ref,
+        tree_arg=tree_sha_arg,
+        follow_up=follow_up_mode,
+        no_triage=not triage_enabled,
+        codex_model=codex_model,
+        extra_codex_args=extra_codex_arg,
+        claude_model=claude_model,
+        extra_claude_args=extra_claude_arg,
+    )
+    if output_format == "shell":
+        click.echo(local_run.render_shell_assignments(resolved))
+    else:
+        click.echo(resolved.model_dump_json(indent=2))
+
+
+def _resolve_local_run_or_fail(
+    *,
+    driver_arg: str,
+    repo: str | None,
+    pr_number: int | None,
+    head_arg: str | None,
+    base_arg: str | None,
+    tree_arg: str | None,
+    follow_up: bool,
+    no_triage: bool,
+    codex_model: str | None,
+    extra_codex_args: tuple[str, ...],
+    claude_model: str | None,
+    extra_claude_args: tuple[str, ...],
+) -> local_run.ResolvedLocalRun:
+    try:
+        repo_root = local_run.git_repo_root()
+        return local_run.resolve_local_run(
+            repo_root,
+            driver_arg=driver_arg,
+            repo=repo,
+            pr_number=pr_number,
+            head_arg=head_arg,
+            base_arg=base_arg,
+            tree_arg=tree_arg,
+            follow_up=follow_up,
+            no_triage=no_triage,
+            codex_model=codex_model,
+            extra_codex_args=extra_codex_args,
+            claude_model=claude_model,
+            extra_claude_args=extra_claude_args,
+        )
+    except (ValueError, subprocess.CalledProcessError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
+@local.command("check-approval")
+@click.option(
+    "--pr",
+    "pr_number",
+    type=int,
+    default=None,
+    help="Pull request number. Resolves head, tree, and merge-base via gh and git.",
+)
+@click.option("--repo", default=None, help="Repository owner/name override.")
+@click.option(
+    "--head",
+    "head_sha_arg",
+    default=None,
+    help="Commit SHA or ref to check. Defaults to HEAD when --pr is omitted.",
+)
+@click.option("--tree", "tree_sha_arg", default=None, help="Explicit tree SHA override.")
+@click.option("--base", "base_ref", default=None, help="Base ref or merge-base SHA override.")
+@click.option("--json", "as_json", is_flag=True, help="Emit machine-readable JSON.")
+def local_check_approval_command(
+    *,
+    pr_number: int | None,
+    repo: str | None,
+    head_sha_arg: str | None,
+    tree_sha_arg: str | None,
+    base_ref: str | None,
+    as_json: bool,
+) -> None:
+    """Verify an approving untracked local review exists in the worktree ledger."""
+
+    try:
+        repo_root = local_run.git_repo_root()
+        head_sha, tree_sha, base_sha = _resolve_approval_target(
+            repo_root,
+            pr_number=pr_number,
+            repo=repo,
+            head_arg=head_sha_arg,
+            tree_arg=tree_sha_arg,
+            base_arg=base_ref,
+        )
+        result = local_approval.check_local_approval(
+            repo_root,
+            base_sha=base_sha,
+            tree_sha=tree_sha,
+            head_sha=head_sha,
+            pr_number=pr_number,
+        )
+    except (ValueError, subprocess.CalledProcessError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    if as_json:
+        click.echo(result.model_dump_json(indent=2))
+    elif result.approved:
+        click.echo(
+            f"review: approve (run {result.run_id}, tree {(result.tree_sha or '')[:12]}, "
+            f"base {result.base_sha[:12]}, {result.artifact_path})"
+        )
+    else:
+        click.echo(f"review: MISSING — {result.reason}")
+
+    if not result.approved:
+        _exit(EXIT_GATE_UNSATISFIED)
+
+
+def _resolve_approval_target(
+    repo_root: Path,
+    *,
+    pr_number: int | None,
+    repo: str | None,
+    head_arg: str | None,
+    tree_arg: str | None,
+    base_arg: str | None,
+) -> tuple[str | None, str | None, str]:
+    if pr_number is not None:
+        refs = local_run.fetch_pr_refs(pr_number, repo=repo)
+        head_sha = local_run.resolve_commit_sha(repo_root, head_arg) if head_arg else refs.head_sha
+        if tree_arg is None or base_arg is None:
+            local_run.ensure_pr_head_commit(repo_root, pr_number, head_sha)
+        tree_sha = tree_arg or local_run.resolve_tree_sha(repo_root, head_sha)
+        if base_arg is None:
+            remote_base = local_run.ensure_remote_branch(
+                repo_root, refs.base_ref, expected_ancestor=refs.base_sha
+            )
+            base_sha = local_run.resolve_merge_base(repo_root, remote_base, head_sha)
+        else:
+            base_sha = local_run.resolve_merge_base(repo_root, base_arg, head_sha)
+        return head_sha, tree_sha, base_sha
+
+    if head_arg is not None:
+        head_sha: str | None = local_run.resolve_commit_sha(repo_root, head_arg)
+    elif tree_arg is not None and base_arg is not None and len(base_arg.strip()) == 40:
+        head_sha = None
+    else:
+        head_sha = local_run.resolve_commit_sha(repo_root, "HEAD")
+
+    tree_sha = tree_arg or (local_run.resolve_tree_sha(repo_root, head_sha) if head_sha else None)
+    if base_arg is not None:
+        base_sha = local_run.resolve_merge_base(repo_root, base_arg, head_sha or "HEAD")
+    else:
+        base_sha = local_run.resolve_merge_base(
+            repo_root, local_run.default_base_ref(repo_root), head_sha or "HEAD"
+        )
+    return head_sha, tree_sha, base_sha
 
 
 @main.group()
@@ -1950,6 +2429,54 @@ def scripted_local_review_command(
 ) -> None:
     """Run one local review pass using scripted local reviewers."""
 
+    _execute_scripted_local_review(
+        repo=repo,
+        pr_number=pr_number,
+        tree_sha_arg=tree_sha_arg,
+        head_sha_arg=head_sha_arg,
+        event_action=event_action,
+        force_full=force_full,
+        base_ref=base_ref,
+        output_dir=output_dir,
+        codex_bin=codex_bin,
+        codex_model=codex_model,
+        extra_codex_arg=extra_codex_arg,
+        review_driver=review_driver,
+        claude_bin=claude_bin,
+        claude_model=claude_model,
+        extra_claude_arg=extra_claude_arg,
+        sequential=sequential,
+        triage_enabled=triage_enabled,
+        json_output=json_output,
+        markdown_output=markdown_output,
+        dismiss_finding=dismiss_finding,
+    )
+
+
+def _execute_scripted_local_review(
+    *,
+    repo: str | None,
+    pr_number: int | None,
+    tree_sha_arg: str | None,
+    head_sha_arg: str | None,
+    event_action: str,
+    force_full: bool,
+    base_ref: str,
+    output_dir: Path | None,
+    codex_bin: str,
+    codex_model: str | None,
+    extra_codex_arg: tuple[str, ...],
+    review_driver: str,
+    claude_bin: str,
+    claude_model: str | None,
+    extra_claude_arg: tuple[str, ...],
+    sequential: bool,
+    triage_enabled: bool,
+    json_output: Path | None,
+    markdown_output: Path | None,
+    dismiss_finding: tuple[local_validate.Dismissal, ...],
+    known_pr_head_sha: str | None = None,
+) -> None:
     # A driver already known to be out of quota cannot review. Note it now, so
     # nothing below pays to rediscover it, but keep going: building the packet
     # needs no driver, and the packet is what the fallback reviews.
@@ -1971,7 +2498,7 @@ def scripted_local_review_command(
             )
         head_sha = head_sha_arg or local_head
         if resolved_pr is not None:
-            remote_head = _pr_head_sha(resolved_repo, resolved_pr)
+            remote_head = known_pr_head_sha or _pr_head_sha(resolved_repo, resolved_pr)
             if remote_head != head_sha:
                 raise click.ClickException(
                     f"PR #{resolved_pr} head is {remote_head[:12]} but --head is "
@@ -2220,6 +2747,33 @@ def scripted_local_follow_up_command(
     would read an approval there as a reviewed diff, and this pass reads threads.
     """
 
+    _execute_local_follow_up(
+        repo=repo,
+        pr_number=pr_number,
+        review_driver=review_driver,
+        claude_bin=claude_bin,
+        claude_model=None,
+        extra_claude_arg=(),
+        codex_bin=codex_bin,
+        codex_model=codex_model,
+        extra_codex_arg=extra_codex_arg,
+        output_dir=output_dir,
+    )
+
+
+def _execute_local_follow_up(
+    *,
+    repo: str | None,
+    pr_number: int,
+    review_driver: str,
+    claude_bin: str,
+    claude_model: str | None,
+    extra_claude_arg: tuple[str, ...],
+    codex_bin: str,
+    codex_model: str | None,
+    extra_codex_arg: tuple[str, ...],
+    output_dir: Path | None,
+) -> None:
     resolved_repo = repo or current_repository()
     owner, name = _repo_parts(resolved_repo, repo_owner="", repo_name="")
     head_sha = _git_output(["rev-parse", "HEAD"]).strip()
@@ -2280,8 +2834,8 @@ def scripted_local_follow_up_command(
             manifest=manifest,
             packet_dir=packet_dir,
             claude_bin=claude_bin,
-            claude_model=None,
-            extra_claude_args=(),
+            claude_model=claude_model,
+            extra_claude_args=extra_claude_arg,
             sequential=True,
             cwd=Path.cwd(),
         )
