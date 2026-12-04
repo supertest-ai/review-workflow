@@ -1300,9 +1300,7 @@ def _recorded_branch_base(base: str, *, head_sha: str) -> str | None:
     """The merge base to record beside a packet, or :data:`None` if git cannot say.
 
     What the next pass compares to decide whether what this one read still
-    bounds the branch's own work. A checkout that cannot resolve the ref — no
-    :code:`origin/main`, a detached probe — records nothing, and the pass after
-    it declines the anchor rather than trusting a base it cannot check.
+    bounds the branch's own work. Each caller decides what :data:`None` means.
     """
 
     try:
