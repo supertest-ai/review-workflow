@@ -2240,7 +2240,6 @@ def reviewer_driver(request):
             f"{driver}_model": "test-model",
             f"extra_{driver}_args": ("--test-option",),
         },
-        **({"claude_bin": "claude"} if driver == "codex" else {}),
     )
 
 
@@ -2359,12 +2358,13 @@ def test_scripted_review_collects_a_verdict_without_a_pull_request(
     def reviewer_process(
         command: list[str], *, input: str, cwd: Path, **kwargs: object
     ) -> subprocess.CompletedProcess[str]:
-        if cli.CLARITY_MODEL in command:
-            # Clarity runs on its own Claude model under either driver.
+        assert command[0] == "reviewer-test"
+        if "You are the clarity reviewer" in input:
+            if driver == "codex":
+                (cwd / command[command.index("--output-last-message") + 1]).write_text(NO_ISSUES)
             return subprocess.CompletedProcess(
                 command, 0, stdout=claude_print_output(NO_ISSUES), stderr=""
             )
-        assert command[0] == "reviewer-test"
         assert "test-model" in command
         assert "--test-option" in command
         assert "+changed = True" in input
@@ -3012,7 +3012,6 @@ def test_run_codex_reviewers_discards_logs_from_a_previous_run(monkeypatch, tmp_
         codex_bin="codex",
         codex_model=None,
         extra_codex_args=(),
-        claude_bin="claude",
         sequential=True,
         cwd=repo,
     )
@@ -3053,7 +3052,6 @@ def test_a_reviewer_that_edits_the_reviewed_checkout_is_not_trusted(
             codex_bin="codex",
             codex_model=None,
             extra_codex_args=(),
-            claude_bin="claude",
         )
     else:
         result = cli._run_claude_reviewers(
@@ -3082,19 +3080,21 @@ def _clarity_and_tests_packet(tmp_path: Path) -> tuple[Path, local_packet.Packet
     return repo, manifest
 
 
-def test_clarity_runs_on_its_own_model_and_its_failure_does_not_fail_the_review(
+def test_clarity_runs_on_the_selected_driver_and_its_failure_does_not_fail_the_review(
     monkeypatch, tmp_path, reviewer_driver
 ) -> None:
     driver, run = reviewer_driver
     repo, manifest = _clarity_and_tests_packet(tmp_path)
-    clarity_models: list[str] = []
+    clarity_commands: list[list[str]] = []
+    specialist_commands: list[list[str]] = []
 
     def reviewer(
         command: list[str], *, input: str, cwd: Path, **_: object
     ) -> subprocess.CompletedProcess[str]:
         if "Review clarity" in input:
-            clarity_models.append(command[command.index("--model") + 1])
+            clarity_commands.append(command)
             return subprocess.CompletedProcess(command, 1, stdout="", stderr="out of quota")
+        specialist_commands.append(command)
         if driver == "codex":
             (cwd / command[command.index("--output-last-message") + 1]).write_text(NO_ISSUES)
         return subprocess.CompletedProcess(
@@ -3112,7 +3112,39 @@ def test_clarity_runs_on_its_own_model_and_its_failure_does_not_fail_the_review(
     )
 
     assert result == 0
-    assert clarity_models == [cli.CLARITY_MODEL]
+    assert len(clarity_commands) == 1
+    assert len(specialist_commands) == 1
+    clarity_command = clarity_commands[0]
+    specialist_command = specialist_commands[0]
+    assert clarity_command[0] == "reviewer-test"
+    assert "--test-option" not in clarity_command
+    if driver == "claude":
+        assert clarity_command[clarity_command.index("--model") + 1] != "test-model"
+    else:
+        clarity_effort = next(
+            arg for arg in clarity_command if arg.startswith("model_reasoning_effort=")
+        )
+        specialist_effort = next(
+            arg for arg in specialist_command if arg.startswith("model_reasoning_effort=")
+        )
+        assert clarity_effort != specialist_effort
+
+
+def test_codex_driver_bins_do_not_require_claude(monkeypatch) -> None:
+    monkeypatch.delenv("HARNESS_AGENT_DRIVER", raising=False)
+    pinned: list[str] = []
+
+    def fake_pin(bin_name: str) -> str:
+        pinned.append(bin_name)
+        return f"/pinned/{bin_name}"
+
+    monkeypatch.setattr(cli, "_pinned_driver_bin", fake_pin)
+
+    claude_bin, codex_bin = cli._driver_bins("codex", claude_bin="claude", codex_bin="codex")
+
+    assert pinned == ["codex"]
+    assert codex_bin == "/pinned/codex"
+    assert claude_bin == "claude"
 
 
 def test_the_harness_driver_runs_no_clarity_reviewer(monkeypatch, tmp_path) -> None:
@@ -3141,7 +3173,6 @@ def test_the_harness_driver_runs_no_clarity_reviewer(monkeypatch, tmp_path) -> N
         codex_bin="codex",
         codex_model=None,
         extra_codex_args=(),
-        claude_bin="claude",
         sequential=True,
         cwd=repo,
     )
@@ -5338,3 +5369,96 @@ def test_a_pull_request_refuses_a_reviewed_head_this_history_orphaned(
     assert decision.no_baseline_reason == "anchor_orphaned"
     assert decision.rejected_prior is not None
     assert decision.rejected_prior.head_sha == orphan
+
+
+@pytest.mark.usefixtures("stub_repository_rules")
+def test_pr_convergence_packet_diffs_from_prior_reviewed_tree_and_includes_branch_deletions(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    repo = GitSandboxFactory(tmp_path / "git-sandboxes").create("pr-convergence-delta")
+    repo.write("README.md", "base\n")
+    base = repo.commit("base")
+    repo.run("switch", "-c", "feature")
+    repo.write("kept.py", "KEPT = 'from first commit'\n")
+    repo.write("tools/review.sh", "#!/usr/bin/env bash\necho old wrapper behavior\n")
+    prior_head = repo.commit("feat: add kept module and review wrapper")
+    prior_tree = repo.run("rev-parse", f"{prior_head}^{{tree}}").stdout.strip()
+    monkeypatch.chdir(repo.path)
+
+    summary = validation_report(head_sha=prior_head)
+    summary.pr_number = 14
+    summary.target_type = "pr"
+    summary.target_id = None
+    summary.branch = None
+    summary.branch_base_sha = base
+    summary.review_tree_sha = prior_tree
+    run_artifact.persist_review_run(
+        run_artifact.build_review_run(
+            summary, publication_level=run_artifact.LOCAL_PUBLICATION_LEVEL
+        ),
+        packet_dir=tmp_path / "prior-packet",
+    )
+
+    repo.run("rm", "tools/review.sh")
+    repo.write("new_module.py", "".join(f"line_{i} = {i}\n" for i in range(220)))
+    head = repo.commit("refactor: replace wrapper with direct CLI")
+    head_tree = repo.run("rev-parse", f"{head}^{{tree}}").stdout.strip()
+
+    monkeypatch.setattr(
+        cli,
+        "classify_review_from_github",
+        lambda *args, **kwargs: classify.ReviewDecision(
+            mode="first",
+            review_intent="implementation-discovery",
+            reason="no prior bot review found",
+            specialists=cli.DEFAULT_FULL_SPECIALISTS,
+            prior_bot_inline_comments=0,
+            prior_bot_pr_comments=0,
+            latest_bot_verdict=None,
+            latest_bot_activity=None,
+            base_sha=None,
+            head_sha=head,
+            files=(),
+            commits_since_review=(),
+        ),
+    )
+
+    def fake_gh(args: list[str]) -> str:
+        if args == ["api", "repos/jkp/coord/pulls/14"]:
+            return json.dumps(
+                {
+                    "title": "Replace review wrapper",
+                    "body": "Removes tools/review.sh.",
+                    "base": {"ref": "main", "sha": base},
+                    "head": {"ref": "feature", "sha": head},
+                }
+            )
+        pytest.fail(f"Unexpected gh call during bounded PR convergence: {args}")
+
+    monkeypatch.setattr(cli, "run_gh", fake_gh)
+
+    output_dir = tmp_path / "packet"
+    manifest = cli._write_local_packet(
+        repo="jkp/coord",
+        pr_number=14,
+        head_sha=head,
+        reviewed_tree=head_tree,
+        base_ref=base,
+        output_dir=output_dir,
+    )
+
+    assert manifest.mode == "escalated"
+    assert manifest.review_intent == "implementation-convergence"
+    assert manifest.base_sha == prior_tree
+    assert manifest.branch_base_sha == base
+    payload = local_packet.PrPayload.model_validate_json(
+        (output_dir / "pr-payload.json").read_text()
+    )
+    assert "--- a/tools/review.sh" in payload.diff
+    assert "-echo old wrapper behavior" in payload.diff
+    assert "new_module.py" in payload.diff
+    assert "kept.py" not in payload.diff
+    behavior_prompt = (output_dir / "prompts" / "behavior.md").read_text()
+    assert "-echo old wrapper behavior" in behavior_prompt
+    assert prior_tree in behavior_prompt
+    assert not any("kept-py" in path for path in manifest.prompt_paths)

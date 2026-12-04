@@ -519,14 +519,13 @@ def _intent_instructions(context: ReviewContext, review_intent: str) -> str:
         )
 
     decision = context.decision
-    base_sha = decision.base_sha or "unknown"
     changed_files = _changed_files_summary(decision)
     commits = _commit_summary(decision)
     prior_findings = _prior_findings_summary(decision)
     return "\n".join(
         [
             "- This is implementation convergence, not fresh discovery.",
-            "- Review the delta since the previous reviewed head and help the PR converge.",
+            "- Review the delta since the previous review and help the PR converge.",
             "- Blocking findings must be one of: an unresolved prior finding, a regression "
             "introduced by the fix, a new issue in newly touched code, or severe design "
             "invalidation with a concrete escape-hatch reason.",
@@ -554,12 +553,22 @@ def _intent_instructions(context: ReviewContext, review_intent: str) -> str:
             "reason given. Restating it is not a finding. Raise it again only by rebutting "
             "that reason in the finding itself, naming what the reason gets wrong. "
             "Set `rebuttal` to that explanation, or null when there is no rebuttal.",
-            f"- Previous reviewed head: {base_sha}.",
-            f"- Changed files since that head: {changed_files}.",
-            f"- Commit messages since that head: {commits}.",
+            _previous_review_line(decision),
+            f"- Changed files since that review: {changed_files}.",
+            f"- Commit messages since that review: {commits}.",
             f"- Prior findings context: {prior_findings}.",
         ]
     )
+
+
+def _previous_review_line(decision: ReviewDecisionRecord) -> str:
+    prior = decision.prior_review_context
+    if prior is not None:
+        if prior.review_tree_sha:
+            return f"- Previous reviewed tree: {prior.review_tree_sha}."
+        if prior.head_sha:
+            return f"- Previous reviewed head: {prior.head_sha}."
+    return f"- Previous reviewed head: {decision.base_sha or 'unknown'}."
 
 
 def _changed_files_summary(decision: ReviewDecisionRecord) -> str:

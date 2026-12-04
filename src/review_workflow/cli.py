@@ -101,6 +101,7 @@ from review_workflow.routing import (
 # restores them only after Moon's cache lookup. They never travel like
 # --no-triage, which is a cache-key argument because it changes specialists.
 CODEX_REVIEW_REASONING_EFFORT = "xhigh"
+CODEX_CLARITY_REASONING_EFFORT = "low"
 
 EXIT_SUCCESS = 0
 EXIT_COMMAND_FAILED = 1
@@ -490,9 +491,9 @@ def _write_local_packet(
             ),
         )
     )
-    rebased_diff = None
+    convergence_diff = None
     if not force_full:
-        decision, rebased_diff = _apply_local_convergence_context(
+        decision, convergence_diff = _apply_local_convergence_context(
             decision=decision,
             pr_number=pr_number,
             head_sha=resolved_head,
@@ -505,6 +506,7 @@ def _write_local_packet(
         pr_number=pr_number,
         head_sha=resolved_head,
         decision=decision,
+        base_sha=decision.base_sha if decision.prior_review_context is not None else None,
         branch_base_sha=branch_base,
         review_tree_sha=reviewed_tree or None,
     )
@@ -534,7 +536,7 @@ def _write_local_packet(
             repo=repo,
             pr_number=pr_number,
             head_sha=resolved_head,
-            diff=rebased_diff,
+            diff=convergence_diff,
         )
     return local_packet.write_packet(
         context=context,
@@ -595,7 +597,12 @@ def _apply_local_convergence_context(
         on_no_baseline=no_baseline.append,
     )
     if plan is not None:
-        return plan.decision, plan.rebased_diff
+        diff = plan.rebased_diff
+        if diff is None and plan.decision.mode in {"first", "escalated"}:
+            diff = _git_output(
+                ["diff", "--no-ext-diff", "--no-color", plan.review_base_sha, head_sha]
+            )
+        return plan.decision, diff
     return _record_no_baseline(decision, no_baseline, prior), None
 
 
@@ -2654,7 +2661,6 @@ def _execute_scripted_local_review(
             manifest=manifest,
             packet_dir=packet_dir,
             codex_bin=codex_bin,
-            claude_bin=claude_bin,
             codex_model=codex_model,
             extra_codex_args=extra_codex_arg,
             sequential=sequential,
@@ -2844,7 +2850,6 @@ def _execute_local_follow_up(
             manifest=manifest,
             packet_dir=packet_dir,
             codex_bin=codex_bin,
-            claude_bin=claude_bin,
             codex_model=codex_model,
             extra_codex_args=extra_codex_arg,
             sequential=True,
@@ -2908,7 +2913,6 @@ def _run_codex_reviewers(
     codex_bin: str,
     codex_model: str | None,
     extra_codex_args: tuple[str, ...],
-    claude_bin: str,
     sequential: bool,
     cwd: Path,
 ) -> int:
@@ -2923,8 +2927,6 @@ def _run_codex_reviewers(
     packet_dir = Path(manifest.output_dir)
     logs_dir = packet_dir / "codex-logs"
     logs_dir.mkdir(parents=True, exist_ok=True)
-    claude_logs_dir = packet_dir / "claude-logs"
-    claude_logs_dir.mkdir(parents=True, exist_ok=True)
     tracked_state_before = _tracked_worktree_state(cwd)
     click.echo(
         f"Running {len(tasks)} Codex reviewer(s)"
@@ -2933,25 +2935,18 @@ def _run_codex_reviewers(
     with _reviewer_read_root(manifest, repo=cwd) as read_root:
 
         def run(task: ReviewTask) -> ReviewerOutcome:
-            if specialist_of(task.name) == CLARITY:
-                return _run_claude_review_task(
-                    task,
-                    claude_bin=claude_bin,
-                    claude_model=CLARITY_MODEL,
-                    extra_claude_args=(),
-                    cwd=cwd,
-                    logs_dir=claude_logs_dir,
-                    read_root=read_root,
-                )
+            is_clarity = specialist_of(task.name) == CLARITY
             return _run_codex_review_task(
                 task,
                 codex_bin=codex_bin,
                 codex_model=codex_model,
-                extra_codex_args=extra_codex_args,
+                extra_codex_args=() if is_clarity else extra_codex_args,
                 cwd=cwd,
                 read_root=read_root,
                 logs_dir=logs_dir,
-                reasoning_effort=CODEX_REVIEW_REASONING_EFFORT,
+                reasoning_effort=(
+                    CODEX_CLARITY_REASONING_EFFORT if is_clarity else CODEX_REVIEW_REASONING_EFFORT
+                ),
             )
 
         if sequential:
@@ -3393,15 +3388,14 @@ def _codex_reviewer_home() -> Iterator[Path]:
 
 
 def _driver_bins(review_driver: str, *, claude_bin: str, codex_bin: str) -> tuple[str, str]:
-    """:code:`claude_bin` and :code:`codex_bin`, with each one this review may launch pinned."""
+    """:code:`claude_bin` and :code:`codex_bin`, with the one this review launches pinned."""
 
     if review_driver == "claude":
         return _pinned_driver_bin(claude_bin), codex_bin
     # A harness driver runs in Codex's place, so Codex never launches.
     if os.environ.get("HARNESS_AGENT_DRIVER"):
         return claude_bin, codex_bin
-    # Clarity runs on Claude under the Codex driver too.
-    return _pinned_driver_bin(claude_bin), _pinned_driver_bin(codex_bin)
+    return claude_bin, _pinned_driver_bin(codex_bin)
 
 
 def _pinned_driver_bin(bin_name: str) -> str:

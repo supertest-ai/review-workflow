@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 
 from conftest import review_context
 from pytest_git_guard import GitSandbox
-from review_workflow import prompt, triage
+from review_workflow import local_packet, prompt, triage
 
 if TYPE_CHECKING:
     import pytest
@@ -125,3 +125,37 @@ def test_prompt_text_is_reproduced_from_root_config() -> None:
     )
     for specialist, concern in concerns.items():
         assert f"- {specialist}: {concern}\n" in triage_prompt
+
+
+def test_convergence_prompt_names_prior_tree_instead_of_rebase_merge_base() -> None:
+    new_base = "1" * 40
+    prior_head = "2" * 40
+    prior_tree = "3" * 40
+    decision = CONTEXT.decision.model_copy(
+        update={
+            "mode": "escalated",
+            "review_intent": "implementation-convergence",
+            "base_sha": new_base,
+            "prior_review_context": local_packet.PriorReviewContext(
+                run_id="prior-run",
+                head_sha=prior_head,
+                review_tree_sha=prior_tree,
+                verdict="approve",
+                completed_at="2026-12-04T10:00:00Z",
+                findings=[],
+            ),
+        }
+    )
+    context = CONTEXT.model_copy(
+        update={
+            "mode": "escalated",
+            "review_intent": "implementation-convergence",
+            "base_sha": new_base,
+            "decision": decision,
+        }
+    )
+
+    rendered = prompt.specialist_prompt(context, "behavior", None, prompt.RepositoryRules())
+
+    assert prior_tree in rendered
+    assert new_base not in rendered
