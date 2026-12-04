@@ -469,6 +469,12 @@ def _write_local_packet(
 ) -> local_packet.PacketManifest:
     owner, name = _repo_parts(repo, repo_owner=repo_owner, repo_name=repo_name)
     resolved_head = head_sha or _pr_head_sha(repo, pr_number)
+    branch_base = _recorded_branch_base(base_ref, head_sha=resolved_head)
+    if branch_base is None:
+        raise click.ClickException(
+            f"Cannot resolve the merge base of {base_ref} and {resolved_head[:12]}, which the "
+            f"diff rules are read from. Fetch {base_ref} or pass --base with a commit SHA."
+        )
     decision = ReviewDecisionRecord.from_decision(
         classify_review_from_github(
             repo,
@@ -478,9 +484,7 @@ def _write_local_packet(
             force_full_override=force_full,
             routing=governance.light_routing(
                 load_local_convergence_routing(), branch_base=branch_base, reviewed=resolved_head
-            )
-            if (branch_base := _recorded_branch_base(base_ref, head_sha=resolved_head))
-            else None,
+            ),
         )
     )
     rebased_diff = None
@@ -498,7 +502,7 @@ def _write_local_packet(
         pr_number=pr_number,
         head_sha=resolved_head,
         decision=decision,
-        branch_base_sha=_recorded_branch_base(base_ref, head_sha=resolved_head),
+        branch_base_sha=branch_base,
         review_tree_sha=reviewed_tree or None,
     )
     if decision.mode == "follow_up":
@@ -518,7 +522,7 @@ def _write_local_packet(
                 pr_number=pr_number,
                 head_sha=resolved_head,
                 decision=decision,
-                branch_base_sha=_recorded_branch_base(base_ref, head_sha=resolved_head),
+                branch_base_sha=branch_base,
                 review_tree_sha=reviewed_tree or None,
             )
     pr_payload: local_packet.PrPayload | None = None

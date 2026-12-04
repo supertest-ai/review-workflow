@@ -32,17 +32,36 @@ def targets(diff: str) -> list[Target]:
 
 def added_lines(diff: str) -> dict[str, set[int]]:
     """The new-side line numbers each file in a unified diff adds."""
-    added: dict[str, set[int]] = {}
-    path: str | None = None
+    return {
+        change.path: {line for line, _ in change.added}
+        for change in changed_lines(diff)
+        if change.added
+    }
+
+
+@dataclass(frozen=True)
+class FileChange:
+    """One file a unified diff changes: the text of its removed lines, and its added lines by new line number."""
+
+    path: str
+    removed: list[str]
+    added: list[tuple[int, str]]
+
+
+def changed_lines(diff: str) -> list[FileChange]:
+    """Each file a unified diff changes that still exists afterwards."""
+    changes: list[FileChange] = []
     line = old_left = new_left = 0
     for text in diff.splitlines():
         if old_left > 0 or new_left > 0:
             if text.startswith("+"):
-                if path is not None:
-                    added.setdefault(path, set()).add(line)
+                if changes:
+                    changes[-1].added.append((line, text[1:]))
                 line += 1
                 new_left -= 1
             elif text.startswith("-"):
+                if changes:
+                    changes[-1].removed.append(text[1:])
                 old_left -= 1
             elif not text.startswith("\\"):
                 line += 1
@@ -50,9 +69,11 @@ def added_lines(diff: str) -> dict[str, set[int]]:
                 new_left -= 1
             continue
         if text.startswith("+++ "):
-            path = text[6:] if text.startswith("+++ b/") else None
+            # A deleted file's new side is /dev/null, and it keeps an empty path.
+            path = text[6:] if text.startswith("+++ b/") else ""
+            changes.append(FileChange(path=path, removed=[], added=[]))
         elif match := _HUNK.match(text):
             old_left = int(match[1] or 1)
             line = int(match[2])
             new_left = int(match[3] or 1)
-    return added
+    return [change for change in changes if change.path]

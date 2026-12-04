@@ -101,6 +101,16 @@ def stub_repository_rules(monkeypatch) -> None:
 
 
 @pytest.fixture
+def fabricated_branch_base(monkeypatch) -> None:
+    """For PR packet tests whose head is fabricated; the branch base and what is read there are not under test."""
+    from review_workflow import diff_findings, governance
+
+    monkeypatch.setattr(cli, "_recorded_branch_base", lambda _base, *, head_sha: "b" * 40)
+    monkeypatch.setattr(governance, "light_routing", lambda routing, **_: routing)
+    monkeypatch.setattr(diff_findings, "between", lambda _base, _reviewed: [])
+
+
+@pytest.fixture
 def codex_quota_stderr() -> str:
     """Keep the quota active for tests that exercise the blocked-driver handoff."""
     return codex_usage_limit_stderr(datetime.now().astimezone() + timedelta(hours=5))

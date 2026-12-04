@@ -196,6 +196,8 @@ def validate_packet(
             outcome = _Outcome(status="no_review", verdict="approve", errors=[], warnings=[])
         case _:
             assert_never(manifest.kind)
+    outcome.findings = [*outcome.findings, *manifest.diff_rule_findings]
+    outcome.finding_count = len(outcome.findings)
     report = ValidationReport(
         **_base_report(manifest).model_dump(),
         **outcome.model_dump(exclude_unset=True),
@@ -474,9 +476,11 @@ def _apply_dismissals(
     report.dismissal_count = len(dismissed_findings)
     # Dismissing every blocking finding turns a changes-requested packet back
     # into an approval. Broken-evidence packets are not re-decided here — the
-    # caller drops their verdict outright.
+    # caller drops their verdict outright. A follow-up's verdict comes from its
+    # threads, which no dismissal answers.
     if (
-        report.status == "complete"
+        report.packet_kind == "specialist"
+        and report.status == "complete"
         and not report.blocking_count
         and not report.missing_results
         and not report.malformed_results

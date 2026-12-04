@@ -169,6 +169,20 @@ class LocalConvergenceConfig(_Config):
         return self
 
 
+class DiffRuleConfig(_Config):
+    """One :code:`[[diff_rules]]` entry: a low-severity finding raised from the diff itself.
+
+    It fires on a changed file under one of its path globs when the diff adds a
+    match of its pattern that the diff does not remove, or brings back a removed
+    line with a different match. Moving a line raises nothing.
+    """
+
+    paths: tuple[str, ...] = Field(min_length=1)
+    pattern: str = Field(min_length=1)
+    title: str = Field(min_length=1)
+    issue: str = Field(min_length=1)
+
+
 class GhConfig(_Config):
     """The :code:`[gh]` table."""
 
@@ -190,6 +204,7 @@ class ReviewWorkflowConfig(_Config):
     local_convergence: LocalConvergenceConfig = LocalConvergenceConfig()
     gh: GhConfig = GhConfig()
     claude: ClaudeConfig = ClaudeConfig()
+    diff_rules: tuple[DiffRuleConfig, ...] = ()
     prompts: dict[str, Any] = {}
 
 

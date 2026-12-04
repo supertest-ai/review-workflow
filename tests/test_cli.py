@@ -43,10 +43,12 @@ from review_workflow import (
     breadcrumbs,
     classify,
     cli,
+    diff_findings,
     driver_quota,
     extract_result,
     follow_up,
     local_packet,
+    local_summary,
     local_validate,
     run_artifact,
 )
@@ -517,6 +519,7 @@ def test_local_changed_files_keeps_non_rename_arrow_paths(monkeypatch) -> None:
     )
 
 
+@pytest.mark.usefixtures("fabricated_branch_base")
 def test_local_packet_writes_no_review_packet(monkeypatch, tmp_path) -> None:
     calls: list[list[str]] = []
 
@@ -574,7 +577,7 @@ def test_local_packet_writes_no_review_packet(monkeypatch, tmp_path) -> None:
     assert all(args[:2] != ["pr", "diff"] for args in calls)
 
 
-@pytest.mark.usefixtures("stub_repository_rules")
+@pytest.mark.usefixtures("stub_repository_rules", "fabricated_branch_base")
 def test_local_packet_clears_generated_files_between_runs(monkeypatch, tmp_path) -> None:
     decisions = [
         ReviewDecision(
@@ -1827,6 +1830,7 @@ def test_default_local_review_dir_creates_unique_runs_under_stable_scope(tmp_pat
     assert first.parent == second.parent
 
 
+@pytest.mark.usefixtures("fabricated_branch_base")
 def test_local_packet_default_writes_generated_run_dir_and_latest(monkeypatch, tmp_path) -> None:
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
@@ -4245,6 +4249,96 @@ def test_branch_packet_reviews_only_the_amend_delta(
     payload = json.loads((tmp_path / "packet" / "pr-payload.json").read_text())
     assert "amended.py" in payload["diff"]
     assert "untouched.py" not in payload["diff"]
+
+
+@pytest.mark.usefixtures("stub_repository_rules")
+def test_branch_packet_raises_a_diff_rule_finding_the_convergence_pass_did_not_read(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    repo = GitSandboxFactory(tmp_path / "git-sandboxes").create("branch-packet-diff-rule")
+    repo.write(
+        ".review-workflow.toml",
+        "[[diff_rules]]\n"
+        'paths = ["*/moon.yml"]\n'
+        "pattern = '--cpus\\s+\\S+'\n"
+        'title = "Width changed"\n'
+        'issue = "Show the measurements."\n',
+    )
+    repo.write("svc/moon.yml", "tasks:\n  test:\n    command: 'nicely --cpus 2 -- pytest'\n")
+    base = repo.commit("base")
+    repo.run("switch", "-c", "feature")
+    repo.write("svc/moon.yml", "tasks:\n  test:\n    command: 'nicely --cpus 4 -- pytest'\n")
+    prior_head = repo.commit("build: change the test task")
+    repo.write("app.py", "value = 1\n")
+    head = repo.commit("feat: unrelated work")
+    monkeypatch.chdir(repo.path)
+    target_id = "branch-feature-diff-rule"
+    _record_prior_run(tmp_path, target_id=target_id, head_sha=prior_head, branch="feature")
+
+    cli._write_branch_local_packet(
+        repo="supertest-ai/supertest",
+        branch="feature",
+        target_id=target_id,
+        base_sha=base,
+        head_sha=head,
+        reviewed_tree=repo.run("rev-parse", "HEAD^{tree}").stdout.strip(),
+        force_full=False,
+        output_dir=tmp_path / "packet",
+    )
+
+    # The pass reviews only app.py; the finding still comes from the whole branch.
+    assert "svc/moon.yml" not in (tmp_path / "packet" / "pr-payload.json").read_text()
+    report = local_validate.validate_packet(tmp_path / "packet")
+    raised = [(f.file, f.line, f.blocking) for f in report.findings if f.title == "Width changed"]
+    assert raised == [("svc/moon.yml", 3, False)]
+    assert "Width changed" in local_summary.render_markdown(report)
+
+
+def test_diff_rules_refuse_a_base_the_checkout_does_not_have(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    repo = GitSandboxFactory(tmp_path / "git-sandboxes").create("diff-rules-unknown-base")
+    repo.write("svc/moon.yml", "tasks: {}\n")
+    head = repo.commit("base")
+    monkeypatch.chdir(repo.path)
+
+    with pytest.raises(ValueError):
+        diff_findings.between("0" * 40, head)
+
+
+def test_diff_rules_are_read_from_the_repository_root(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    repo = GitSandboxFactory(tmp_path / "git-sandboxes").create("diff-rules-from-subdirectory")
+    repo.write(
+        ".review-workflow.toml",
+        '[[diff_rules]]\npaths = ["*/moon.yml"]\npattern = "--cpus 2"\ntitle = "W"\nissue = "I"\n',
+    )
+    repo.write("svc/moon.yml", "command: 'nicely --cpus 1 -- x'\n")
+    base = repo.commit("base")
+    repo.write("svc/moon.yml", "command: 'nicely --cpus 2 -- x'\n")
+    head = repo.commit("build: widen")
+    monkeypatch.chdir(repo.path / "svc")
+
+    assert [f.file for f in diff_findings.between(base, head)] == ["svc/moon.yml"]
+
+
+def test_pr_packet_refuses_a_base_ref_it_cannot_resolve(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    repo = GitSandboxFactory(tmp_path / "git-sandboxes").create("pr-packet-no-origin-main")
+    repo.write("app.py", "value = 1\n")
+    head = repo.commit("base")
+    monkeypatch.chdir(repo.path)
+
+    with pytest.raises(click.ClickException):
+        cli._write_local_packet(
+            repo="supertest-ai/supertest",
+            pr_number=1648,
+            head_sha=head,
+            base_ref="origin/main",
+            output_dir=tmp_path / "packet",
+        )
 
 
 @pytest.mark.usefixtures("stub_repository_rules")

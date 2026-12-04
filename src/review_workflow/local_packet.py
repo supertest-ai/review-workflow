@@ -8,13 +8,16 @@ from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel
 
-from review_workflow import clarity, follow_up
+from review_workflow import clarity, diff_findings, follow_up
 from review_workflow import prompt as prompt_module
 from review_workflow.classify import (
     ReviewIntent,
     ReviewMode,
     ReviewVerdict,
     _review_intent,
+)
+from review_workflow.extract_result import (
+    NormalizedFinding,  # noqa: TC001 — pydantic resolves field annotations at class creation
 )
 from review_workflow.follow_up import (  # noqa: TC001 — pydantic resolves field annotations at class creation
     FollowUpPlan,
@@ -229,6 +232,9 @@ class PacketManifest(BaseModel):
     carried_declines: list[PriorFinding] = []
     decline_blocking_anchors: list[tuple[str, int]] = []
     decline_snapshot_invalid: bool = False
+    # Read off the whole branch, not this pass's diff, so a convergence pass
+    # and a packet restored from cache still carry them.
+    diff_rule_findings: list[NormalizedFinding] = []
 
 
 def write_packet(
@@ -323,6 +329,11 @@ def write_packet(
         results_dir="results",
         prompt_paths=[str(Path(p).relative_to(output_dir)) for p in prompt_paths],
         result_contract=_result_contract(packet_kind),
+        diff_rule_findings=diff_findings.between(
+            context.branch_base_sha, context.review_tree_sha or context.head_sha
+        )
+        if context.branch_base_sha
+        else [],
     )
     (output_dir / "manifest.json").write_text(
         manifest.model_dump_json(indent=2, exclude_unset=True)
