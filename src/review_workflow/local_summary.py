@@ -294,7 +294,13 @@ def _finalize_verdict(summary: LocalSummary) -> None:
 
 def _require_pr_backed_summary(summary: LocalSummary) -> None:
     if summary.pr_number is None:
-        raise ValueError("Cannot publish a branch-only local review to GitHub without a PR.")
+        raise ValueError(
+            "Cannot publish a branch-only local review to GitHub without --pr <number>."
+        )
+    if not summary.repo or "/" not in summary.repo:
+        raise ValueError(
+            "Cannot publish a local review to GitHub without a valid owner/name repository."
+        )
 
 
 def _github_context(summary: LocalSummary) -> github_pr.RenderContext:

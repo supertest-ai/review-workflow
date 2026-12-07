@@ -9,6 +9,7 @@ import subprocess
 import tomllib
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from review_workflow.git_environment import clean_git_env, is_authenticated_proxy
 
@@ -112,19 +113,31 @@ def gh_bytes(
     check: bool = True,
     timeout_seconds: float | None = None,
     cwd: Path | None = None,
+    input_bytes: bytes | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     """Run the GitHub CLI for raw output, optionally returning a non-zero result to the caller."""
     # Subprocess traceback frames contain the environment, including the CLI token.
     try:
-        result = subprocess.run(
-            [*_gh_command(cwd, timeout_seconds), *args],
-            check=False,
-            capture_output=True,
-            stdin=subprocess.DEVNULL,
-            cwd=cwd,
-            timeout=timeout_seconds,
-            env=clean_gh_env(),
-        )
+        if input_bytes is None:
+            result = subprocess.run(
+                [*_gh_command(cwd, timeout_seconds), *args],
+                check=False,
+                capture_output=True,
+                stdin=subprocess.DEVNULL,
+                cwd=cwd,
+                timeout=timeout_seconds,
+                env=clean_gh_env(),
+            )
+        else:
+            result = subprocess.run(
+                [*_gh_command(cwd, timeout_seconds), *args],
+                check=False,
+                capture_output=True,
+                input=input_bytes,
+                cwd=cwd,
+                timeout=timeout_seconds,
+                env=clean_gh_env(),
+            )
     except subprocess.TimeoutExpired as exc:
         error = subprocess.TimeoutExpired("gh", exc.timeout)
     except (OSError, ValueError) as exc:
@@ -149,9 +162,15 @@ def gh(
     *,
     check: bool = True,
     timeout_seconds: float | None = None,
+    input_text: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run the GitHub CLI, optionally returning a non-zero result to the caller."""
-    result = gh_bytes(args, check=check, timeout_seconds=timeout_seconds)
+    result = gh_bytes(
+        args,
+        check=check,
+        timeout_seconds=timeout_seconds,
+        input_bytes=input_text.encode() if input_text is not None else None,
+    )
     return subprocess.CompletedProcess(
         result.args,
         result.returncode,
@@ -201,9 +220,81 @@ def _gh_command(cwd: Path | None, timeout_seconds: float | None) -> list[str]:
     return ["gh"]
 
 
-def run_gh(args: list[str], *, timeout_seconds: float | None = None) -> str:
+def run_gh(
+    args: list[str],
+    *,
+    timeout_seconds: float | None = None,
+    input_text: str | None = None,
+) -> str:
     """:func:`gh` stdout, raising on a non-zero exit."""
-    return gh(args, timeout_seconds=timeout_seconds).stdout
+    return gh(args, timeout_seconds=timeout_seconds, input_text=input_text).stdout
+
+
+_SCP_REMOTE_RE = re.compile(r"^[^@/\s]+@[A-Za-z0-9._-]+:(?P<path>[^\s]+)$")
+_REPO_PART_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def parse_git_remote_repo(url: str) -> str | None:
+    """Extract :code:`owner/name` from a remote git URL, or :data:`None` for local paths."""
+    raw = url.strip()
+    if not raw:
+        return None
+    if "://" in raw:
+        parsed = urlsplit(raw)
+        if parsed.scheme not in {"http", "https", "ssh", "git"} or not parsed.hostname:
+            return None
+        path = parsed.path.lstrip("/")
+    else:
+        match = _SCP_REMOTE_RE.fullmatch(raw)
+        if match is None:
+            return None
+        path = match.group("path").lstrip("/")
+    normalized = path.rstrip("/").removesuffix(".git")
+    parts = [part for part in normalized.split("/") if part]
+    if len(parts) != 2:
+        return None
+    if any(part in {".", ".."} or not _REPO_PART_RE.fullmatch(part) for part in parts):
+        return None
+    return f"{parts[0]}/{parts[1]}"
+
+
+def repo_from_git_origin(cwd: Path | None = None) -> str | None:
+    """Resolve :code:`owner/name` from git remote :code:`origin`, or :data:`None`."""
+    completed = subprocess.run(
+        ["git", "remote", "get-url", "origin"],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=False,
+        env=clean_git_env(),
+    )
+    if completed.returncode != 0:
+        return None
+    return parse_git_remote_repo(completed.stdout)
+
+
+def _normalize_gh_repo(value: str) -> str | None:
+    parsed = parse_git_remote_repo(value)
+    if parsed is not None:
+        return parsed
+    parts = [part for part in value.strip().strip("/").removesuffix(".git").split("/") if part]
+    if len(parts) == 3:
+        parts = parts[1:]
+    if len(parts) != 2:
+        return None
+    if any(part in {".", ".."} or not _REPO_PART_RE.fullmatch(part) for part in parts):
+        return None
+    return f"{parts[0]}/{parts[1]}"
+
+
+def resolve_repository(repo: str | None = None, *, cwd: Path | None = None) -> str | None:
+    """Resolve :code:`owner/name` from an explicit override, :code:`GH_REPO`, or git :code:`origin`."""
+    if repo:
+        return repo
+    gh_repo = os.environ.get("GH_REPO", "").strip()
+    if gh_repo:
+        return _normalize_gh_repo(gh_repo)
+    return repo_from_git_origin(cwd=cwd)
 
 
 def current_repository() -> str:

@@ -140,6 +140,56 @@ def test_review_gh_output_stays_plain_when_the_caller_forces_a_tty(
     assert contract.run_gh(["api", "user"]) == "[]\n"
 
 
+def test_run_gh_forwards_stdin_input_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path_gh: Path
+) -> None:
+    _reviewed_repo(tmp_path, monkeypatch, "https://github.com/example/project.git")
+    _stub(path_gh.parent / "bin/gh", "cat")
+
+    assert (
+        contract.run_gh(
+            ["api", "--method", "POST", "repos/example/project/pulls/1/reviews", "--input", "-"],
+            input_text='{"event":"COMMENT"}',
+        )
+        == '{"event":"COMMENT"}'
+    )
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("https://github.com/supertest-ai/review-workflow.git", "supertest-ai/review-workflow"),
+        ("https://github.com/supertest-ai/review-workflow", "supertest-ai/review-workflow"),
+        ("https://github.com/supertest-ai/review-workflow/", "supertest-ai/review-workflow"),
+        ("https://x-access-token:tok@github.com/org/my.repo.git", "org/my.repo"),
+        ("git@github.com:supertest-ai/nicely.git", "supertest-ai/nicely"),
+        ("ssh://git@github.com/supertest-ai/nicely.git", "supertest-ai/nicely"),
+        ("/tmp/git-sandboxes/origin", None),
+        ("file:///tmp/git-sandboxes/origin", None),
+        ("https://github.com/only-owner", None),
+        ("https://github.com/a/b/c", None),
+        ("", None),
+    ],
+)
+def test_parse_git_remote_repo_extracts_owner_and_name(url: str, expected: str | None) -> None:
+    assert contract.parse_git_remote_repo(url) == expected
+
+
+@pytest.mark.parametrize(
+    ("gh_repo", "expected"),
+    [
+        ("acme/widget", "acme/widget"),
+        ("github.com/acme/widget", "acme/widget"),
+        ("https://github.com/acme/widget.git", "acme/widget"),
+    ],
+)
+def test_resolve_repository_normalizes_gh_repo_before_origin(
+    monkeypatch: pytest.MonkeyPatch, gh_repo: str, expected: str
+) -> None:
+    monkeypatch.setenv("GH_REPO", gh_repo)
+    assert contract.resolve_repository() == expected
+
+
 @pytest.mark.integration
 @pytest.mark.parametrize("failure", ["exit", "launch", "timeout"])
 def test_failed_review_gh_call_keeps_secrets_out_of_long_traceback(

@@ -53,7 +53,7 @@ from review_workflow.classify import (
     classify_review,
     classify_review_from_github,
 )
-from review_workflow.contract import current_repository, run_gh
+from review_workflow.contract import current_repository, resolve_repository, run_gh
 from review_workflow.git_environment import clean_git_env
 from review_workflow.local_packet import ReviewDecisionRecord
 from review_workflow.routing import (
@@ -400,7 +400,7 @@ def packet_build(
 
 @main.group()
 def local() -> None:
-    """Run, validate, post, and check local reviews."""
+    """Converge local reviews on a branch, then post and check approval on a PR."""
 
 
 @local.command("packet")
@@ -1770,15 +1770,14 @@ def local_validate_command(
     type=int,
     default=None,
     help=(
-        "PR number to post the review to. Required when the packet is "
-        "PR-agnostic (built via the cacheable moon task); overrides any "
-        "PR identity already in the manifest."
+        "PR number to post the review to. Required for branch-mode packets; "
+        "overrides any PR identity already in the manifest."
     ),
 )
 @click.option(
     "--repo",
     default=None,
-    help="Repository owner/name override. Defaults to manifest or gh repo view.",
+    help="Repository owner/name override. Defaults to manifest, git remote origin, or gh.",
 )
 @click.option(
     "--head",
@@ -1903,6 +1902,13 @@ def _verify_packet_covers_head(
                 f"{manifest.review_tree_sha[:12]}: commit not found locally."
             )
         if commit_tree != manifest.review_tree_sha:
+            index_tree = _git_output(["write-tree"]).strip()
+            if index_tree and index_tree == manifest.review_tree_sha:
+                raise click.ClickException(
+                    f"Packet tree {manifest.review_tree_sha[:12]} matches your staged index, "
+                    f"not {head_sha[:12]} ({commit_tree[:12]}). "
+                    "Commit the staged changes and push before posting."
+                )
             raise click.ClickException(
                 f"Packet tree {manifest.review_tree_sha[:12]} does not match "
                 f"{head_sha[:12]}'s tree ({commit_tree[:12]}). "
@@ -1921,19 +1927,54 @@ def _verify_packet_covers_head(
             )
 
 
+def _resolve_repo(repo: str | None) -> str:
+    return resolve_repository(repo) or current_repository()
+
+
 def _resolve_post_repo(
     manifest: local_packet.PacketManifest | None, repo: str | None
 ) -> str | None:
     if repo is not None:
         return repo
-    if manifest is not None and manifest.repo:
+    if manifest is not None and manifest.repo and "/" in manifest.repo:
         return None
-    return current_repository()
+    return _resolve_repo(None)
+
+
+def _local_run_next_step_hint(
+    summary: local_summary.LocalSummary | None,
+    *,
+    pr_number: int | None,
+) -> str | None:
+    if summary is None:
+        return None
+    if summary.verdict == "changes-requested":
+        return (
+            "Next: fix blocking findings (or record accepted ones with "
+            "`review-workflow local decline`), stage or commit locally, and rerun "
+            "`review-workflow local run` — no push or `local post` needed until approved."
+        )
+    if summary.verdict == "approve":
+        if pr_number is None:
+            return (
+                "Next: commit if staged, push once, and run "
+                "`review-workflow local post --pr <number>` to publish without re-reviewing."
+            )
+        return f"Next: run `review-workflow local post --pr {pr_number}` to publish the verdict."
+    return None
 
 
 @local.command("run")
-@click.option("--repo", default=None, help="Repository owner/name. Defaults to gh repo view.")
-@click.option("--pr", "pr_number", type=int, default=None, help="Pull request number.")
+@click.option(
+    "--repo", default=None, help="Repository owner/name. Defaults to git remote origin or gh."
+)
+@click.option(
+    "--pr",
+    "pr_number",
+    type=int,
+    default=None,
+    help="Pull request number (omit for branch-mode local convergence).",
+)
 @click.option(
     "--base",
     "base_ref",
@@ -2043,11 +2084,17 @@ def local_run_command(
     markdown_output: Path | None,
     dismiss_finding: tuple[local_validate.Dismissal, ...],
 ) -> None:
-    """Run one ergonomic local review pass with auto-resolved driver, PR base, and output dir."""
+    """Run one local review pass against staged or committed branch changes (or a PR with --pr).
 
+    Prefer branch mode (omit --pr) while iterating: fix findings, stage or
+    commit locally, and rerun until approved, then push once and publish with
+    review-workflow local post --pr <number>.
+    """
+
+    resolved_repo = resolve_repository(repo)
     resolved = _resolve_local_run_or_fail(
         driver_arg=review_driver,
-        repo=repo,
+        repo=resolved_repo,
         pr_number=pr_number,
         head_arg=head_sha_arg,
         base_arg=base_ref,
@@ -2063,7 +2110,7 @@ def local_run_command(
         assert resolved.pr_number is not None
         with _packet_dir_lock(output_dir):
             _execute_local_follow_up(
-                repo=repo,
+                repo=resolved_repo,
                 pr_number=resolved.pr_number,
                 review_driver=resolved.driver,
                 claude_bin=claude_bin,
@@ -2078,8 +2125,8 @@ def local_run_command(
 
     assert resolved.base_sha is not None
     with _packet_dir_lock(output_dir):
-        _execute_scripted_local_review(
-            repo=repo,
+        summary = _execute_scripted_local_review(
+            repo=resolved_repo,
             pr_number=resolved.pr_number,
             tree_sha_arg=resolved.tree_sha,
             head_sha_arg=resolved.head_sha,
@@ -2101,6 +2148,10 @@ def local_run_command(
             dismiss_finding=dismiss_finding,
             known_pr_head_sha=resolved.head_sha if resolved.pr_number is not None else None,
         )
+    hint = _local_run_next_step_hint(summary, pr_number=resolved.pr_number)
+    if hint:
+        click.echo("")
+        click.echo(hint)
 
 
 @local.command("resolve")
@@ -2149,7 +2200,7 @@ def local_resolve_command(
 
     resolved = _resolve_local_run_or_fail(
         driver_arg=review_driver,
-        repo=repo,
+        repo=resolve_repository(repo),
         pr_number=pr_number,
         head_arg=head_sha_arg,
         base_arg=base_ref,
@@ -2237,7 +2288,7 @@ def local_check_approval_command(
         head_sha, tree_sha, base_sha = _resolve_approval_target(
             repo_root,
             pr_number=pr_number,
-            repo=repo,
+            repo=resolve_repository(repo, cwd=repo_root),
             head_arg=head_sha_arg,
             tree_arg=tree_sha_arg,
             base_arg=base_ref,
@@ -2485,12 +2536,12 @@ def _execute_scripted_local_review(
     markdown_output: Path | None,
     dismiss_finding: tuple[local_validate.Dismissal, ...],
     known_pr_head_sha: str | None = None,
-) -> None:
+) -> local_summary.LocalSummary | None:
     # A driver already known to be out of quota cannot review. Note it now, so
     # nothing below pays to rediscover it, but keep going: building the packet
     # needs no driver, and the packet is what the fallback reviews.
     quota_block = driver_quota.active_block(review_driver, state_dir=driver_quota.state_dir())
-    resolved_repo = repo or current_repository()
+    resolved_repo = _resolve_repo(repo)
     reviewed_tree = _reviewed_tree(tree_sha_arg)
     resolved_pr = pr_number
     target: ReviewTarget
@@ -2711,6 +2762,7 @@ def _execute_scripted_local_review(
                 detail=_validation_pointer(validation_json),
             )
         _exit(exit_code, detail=_validation_pointer(validation_json))
+    return summary
 
 
 @scripted.command("local-follow-up")
@@ -2782,7 +2834,7 @@ def _execute_local_follow_up(
     extra_codex_arg: tuple[str, ...],
     output_dir: Path | None,
 ) -> None:
-    resolved_repo = repo or current_repository()
+    resolved_repo = _resolve_repo(repo)
     owner, name = _repo_parts(resolved_repo, repo_owner="", repo_name="")
     head_sha = _git_output(["rev-parse", "HEAD"]).strip()
     pushed_head = _pr_head_sha(resolved_repo, pr_number)

@@ -874,7 +874,7 @@ def test_post_summary_pr_number_override_accepts_branch_only_packet(monkeypatch,
 
 def test_post_summary_posts_local_findings_inline(monkeypatch, tmp_path) -> None:
     monkeypatch.chdir(tmp_path)
-    calls: list[list[str]] = []
+    calls: list[tuple[list[str], str | None]] = []
     packet_dir = tmp_path / "packet"
     prompts_dir = packet_dir / "prompts"
     results_dir = packet_dir / "results"
@@ -895,8 +895,8 @@ def test_post_summary_posts_local_findings_inline(monkeypatch, tmp_path) -> None
         )
     )
 
-    def fake_run_gh(args: list[str], **_: object) -> str:
-        calls.append(args)
+    def fake_run_gh(args: list[str], *, input_text: str | None = None, **_: object) -> str:
+        calls.append((args, input_text))
         if args[:3] == ["api", "--paginate", "--slurp"] and "/pulls/1648/files" in args[3]:
             return (
                 '[[{"filename":"scripts/foo.py","patch":"@@ -11,1 +11,2 @@\\n'
@@ -913,13 +913,17 @@ def test_post_summary_posts_local_findings_inline(monkeypatch, tmp_path) -> None
     summary = local_summary.post_summary(packet_dir)
 
     assert summary.verdict == "changes-requested"
-    inline_calls = [
-        call
-        for call in calls
-        if call[:3] == ["api", "--method", "POST"] and "/pulls/1648/comments" in call[3]
+    inline_reviews = [
+        (args, body)
+        for args, body in calls
+        if args[:3] == ["api", "--method", "POST"]
+        and "/pulls/1648/reviews" in args[3]
+        and body is not None
     ]
-    assert len(inline_calls) == 1
-    assert any("The output writer is untested." in item for item in inline_calls[0])
+    assert len(inline_reviews) == 1
+    payload = json.loads(inline_reviews[0][1])
+    assert len(payload["comments"]) == 1
+    assert "The output writer is untested." in payload["comments"][0]["body"]
 
 
 def test_post_summary_renders_dismissed_findings_without_inline_comments(
@@ -970,7 +974,8 @@ def test_post_summary_renders_dismissed_findings_without_inline_comments(
     inline_calls = [
         call
         for call in calls
-        if call[:3] == ["api", "--method", "POST"] and "/pulls/1648/comments" in call[3]
+        if call[:3] == ["api", "--method", "POST"]
+        and ("/pulls/1648/comments" in call[3] or "/pulls/1648/reviews" in call[3])
     ]
     assert inline_calls == []
     pr_comment_calls = [c for c in calls if len(c) >= 2 and c[0] == "pr" and c[1] == "comment"]

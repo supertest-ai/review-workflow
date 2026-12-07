@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+import subprocess
 from functools import partial
 
 import pytest
@@ -201,3 +203,113 @@ def test_finding_maps_to_the_correct_side_of_the_patch(
         assert position is not None
         assert position.path == "scripts/example.py"
         assert (position.line, position.side, position.text) == expected
+
+
+_PATCH_FILES = [
+    {
+        "filename": "scripts/example.py",
+        "patch": (
+            "@@ -10,4 +10,5 @@\n context\n-def old_name():\n"
+            "+def new_name():\n+    validate()\n final\n"
+        ),
+    },
+    {"filename": "scripts/other.py", "patch": "@@ -1,2 +1,3 @@\n header\n+handle()\n footer\n"},
+]
+
+
+def _finding(
+    path: str, line: int, *, specialist: str = "tests", title: str = "F"
+) -> report.Finding:
+    return report.Finding.from_json(
+        recorded_finding(
+            specialist, path, line, severity="medium", title=title, issue=f"Issue {line}."
+        )
+    )
+
+
+def _publish_with_fake_gh(
+    monkeypatch: pytest.MonkeyPatch,
+    findings: tuple[report.Finding, ...],
+    *,
+    existing_comments: list[dict[str, object]] | None = None,
+    fail_batch: bool = False,
+    fail_comment_path: str | None = None,
+) -> tuple[str, list[str], list[list[str]]]:
+    reviews: list[str] = []
+    singles: list[list[str]] = []
+
+    def fake_run_gh(args: list[str], *, input_text: str | None = None, **_: object) -> str:
+        if args[:3] == ["api", "--paginate", "--slurp"]:
+            return json.dumps(
+                [existing_comments or []] if "/comments" in args[3] else [_PATCH_FILES]
+            )
+        if args[:3] == ["api", "--method", "POST"] and args[3].endswith("/reviews"):
+            reviews.append(input_text or "")
+            if fail_batch:
+                raise subprocess.CalledProcessError(1, args, stderr="HTTP 422: unresolvable line")
+        if args[:3] == ["api", "--method", "POST"] and args[3].endswith("/comments"):
+            singles.append(args)
+            if fail_comment_path and f"path={fail_comment_path}" in args:
+                raise subprocess.CalledProcessError(1, args, stderr="HTTP 422: line outside hunk")
+        return ""
+
+    monkeypatch.setattr(github_pr.contract, "run_gh", fake_run_gh)
+    summary = github_pr.publish(
+        repository="supertest-ai/supertest",
+        pr_number="1545",
+        head_sha="head123",
+        context=CONTEXT,
+        results={},
+        findings=findings,
+        missing=[],
+        unparseable=[],
+    )
+    return summary, reviews, singles
+
+
+def test_publish_batches_mapped_findings_into_one_comment_review_and_deduplicates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first = _finding("scripts/example.py", 11, title="First")
+    second = _finding("scripts/example.py", 12, specialist="security", title="Second")
+    third = _finding("scripts/other.py", 2, specialist="runtime", title="Third")
+    dup = _finding("scripts/example.py", 13, title="Already posted")
+    unmappable = _finding("scripts/example.py", 999, title="Outside diff")
+
+    summary, reviews, singles = _publish_with_fake_gh(
+        monkeypatch,
+        (first, second, third, first, dup, unmappable),
+        existing_comments=[
+            {
+                "user": {"login": "github-actions[bot]"},
+                "path": dup.file,
+                "side": "RIGHT",
+                "line": 13,
+                "body": dup.comment_body,
+            }
+        ],
+    )
+
+    assert len(reviews) == 1 and not singles
+    payload = json.loads(reviews[0])
+    assert payload["commit_id"] == "head123"
+    assert [(c["path"], c["line"], c["side"], c["body"]) for c in payload["comments"]] == [
+        ("scripts/example.py", 11, "RIGHT", first.comment_body),
+        ("scripts/example.py", 12, "RIGHT", second.comment_body),
+        ("scripts/other.py", 2, "RIGHT", third.comment_body),
+    ]
+    assert "scripts/example.py:999" in summary
+
+
+def test_publish_falls_back_to_individual_comments_when_batch_review_is_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    good = _finding("scripts/example.py", 11, title="Good")
+    bad = _finding("scripts/other.py", 2, specialist="runtime", title="Bad")
+
+    summary, reviews, singles = _publish_with_fake_gh(
+        monkeypatch, (good, bad), fail_batch=True, fail_comment_path=bad.file
+    )
+
+    assert len(reviews) == 1 and len(singles) == 2
+    assert "scripts/other.py:2: HTTP 422: line outside hunk" in summary

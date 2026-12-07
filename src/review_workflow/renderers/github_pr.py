@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 from dataclasses import dataclass
@@ -257,6 +258,8 @@ def publish(
     skipped = 0
     unposted: list[UnpostedFinding] = []
     failed: list[str] = []
+    pending: list[tuple[Finding, DiffPosition]] = []
+    seen = set(existing)
     for finding in findings:
         position = comment_position(finding, positions)
         if position is None:
@@ -267,20 +270,36 @@ def publish(
             unposted.append(UnpostedFinding(finding=finding, reason=reason))
             continue
         key = (finding.file, position.side, position.line, finding.comment_body)
-        if key in existing:
+        if key in seen:
             skipped += 1
             continue
+        seen.add(key)
+        pending.append((finding, position))
+
+    if pending:
         try:
-            post_inline_comment(
+            post_inline_review(
                 repository=repository,
                 pr_number=pr_number,
                 head_sha=head_sha,
-                finding=finding,
-                position=position,
+                comments=pending,
             )
-            posted += 1
-        except subprocess.CalledProcessError as exc:
-            failed.append(f"{finding.file}:{finding.line}: {(exc.stderr or exc.stdout).strip()}")
+            posted += len(pending)
+        except subprocess.CalledProcessError:
+            for finding, position in pending:
+                try:
+                    post_inline_comment(
+                        repository=repository,
+                        pr_number=pr_number,
+                        head_sha=head_sha,
+                        finding=finding,
+                        position=position,
+                    )
+                    posted += 1
+                except subprocess.CalledProcessError as exc:
+                    failed.append(
+                        f"{finding.file}:{finding.line}: {(exc.stderr or exc.stdout).strip()}"
+                    )
 
     summary = build_summary(
         context=render_context,
@@ -454,6 +473,40 @@ def existing_inline_comments(repository: str, pr_number: str) -> set[tuple[str, 
             continue
         existing.add((str(comment.get("path")), side, int(line), str(comment.get("body"))))
     return existing
+
+
+def post_inline_review(
+    *,
+    repository: str,
+    pr_number: str,
+    head_sha: str,
+    comments: Sequence[tuple[Finding, DiffPosition]],
+) -> None:
+    """Publish all mapped inline findings in a single COMMENT pull-request review."""
+    payload = {
+        "commit_id": head_sha,
+        "event": "COMMENT",
+        "comments": [
+            {
+                "path": finding.file,
+                "line": position.line,
+                "side": position.side,
+                "body": finding.comment_body,
+            }
+            for finding, position in comments
+        ],
+    }
+    contract.run_gh(
+        [
+            "api",
+            "--method",
+            "POST",
+            f"repos/{repository}/pulls/{pr_number}/reviews",
+            "--input",
+            "-",
+        ],
+        input_text=json.dumps(payload),
+    )
 
 
 def post_inline_comment(

@@ -11,28 +11,19 @@ Run directly from GitHub with `uvx`:
 uvx --from git+https://github.com/supertest-ai/review-workflow.git review-workflow --help
 ```
 
-Run a local review against the current branch or pull request (writes to `.review/run`
-and records the run in `.reviews/review-workflow/runs/`):
+Converge locally in branch mode (omit `--pr`, keep `.review/` and `.reviews/` gitignored),
+then push and publish once (verifies `HEAD^{tree} == review_tree_sha` without re-reviewing):
 
 ```bash
-uvx --from git+https://github.com/supertest-ai/review-workflow.git \
-  review-workflow local run --pr <number>
+RW="uvx --from git+https://github.com/supertest-ai/review-workflow.git review-workflow"
+$RW local run                       # fix findings (or `local decline`) and rerun until approve
+git commit -m "..." && git push     # commit if staged, push once
+$RW local post --pr <number>        # post summary, batched inline review, and verdict once
+$RW local check-approval --pr <number>
 ```
 
-Post the validated summary and Risk profile from `.review/run` to the pull request
-(defaults to `--packet-dir .review/run` and `--head HEAD`):
-
-```bash
-uvx --from git+https://github.com/supertest-ai/review-workflow.git \
-  review-workflow local post --pr <number>
-```
-
-Check whether an approving, untracked local review exists in any branch worktree ledger:
-
-```bash
-uvx --from git+https://github.com/supertest-ai/review-workflow.git \
-  review-workflow local check-approval --pr <number>
-```
+For the full agent workflow (driver flags, declines, exit `15` manual recovery), see
+[`skills/local-review-loop/SKILL.md`](skills/local-review-loop/SKILL.md).
 
 ## Example `mise.toml`
 

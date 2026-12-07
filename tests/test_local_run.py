@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import fcntl
 import json
+import stat
 from typing import TYPE_CHECKING
 
 import pytest
 from click.testing import CliRunner
-from conftest import packet_manifest, write_manifest
+from conftest import NO_ISSUES, finding, packet_manifest, specialist_answer, write_manifest
 from pytest_git_guard import GitSandbox, GitSandboxFactory
 from review_workflow import cli, local_run
 
@@ -266,3 +267,118 @@ def test_local_run_refuses_concurrent_access_to_locked_output_dir(
             assert not ran
         finally:
             fcntl.flock(held.fileno(), fcntl.LOCK_UN)
+
+
+def _write_codex_stub(path: Path, payload: str) -> Path:
+    path.write_text(
+        "#!/usr/bin/env python3\n"
+        "import sys\n"
+        "args = sys.argv[1:]\n"
+        "if args and args[0] == 'doctor':\n"
+        "    print('{}')\n"
+        "    raise SystemExit(0)\n"
+        "out_idx = args.index('--output-last-message') + 1\n"
+        "with open(args[out_idx], 'w', encoding='utf-8') as fh:\n"
+        f"    fh.write({payload!r})\n"
+    )
+    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+    return path
+
+
+def test_branch_mode_local_run_converges_then_posts_and_passes_check_approval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _origin, repo, base_sha, _initial_head = _clone_with_origin(tmp_path, "branch-loop")
+    repo.run("remote", "set-url", "origin", "https://github.com/example/standalone.git")
+    monkeypatch.chdir(repo.path)
+    monkeypatch.delenv("HARNESS_AGENT_DRIVER", raising=False)
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+
+    # Stage an uncommitted edit so round 1 reviews the index tree in branch mode.
+    repo.write("app.py", "value = 10\n")
+    repo.run("add", "app.py")
+
+    def forbid_gh(*args: object, **_kwargs: object) -> str:
+        raise AssertionError(f"branch-mode local run must not call gh: {args}")
+
+    monkeypatch.setattr(cli, "run_gh", forbid_gh)
+    monkeypatch.setattr(local_run, "run_gh", forbid_gh)
+
+    blocking_stub = _write_codex_stub(
+        tmp_path / "codex-round1",
+        specialist_answer(
+            finding("app.py", 1, "high", "Value must be validated.", title="Validate value")
+        ),
+    )
+    round1 = CliRunner().invoke(
+        cli.main,
+        [
+            "local",
+            "run",
+            "--driver",
+            "codex",
+            "--no-triage",
+            "--codex-bin",
+            str(blocking_stub),
+        ],
+    )
+    assert round1.exit_code == 0, round1.output
+    assert "changes-requested" in round1.output
+
+    # Fix the finding, stage locally, and rerun branch convergence until approved.
+    repo.write("app.py", "value = max(0, 10)\n")
+    repo.run("add", "app.py")
+    approve_stub = _write_codex_stub(tmp_path / "codex-round2", NO_ISSUES)
+    round2 = CliRunner().invoke(
+        cli.main,
+        [
+            "local",
+            "run",
+            "--driver",
+            "codex",
+            "--no-triage",
+            "--codex-bin",
+            str(approve_stub),
+        ],
+    )
+    assert round2.exit_code == 0, round2.output
+    assert "approve" in round2.output
+
+    manifest_path = repo.path / ".review/run/manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    assert manifest["pr_number"] is None
+    assert manifest["repo"] == "example/standalone"
+    # Verify local post also auto-resolves origin when manifest.repo is non-qualified.
+    manifest["repo"] = "local"
+    manifest_path.write_text(json.dumps(manifest))
+
+    # Posting before committing staged work refuses rather than publishing an unreviewed HEAD.
+    uncommitted = CliRunner().invoke(cli.main, ["local", "post", "--pr", "99"])
+    assert uncommitted.exit_code != 0
+
+    # Commit the approved staged tree once without adding untracked .review/ or .reviews/.
+    repo.run("commit", "-m", "feat: validate value")
+    committed_head = repo.run("rev-parse", "HEAD").stdout.strip()
+
+    gh_calls: list[list[str]] = []
+
+    def fake_pr_gh(args: list[str], **_kwargs: object) -> str:
+        gh_calls.append(args)
+        if args[:3] == ["api", "--paginate", "--slurp"]:
+            return "[[]]"
+        if args[:2] == ["api", "repos/example/standalone/pulls/99"]:
+            return f"{committed_head} main {base_sha}\n"
+        return ""
+
+    monkeypatch.setattr(cli.local_summary.github_pr.contract, "run_gh", fake_pr_gh)
+    monkeypatch.setattr(local_run, "run_gh", fake_pr_gh)
+
+    posted = CliRunner().invoke(cli.main, ["local", "post", "--pr", "99"])
+    assert posted.exit_code == 0, posted.output
+    assert f"example/standalone#99 at {committed_head}" in posted.output
+    assert any(
+        call[:3] == ["pr", "comment", "99"] and "example/standalone" in call for call in gh_calls
+    )
+
+    checked = CliRunner().invoke(cli.main, ["local", "check-approval", "--pr", "99"])
+    assert checked.exit_code == 0, checked.output
