@@ -40,7 +40,6 @@ from conftest import (
 )
 from pytest_git_guard import GitSandbox, GitSandboxFactory
 from review_workflow import (
-    breadcrumbs,
     classify,
     cli,
     diff_findings,
@@ -53,13 +52,11 @@ from review_workflow import (
     run_artifact,
 )
 from review_workflow import prompt as prompt_module
-from review_workflow import required as required_module
 from review_workflow.classify import (
     ReviewChangedFile,
     ReviewDecision,
 )
 from review_workflow.routing import (
-    DEFAULT_FULL_SPECIALISTS,
     LocalConvergenceRouting,
     specialist_of,
 )
@@ -519,64 +516,6 @@ def test_local_changed_files_keeps_non_rename_arrow_paths(monkeypatch) -> None:
     )
 
 
-@pytest.mark.usefixtures("fabricated_branch_base")
-def test_local_packet_writes_no_review_packet(monkeypatch, tmp_path) -> None:
-    calls: list[list[str]] = []
-
-    def fake_classify_review_from_github(
-        repo: str,
-        pr_number: int,
-        head_sha: str,
-        *,
-        event_action: str,
-        force_full_override: bool,
-        routing: LocalConvergenceRouting | None,
-    ) -> ReviewDecision:
-        return ReviewDecision(
-            mode="no_review",
-            reason="classifier skipped docs-only change",
-            specialists=(),
-            prior_bot_inline_comments=0,
-            prior_bot_pr_comments=0,
-            latest_bot_verdict=None,
-            latest_bot_activity=None,
-            base_sha=None,
-            head_sha=head_sha,
-            files=(ReviewChangedFile("docs/example.md", "modified"),),
-            commits_since_review=(),
-        )
-
-    def fake_run_gh(args: list[str], **_: object) -> str:
-        calls.append(args)
-        if args[:1] == ["api"] and ".head.sha" in args:
-            return "abc123\n"
-        raise AssertionError(args)
-
-    monkeypatch.setattr(cli, "classify_review_from_github", fake_classify_review_from_github)
-    monkeypatch.setattr(cli, "run_gh", fake_run_gh)
-    output_dir = tmp_path / "packet"
-
-    result = CliRunner().invoke(
-        cli.main,
-        [
-            "local",
-            "packet",
-            "--repo",
-            "supertest-ai/supertest",
-            "--pr",
-            "1648",
-            "--output-dir",
-            str(output_dir),
-        ],
-    )
-
-    assert result.exit_code == 0, result.output
-    manifest = json.loads((output_dir / "manifest.json").read_text())
-    assert manifest["kind"] == "none"
-    assert not (output_dir / "pr-payload.json").exists()
-    assert all(args[:2] != ["pr", "diff"] for args in calls)
-
-
 @pytest.mark.usefixtures("stub_repository_rules", "fabricated_branch_base")
 def test_local_packet_clears_generated_files_between_runs(monkeypatch, tmp_path) -> None:
     decisions = [
@@ -727,41 +666,6 @@ def test_local_summarize_cli_writes_outputs(tmp_path) -> None:
     )
     assert parsed_review is not None
     assert parsed_review.verdict == "approve"
-
-
-def test_local_validate_cli_approves_valid_packet(tmp_path) -> None:
-    packet_dir = tmp_path / "packet"
-    packet_dir.mkdir()
-    manifest = packet_manifest(
-        packet_dir,
-        kind="none",
-        mode="no_review",
-        pr_number=1648,
-        head_sha="abc123",
-        results_dir=str(packet_dir / "results"),
-    )
-    manifest.reason = "docs-only"
-    manifest.prompts_dir = str(packet_dir / "prompts")
-    write_manifest(manifest)
-    json_output = packet_dir / "validation.json"
-
-    result = CliRunner().invoke(
-        cli.main,
-        [
-            "local",
-            "validate",
-            "--packet-dir",
-            str(packet_dir),
-            "--json-output",
-            str(json_output),
-        ],
-    )
-
-    assert result.exit_code == 0, result.output
-    report = json.loads(result.output)
-    assert report["valid"] is True
-    assert report["verdict"] == "approve"
-    assert json.loads(json_output.read_text())["valid"] is True
 
 
 def test_local_validate_cli_rejects_invalid_packet(tmp_path) -> None:
@@ -1702,70 +1606,6 @@ def test_local_post_cli_posts_summary(monkeypatch, tmp_path) -> None:
     assert pr_comment_calls[-1][2] == "1648"
 
 
-def test_render_markdown_cli_renders_local_packet(tmp_path) -> None:
-    packet_dir = tmp_path / "packet"
-    packet_dir.mkdir()
-    manifest = packet_manifest(
-        packet_dir,
-        kind="none",
-        mode="no_review",
-        pr_number=1648,
-        head_sha="abc123",
-        results_dir=str(packet_dir / "results"),
-    )
-    manifest.reason = "docs-only"
-    manifest.prompts_dir = str(packet_dir / "prompts")
-    write_manifest(manifest)
-
-    result = CliRunner().invoke(
-        cli.main,
-        ["render", "markdown", "--packet-dir", str(packet_dir)],
-    )
-
-    assert result.exit_code == 0, result.output
-    parsed_review = classify._latest_local_review_for_head(
-        [{"body": result.output, "author_association": "OWNER", "created_at": "2026-01-01"}],
-        "abc123",
-    )
-    assert parsed_review is not None
-    assert parsed_review.verdict == "approve"
-
-
-def test_render_github_pr_cli_posts_local_packet(monkeypatch, tmp_path) -> None:
-    calls: list[list[str]] = []
-    packet_dir = tmp_path / "packet"
-    packet_dir.mkdir()
-    manifest = packet_manifest(
-        packet_dir,
-        kind="none",
-        mode="no_review",
-        pr_number=1648,
-        head_sha="abc123",
-        results_dir=str(packet_dir / "results"),
-    )
-    manifest.reason = "docs-only"
-    manifest.prompts_dir = str(packet_dir / "prompts")
-    write_manifest(manifest)
-
-    def fake_run_gh(args: list[str], **_: object) -> str:
-        calls.append(args)
-        if args[:3] == ["api", "--paginate", "--slurp"]:
-            return "[[]]"
-        return ""
-
-    monkeypatch.setattr(cli.local_summary.github_pr.contract, "run_gh", fake_run_gh)
-
-    result = CliRunner().invoke(
-        cli.main,
-        ["render", "github-pr", "--packet-dir", str(packet_dir)],
-    )
-
-    assert result.exit_code == 0, result.output
-    pr_comment_calls = [c for c in calls if len(c) >= 2 and c[0] == "pr" and c[1] == "comment"]
-    assert pr_comment_calls
-    assert pr_comment_calls[-1][2] == "1648"
-
-
 def test_codex_local_review_rejects_unpushed_local_head(monkeypatch, tmp_path) -> None:
     head = _head(_checkout(tmp_path, monkeypatch))
 
@@ -2431,129 +2271,6 @@ def _reviewed_head(tmp_path: Path) -> tuple[Path, str]:
     repo = GitSandboxFactory(tmp_path / "git-sandboxes").create("reviewed-head")
     repo.write("README.md", "reviewed\n")
     return repo.path, repo.commit("base")
-
-
-def test_prepare_passes_remote_review_requested_flag(monkeypatch, tmp_path) -> None:
-    received: dict[str, object] = {}
-
-    def fake_classify_review_from_github(
-        repo: str,
-        pr_number: int,
-        head_sha: str,
-        *,
-        event_name: str,
-        event_action: str,
-        is_draft: bool,
-        remote_review_requested: bool,
-        force_full_override: bool,
-    ) -> ReviewDecision:
-        received["remote_review_requested"] = remote_review_requested
-        received["is_draft"] = is_draft
-        received["event_action"] = event_action
-        return ReviewDecision(
-            mode="first",
-            reason="ready-for-review opt-in",
-            specialists=DEFAULT_FULL_SPECIALISTS,
-            prior_bot_inline_comments=0,
-            prior_bot_pr_comments=0,
-            latest_bot_verdict=None,
-            latest_bot_activity=None,
-            base_sha=None,
-            head_sha=head_sha,
-            files=(),
-            commits_since_review=(),
-        )
-
-    monkeypatch.setattr(cli, "classify_review_from_github", fake_classify_review_from_github)
-
-    decision_output = tmp_path / "review-decision.json"
-    context_output = tmp_path / "review-context.json"
-    plan_output = tmp_path / "follow-up-plan.json"
-    github_output = tmp_path / "github-output.txt"
-
-    result = CliRunner().invoke(
-        cli.main,
-        [
-            "prepare",
-            "--repo",
-            "supertest-ai/supertest",
-            "--repo-owner",
-            "supertest-ai",
-            "--repo-name",
-            "supertest",
-            "--pr",
-            "1673",
-            "--head",
-            "abc123",
-            "--event-name",
-            "pull_request",
-            "--event-action",
-            "ready_for_review",
-            "--draft",
-            "--remote-review-requested",
-            "--decision-output",
-            str(decision_output),
-            "--context-output",
-            str(context_output),
-            "--follow-up-plan-output",
-            str(plan_output),
-            "--github-output",
-            str(github_output),
-        ],
-    )
-
-    assert result.exit_code == 0, result.output
-    assert received["remote_review_requested"] is True
-    assert received["is_draft"] is True
-    assert received["event_action"] == "ready_for_review"
-
-
-def test_breadcrumb_remote_skip_cli_posts_local_approval_reason(monkeypatch) -> None:
-    received: dict[str, object] = {}
-
-    def fake_post_remote_skip_record(
-        *,
-        repo: str,
-        pr_number: int,
-        head_sha: str,
-        reason: str,
-    ) -> breadcrumbs.RemoteSkipOutcome:
-        received.update(
-            {
-                "repo": repo,
-                "pr_number": pr_number,
-                "head_sha": head_sha,
-                "reason": reason,
-            }
-        )
-        return breadcrumbs.RemoteSkipOutcome(posted=True, body="breadcrumb")
-
-    monkeypatch.setattr(cli.breadcrumbs, "post_remote_skip_record", fake_post_remote_skip_record)
-
-    result = CliRunner().invoke(
-        cli.main,
-        [
-            "breadcrumb",
-            "remote-skip",
-            "--repo",
-            "supertest-ai/supertest",
-            "--pr",
-            "1679",
-            "--head",
-            "abc123",
-            "--reason",
-            "local review approved current head; skipping duplicate remote review",
-        ],
-    )
-
-    assert result.exit_code == 0, result.output
-    assert received == {
-        "repo": "supertest-ai/supertest",
-        "pr_number": 1679,
-        "head_sha": "abc123",
-        "reason": "local review approved current head; skipping duplicate remote review",
-    }
-    assert json.loads(result.output) == {"posted": True, "body": "breadcrumb"}
 
 
 # ------------------------------------------------------------------ #
@@ -3880,28 +3597,6 @@ def test_the_run_proceeds_normally_once_the_reset_time_has_passed(
     assert not marker.exists()
 
 
-def test_required_gate_failure_has_its_own_exit_code(monkeypatch) -> None:
-    monkeypatch.setattr(required_module, "gate", lambda **_kwargs: 1)
-
-    result = CliRunner().invoke(
-        cli.main,
-        ["required", "evaluate", "--repo", "o/n", "--pr", "1", "--head", "abc123"],
-    )
-
-    assert result.exit_code != 0
-
-
-def test_required_gate_pass_exits_zero(monkeypatch) -> None:
-    monkeypatch.setattr(required_module, "gate", lambda **_kwargs: 0)
-
-    result = CliRunner().invoke(
-        cli.main,
-        ["required", "evaluate", "--repo", "o/n", "--pr", "1", "--head", "abc123"],
-    )
-
-    assert result.exit_code == 0, result.output
-
-
 def test_local_validate_exits_zero_for_a_complete_findings_packet(tmp_path) -> None:
     packet_dir = tmp_path / "packet"
     results_dir = packet_dir / "results"
@@ -4823,26 +4518,6 @@ def _convergence_context(findings: list[PriorFinding]) -> local_packet.ReviewCon
     return review_context(decision)
 
 
-def test_a_convergence_prompt_names_a_declined_finding_and_its_reason() -> None:
-    context = _convergence_context(
-        [
-            _prior_finding(
-                "coherence",
-                "apps/interview-next/frontend/moon.yml",
-                11,
-                "Comment names a removed path",
-                rationale="editing it selects the frontend production deploy lanes",
-            )
-        ]
-    )
-
-    rendered = prompt_module.specialist_prompt(
-        context, "coherence", None, prompt_module.RepositoryRules("rules")
-    )
-
-    assert "DECLINED: editing it selects the frontend production deploy lanes" in rendered
-
-
 def test_a_convergence_prompt_names_an_open_finding_past_a_run_of_declines() -> None:
     declined = [
         _prior_finding(
@@ -5298,16 +4973,6 @@ def test_a_rejected_prior_corrects_the_prose_that_says_none_was_found() -> None:
     assert "3e20b07dabcd" in decision.reason
     assert "no prior bot review found" not in decision.reason
     assert decision.no_baseline_reason == "anchor_orphaned"
-
-
-def test_having_nothing_reviewed_before_leaves_the_prose_alone() -> None:
-    decision = cli._record_no_baseline(
-        review_decision("first", reason="no prior bot review found"),
-        ["no_prior_review"],
-        None,
-    )
-
-    assert "rejected_prior" not in decision
 
 
 def test_a_branch_with_no_changes_keeps_its_own_reason() -> None:

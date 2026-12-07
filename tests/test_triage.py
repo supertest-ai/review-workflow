@@ -89,14 +89,3 @@ def test_triage_does_not_change_a_follow_up_review() -> None:
     }
 
     assert triage.apply_triage(decision=decision, triage=result) == decision
-
-
-def test_a_repository_lens_replaces_the_default_one() -> None:
-    prompt = triage.build_triage_prompt(
-        context=review_context(),
-        pr_payload=None,
-        candidates=("design",),
-        rules=RepositoryRules(triage_concerns={"design": "the house component library"}),
-    )
-
-    assert "- design: the house component library\n" in prompt

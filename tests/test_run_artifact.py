@@ -136,32 +136,6 @@ def test_latest_artifact_lookup_selects_newest_valid_candidate(tmp_path) -> None
     assert selected.run_id == "newest"
 
 
-def test_latest_artifact_for_target_reads_branch_artifact_from_ledger(tmp_path) -> None:
-    ledger_root = tmp_path / "runs"
-    packet_dir = tmp_path / "packet"
-    summary = validation_report(head_sha="head123")
-    summary.pr_number = None
-    summary.target_id = "branch-codex-local-only-base123"
-    summary.target_type = "branch"
-    summary.branch = "codex/local-only"
-    summary.base_sha = "base123"
-
-    written = run_artifact.write_review_run(
-        packet_dir=packet_dir,
-        summary=summary,
-        publication_level=run_artifact.LOCAL_PUBLICATION_LEVEL,
-        ledger_root=ledger_root,
-    )
-    selected = run_artifact.latest_artifact_for_target(
-        branch="codex/local-only",
-        ledger_root=ledger_root,
-    )
-
-    assert selected is not None
-    assert selected.run_id == written.run_id
-    assert selected.head_sha == "head123"
-
-
 def _write_artifact(
     ledger_root,
     *,

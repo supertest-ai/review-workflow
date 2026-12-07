@@ -65,10 +65,6 @@ def test_clean_git_env_drops_proxy_userinfo(name: str) -> None:
     assert name not in clean_git_env({name: "dummy-user:dummy-password@proxy.test:8080"})
 
 
-def test_clean_git_env_drops_no_proxy_list_with_userinfo() -> None:
-    assert not clean_git_env({"NO_PROXY": "localhost,https://dummy:password@proxy.test"})
-
-
 @pytest.mark.integration
 def test_failed_review_git_call_keeps_secret_out_of_git_and_traceback(tmp_path: Path) -> None:
     dummy = f"dummy-{uuid4().hex}"

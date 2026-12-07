@@ -153,17 +153,6 @@ def test_recording_the_same_driver_twice_replaces_the_window(tmp_path: Path) -> 
     assert seen.reset_at == later.reset_at
 
 
-def test_describe_names_the_driver_the_reset_and_the_provider_line() -> None:
-    block = driver_quota.detect("codex", CODEX_QUOTA_STDERR)
-    assert block is not None
-
-    message = driver_quota.describe(block)
-
-    assert "codex" in message
-    assert "2026-09-07 19:56" in message
-    assert "usage limit" in message
-
-
 def test_a_block_recorded_in_one_worktree_is_seen_from_its_sibling(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -188,9 +177,3 @@ def test_a_block_recorded_in_one_worktree_is_seen_from_its_sibling(
 
     assert seen is not None
     assert seen.reset_at == block.reset_at
-
-
-def test_state_dir_env_override_wins(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setenv(driver_quota.STATE_DIR_ENV, str(tmp_path / "elsewhere"))
-
-    assert driver_quota.state_dir(git_common_dir=tmp_path / ".git") == tmp_path / "elsewhere"

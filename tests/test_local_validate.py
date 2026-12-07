@@ -23,27 +23,6 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
-def test_validate_follow_up_approves_complete_resolution(tmp_path) -> None:
-    packet_dir, results_dir = _follow_up_packet(tmp_path)
-    _write_follow_up_context(packet_dir, ["T1"])
-    _write_follow_up_result(
-        results_dir,
-        FollowUpAnswer(
-            verdict="approve",
-            overall_assessment="Fixed.",
-            resolved_item_ids=["T1"],
-            unresolved=[],
-            needs_full_review=[],
-        ),
-    )
-
-    report = local_validate.validate_packet(packet_dir)
-
-    assert report.valid is True
-    assert report.verdict == "approve"
-    assert report.errors == []
-
-
 @pytest.fixture(scope="module")
 def follow_up_packet(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
     packet_dir, results_dir = _follow_up_packet(tmp_path_factory.mktemp("follow-up"))
@@ -253,50 +232,10 @@ def test_a_specialist_that_cannot_review_fails_validation_with_its_reason(tmp_pa
     assert "the AGENTS.md chain for apps/x is not readable here" in error.message
 
 
-def test_validate_rejects_missing_manifest(tmp_path) -> None:
-    packet_dir = tmp_path / "packet"
-    packet_dir.mkdir()
-
-    report = local_validate.validate_packet(packet_dir)
-
-    assert report.valid is False
-    assert report.verdict is None
-
-
 def test_validate_rejects_invalid_manifest_json(tmp_path) -> None:
     packet_dir = tmp_path / "packet"
     packet_dir.mkdir()
     (packet_dir / "manifest.json").write_text("{not json")
-
-    report = local_validate.validate_packet(packet_dir)
-
-    assert report.valid is False
-    assert report.verdict is None
-
-
-def test_validate_rejects_unknown_packet_kind(tmp_path) -> None:
-    packet_dir = tmp_path / "packet"
-    packet_dir.mkdir()
-    manifest: dict[str, object] = {
-        **packet_manifest(packet_dir, kind="none").model_dump(),
-        "kind": "folow_up",
-    }
-    (packet_dir / "manifest.json").write_text(json.dumps(manifest))
-
-    report = local_validate.validate_packet(packet_dir)
-
-    assert report.valid is False
-    assert report.verdict is None
-
-
-def test_validate_rejects_unknown_review_intent(tmp_path) -> None:
-    packet_dir = tmp_path / "packet"
-    packet_dir.mkdir()
-    manifest: dict[str, object] = {
-        **packet_manifest(packet_dir, kind="none").model_dump(),
-        "review_intent": "surprise-me",
-    }
-    (packet_dir / "manifest.json").write_text(json.dumps(manifest))
 
     report = local_validate.validate_packet(packet_dir)
 

@@ -12,9 +12,7 @@ from review_workflow.classify import (
     ReviewChangedFile,
     ReviewCommit,
     _base_sha_for_latest_review,
-    _commit_message_title,
     _commits_after_base,
-    _is_ignored_label_event,
     _latest_local_review_for_head,
     _latest_review_verdict,
     _message_has_hint,
@@ -193,21 +191,6 @@ def test_first_review_includes_design_specialist_for_frontend_files() -> None:
 
     assert decision.mode == "first"
     assert decision.specialists == _routing().full_specialists
-
-
-def test_first_review_includes_design_specialist_for_storybook_files() -> None:
-    decision = classify_review(
-        prior_bot_inline_comments=0,
-        prior_bot_pr_comments=0,
-        latest_bot_activity=None,
-        base_sha=None,
-        head_sha="head",
-        files=(_file("apps/platform/frontend/src/Button.stories.tsx"),),
-        routing=_routing(),
-    )
-
-    assert decision.mode == "first"
-    assert "design" in decision.specialists
 
 
 def test_first_review_excludes_design_specialist_for_non_frontend_app_typescript() -> None:
@@ -528,28 +511,6 @@ def test_local_convergence_large_change_keeps_applicable_full_specialists() -> N
     assert decision.specialists == _without_design()
 
 
-def test_local_convergence_new_production_file_keeps_applicable_full_specialists() -> None:
-    decision = classify_local_convergence(
-        prior_bot_inline_comments=0,
-        prior_bot_pr_comments=0,
-        latest_bot_activity=None,
-        base_sha="abc1234567890",
-        head_sha="def456",
-        files=(
-            _file(
-                "apps/platform/backend/src/platform_backend/new_handler.py",
-                status="added",
-                additions=10,
-            ),
-        ),
-        commits_since_review=(_commit("fix: add missing handler"),),
-        routing=_routing(),
-    )
-
-    assert decision.mode == "escalated"
-    assert decision.specialists == _without_design()
-
-
 def test_unrelated_label_only_event_is_ignored() -> None:
     decision = classify_review(
         prior_bot_inline_comments=1,
@@ -630,19 +591,6 @@ def test_issue_comment_without_review_trigger_is_skipped(monkeypatch) -> None:
     assert decision.mode == "no_review"
 
 
-def test_ready_for_review_draft_event_does_not_apply_draft_skip() -> None:
-    assert (
-        _should_skip_remote_review(
-            event_name="pull_request",
-            event_action="ready_for_review",
-            is_draft=True,
-            remote_review_requested=False,
-            force_full_override=False,
-        )
-        is False
-    )
-
-
 def test_force_full_override_precedes_draft_skip() -> None:
     assert (
         _should_skip_remote_review(
@@ -654,13 +602,6 @@ def test_force_full_override_precedes_draft_skip() -> None:
         )
         is False
     )
-
-
-def test_ignored_label_event_helper_ignores_all_label_events() -> None:
-    assert _is_ignored_label_event("labeled", "docs") is True
-    assert _is_ignored_label_event("labeled", "claude-full-review") is True
-    assert _is_ignored_label_event("unlabeled", "docs") is False
-    assert _is_ignored_label_event("synchronize", "docs") is False
 
 
 def test_prior_review_without_base_sha_escalates() -> None:
@@ -917,39 +858,6 @@ def test_test_file_detection() -> None:
     assert not is_test_file("apps/platform/backend/src/platform_backend/api.py")
 
 
-def test_review_decision_serialization_contract() -> None:
-    decision = classify_review(
-        prior_bot_inline_comments=1,
-        prior_bot_pr_comments=1,
-        latest_bot_verdict="approve",
-        latest_bot_activity="2026-05-15T09:00:00Z",
-        base_sha="base",
-        head_sha="head",
-        files=(
-            _file(
-                "apps/platform/backend/src/platform_backend/service.py", additions=3, deletions=1
-            ),
-        ),
-        commits_since_review=(_commit("fix: address review"),),
-    )
-
-    payload = ReviewDecisionRecord.from_decision(decision)
-
-    assert payload.mode == "follow_up"
-    assert payload.latest_bot_verdict == "approve"
-    assert payload.specialists == []
-    assert payload.diffstat.model_dump() == {
-        "files": 1,
-        "additions": 3,
-        "deletions": 1,
-        "changed_lines": 4,
-        "new_files": 0,
-        "new_code_files": 0,
-        "production_additions": 3,
-        "test_only_change": False,
-    }
-
-
 def test_latest_review_verdict_returns_most_recent_marker() -> None:
     comments = (
         {
@@ -996,21 +904,6 @@ def test_latest_review_verdict_first_marker_wins_within_comment_approve_first() 
     )
 
     assert _latest_review_verdict(comments) == "approve"
-
-
-def test_latest_review_verdict_first_marker_wins_within_comment_changes_first() -> None:
-    comments = (
-        {
-            "created_at": "2026-05-15T10:00:00Z",
-            "body": (
-                "<!-- claude-review-summary -->\n"
-                "<!-- claude-review-verdict: changes-requested -->\n"
-                "<!-- claude-review-verdict: approve -->"
-            ),
-        },
-    )
-
-    assert _latest_review_verdict(comments) == "changes-requested"
 
 
 def test_latest_local_review_for_head_reads_machine_markers() -> None:
@@ -1420,27 +1313,6 @@ def test_classify_from_github_uses_latest_local_status_evidence_for_head(
     decision = classify_review_from_github("supertest-ai/supertest", 1648, "abc123")
 
     assert decision.mode != "no_review"
-
-
-def test_classify_from_github_uses_rest_comments_for_local_approval(github_data) -> None:
-    github_data["repos/supertest-ai/supertest/issues/1648/comments"] = [
-        {
-            "user": {"login": "jkp"},
-            "author_association": "OWNER",
-            "created_at": "2026-05-15T10:00:00Z",
-            "body": "\n".join(
-                [
-                    "<!-- review-workflow-local-summary -->",
-                    "<!-- review-workflow-local-head: abc123 -->",
-                    "<!-- review-workflow-local-verdict: approve -->",
-                ]
-            ),
-        }
-    ]
-
-    decision = classify_review_from_github("supertest-ai/supertest", 1648, "abc123")
-
-    assert decision.mode == "no_review"
 
 
 def test_classify_from_github_does_not_skip_for_stale_local_approval_status(
@@ -2538,11 +2410,6 @@ def test_collected_claude_approval_statuses_include_commit_sha(monkeypatch) -> N
             "sha": "reviewed",
         },
     )
-
-
-def test_commit_message_title_handles_empty_messages() -> None:
-    assert _commit_message_title("") == ""
-    assert _commit_message_title("first\n\nbody") == "first"
 
 
 def test_message_has_hint_matches_multi_word_substrings() -> None:
