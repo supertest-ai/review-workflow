@@ -54,6 +54,28 @@ def test_detect_reads_a_relative_reset_window() -> None:
 
 
 @pytest.mark.parametrize(
+    "line",
+    [
+        "Error: QUOTA_EXHAUSTED for model gemini-4-neon",
+        "rpc error: code = ResourceExhausted desc = RESOURCE_EXHAUSTED",
+        "MODEL_CAPACITY_EXHAUSTED: no capacity available",
+        "quota exceeded; quotaResetDelay=180s",
+        "quota exceeded; quotaResetTimeStamp=2026-12-09T04:00:00Z",
+        "Rate limit reached. Resets in 2 hours.",
+        "Model quota resets in 45 minutes.",
+    ],
+)
+def test_detect_recognizes_antigravity_quota_errors(line: str) -> None:
+    now = datetime(2026, 9, 4, 1, 0, tzinfo=UTC)
+
+    block = driver_quota.detect("antigravity", line, now=now)
+
+    assert block is not None
+    assert block.driver == "antigravity"
+    assert block.reset_at > now
+
+
+@pytest.mark.parametrize(
     "text",
     [
         "",
@@ -61,6 +83,7 @@ def test_detect_reads_a_relative_reset_window() -> None:
         "ERROR: unexpected status 404 Not Found (chatgpt.com/backend-api/codex/models)",
         "codex_skills_extension::host_service: failed to install system skills: "
         "Directory not empty (os error 66)",
+        "Connection resets in 30 seconds after idle timeout.",
     ],
 )
 def test_detect_ignores_output_that_is_not_a_quota_refusal(text: str) -> None:

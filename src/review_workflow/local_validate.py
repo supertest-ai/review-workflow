@@ -54,6 +54,8 @@ class _PacketIdentity(BaseModel):
     mode: str | None
     review_intent: str | None
     review_driver: str | None
+    review_model: str | None = None
+    review_effort: str | None = None
     review_origin: str | None
     reason: str | None
     repo: str | None
@@ -199,7 +201,7 @@ def validate_packet(
     outcome.findings = [*outcome.findings, *manifest.diff_rule_findings]
     outcome.finding_count = len(outcome.findings)
     report = ValidationReport(
-        **_base_report(manifest).model_dump(),
+        **_base_report(manifest).model_dump(exclude_unset=True),
         **outcome.model_dump(exclude_unset=True),
         dismissed_findings=[],
         dismissal_count=0,
@@ -610,7 +612,7 @@ def _schema_errors(exc: ValidationError) -> str:
 
 
 def _base_report(manifest: PacketManifest) -> _PacketIdentity:
-    return _PacketIdentity(
+    identity = _PacketIdentity(
         schema_version=2,
         source="local",
         packet_version=manifest.packet_version,
@@ -631,6 +633,11 @@ def _base_report(manifest: PacketManifest) -> _PacketIdentity:
         head_sha=manifest.head_sha,
         output_dir=manifest.output_dir,
     )
+    if manifest.review_model is not None:
+        identity.review_model = manifest.review_model
+    if manifest.review_effort is not None:
+        identity.review_effort = manifest.review_effort
+    return identity
 
 
 def _invalid_report(
@@ -690,12 +697,16 @@ def _specialists_from_manifest(manifest: PacketManifest) -> list[str]:
 # first. Codex writes its closing message via ``--output-last-message`` and its
 # launch failures to stderr — a reviewer that never started has only the
 # latter. Claude's own diagnostics land on stderr too (its stdout IS the result
-# file, so it is empty in this case). The reviewer dispatcher clears these
-# directories per run, so nothing here can quote an earlier pass.
+# file, so it is empty in this case). Antigravity writes a non-structured error
+# or response to last-message.md and its launch errors to stderr. The reviewer
+# dispatcher clears these directories per run, so nothing here can quote an
+# earlier pass.
 _REVIEWER_LOG_FILES = (
     "codex-logs/{specialist}.last-message.md",
     "codex-logs/{specialist}.stderr.log",
     "claude-logs/{specialist}.stderr.log",
+    "antigravity-logs/{specialist}.last-message.md",
+    "antigravity-logs/{specialist}.stderr.log",
 )
 _REVIEWER_LOG_EXCERPT_CHARS = 500
 _ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")

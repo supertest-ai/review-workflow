@@ -227,6 +227,8 @@ class PacketManifest(BaseModel):
     prompt_paths: list[str]
     result_contract: str
     review_driver: str | None = None
+    review_model: str | None = None
+    review_effort: str | None = None
     review_origin: Literal["ci", "local"] | None = None
     same_tree_declines: list[PriorFinding] = []
     carried_declines: list[PriorFinding] = []

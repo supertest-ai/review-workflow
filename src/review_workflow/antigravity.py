@@ -1,0 +1,444 @@
+"""Opt-in Antigravity (:code:`agy`) review driver isolation, preflight, and stream framing.
+
+The driver runs only on macOS, pins :code:`agy` to :data:`TESTED_AGY_VERSION`,
+and launches every subprocess from a clean environment inside an empty
+temporary wrapper directory with no :code:`.git` ancestor so workspace hooks,
+MCP servers, rules, skills, :code:`AGENTS.md`, and :code:`GEMINI.md` in the
+reviewed tree never load or execute.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import pwd
+import shutil
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
+
+TESTED_AGY_VERSION = "1.5.27"
+"""The only :code:`agy` CLI version whose confinement has been proven."""
+
+DEFAULT_MODEL = "gemini-4-neon"
+REVIEW_EFFORT = "high"
+CLARITY_EFFORT = "low"
+"""Reasoning effort the Antigravity driver uses for clarity reviewers."""
+
+# Passed via --settings on every review call to deny shell, write, URL, and MCP
+# tools and confine file reads to the wrapper workspace.
+SETTINGS: dict[str, object] = {
+    "agentMode": "",
+    "toolPermission": "request-review",
+    "enableTerminalSandbox": True,
+    "allowNonWorkspaceAccess": False,
+    "disableSlashCommands": True,
+    "permissions": {
+        "deny": [
+            "command(*)",
+            "write_file(*)",
+            "read_url(*)",
+            "execute_url(*)",
+            "mcp(*)",
+        ]
+    },
+}
+
+_PREFLIGHT_TIMEOUT_SECONDS = 30
+_MISE_INSTALL_TIMEOUT_SECONDS = 300
+
+
+class AntigravityPreflightError(RuntimeError):
+    """Raised when the Antigravity driver cannot safely run on this host."""
+
+
+@dataclass(frozen=True, slots=True)
+class AntigravityRunOutput:
+    """Parsed fields from one :code:`agy --output-format stream-json` run."""
+
+    model: str | None
+    structured_output: object | None
+    status: str | None
+    error: str | None
+    response: str | None
+
+
+def require_macos() -> None:
+    """Fail loudly on any platform other than macOS."""
+
+    if sys.platform != "darwin":
+        raise AntigravityPreflightError(
+            "The antigravity review driver is supported only on macOS "
+            "(it relies on macOS Keychain-backed authentication without a token file)."
+        )
+
+
+def resolve_bin(bin_name: str = "agy", *, version: str = TESTED_AGY_VERSION) -> str:
+    """Return an absolute path for *bin_name*, pinning :code:`agy` via :code:`mise`.
+
+    When *bin_name* is :code:`"agy"`, resolves :code:`agy@<version>` once through
+    :code:`mise where` (installing it on demand with :code:`mise install`) so the
+    driver never depends on whatever :code:`agy` sits on :code:`PATH` and never
+    runs :code:`agy` through :code:`mise` at invocation time.
+    """
+
+    if Path(bin_name).is_absolute():
+        if Path(bin_name).is_file():
+            return bin_name
+        raise AntigravityPreflightError(f"Antigravity binary not found at `{bin_name}`.")
+    if bin_name == "agy":
+        return _resolve_pinned_agy(version=version)
+    found = shutil.which(bin_name)
+    if found:
+        return found
+    raise AntigravityPreflightError(
+        f"Could not locate `{bin_name}` on PATH; install `agy` before using --driver antigravity."
+    )
+
+
+def _resolve_pinned_agy(*, version: str) -> str:
+    """Resolve :code:`agy@<version>` through :code:`mise`, installing it if missing."""
+
+    mise_bin = shutil.which("mise")
+    if not mise_bin:
+        raise AntigravityPreflightError(
+            f"Could not locate `mise` on PATH to resolve pinned `agy@{version}`; "
+            "install mise or pass an absolute --antigravity-bin path."
+        )
+    spec = f"agy@{version}"
+    with tempfile.TemporaryDirectory(prefix="review-agy-mise-") as mise_cwd:
+        where_run = _run_mise([mise_bin, "where", spec], cwd=Path(mise_cwd))
+        if where_run.returncode != 0:
+            install_run = _run_mise(
+                [mise_bin, "install", spec],
+                cwd=Path(mise_cwd),
+                timeout=_MISE_INSTALL_TIMEOUT_SECONDS,
+            )
+            if install_run.returncode != 0:
+                detail = (install_run.stderr or install_run.stdout).strip()
+                raise AntigravityPreflightError(
+                    f"Failed to install pinned `{spec}` via mise "
+                    f"(exit {install_run.returncode}): {detail}"
+                )
+            where_run = _run_mise([mise_bin, "where", spec], cwd=Path(mise_cwd))
+            if where_run.returncode != 0:
+                detail = (where_run.stderr or where_run.stdout).strip()
+                raise AntigravityPreflightError(
+                    f"`mise where {spec}` failed after install "
+                    f"(exit {where_run.returncode}): {detail}"
+                )
+    raw_dir = where_run.stdout.strip()
+    if not raw_dir:
+        raise AntigravityPreflightError(
+            f"`mise where {spec}` returned empty output; refusing to probe the current directory."
+        )
+    install_dir = Path(raw_dir)
+    if not install_dir.is_absolute():
+        raise AntigravityPreflightError(
+            f"`mise where {spec}` returned non-absolute path `{raw_dir}`."
+        )
+    for candidate in (install_dir / "agy", install_dir / "bin" / "agy"):
+        if candidate.is_file():
+            return str(candidate)
+    raise AntigravityPreflightError(
+        f"Pinned `{spec}` install at {install_dir} does not contain an `agy` binary."
+    )
+
+
+def _run_mise(
+    command: list[str],
+    *,
+    cwd: Path,
+    timeout: int = _PREFLIGHT_TIMEOUT_SECONDS,
+) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(
+            command,
+            cwd=cwd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise AntigravityPreflightError(f"Failed to run `{' '.join(command)}`: {exc}") from exc
+
+
+def assert_no_git_ancestor(directory: Path) -> None:
+    """Refuse to run if *directory* or any ancestor up to :code:`/` contains :code:`.git`.
+
+    When any ancestor carries :code:`.git`, :code:`agy` walks up the tree and
+    executes ancestor hooks and MCP servers unsandboxed.
+    """
+
+    seen: set[Path] = set()
+    for root in (directory, directory.resolve()):
+        for candidate in (root, *root.parents):
+            if candidate in seen:
+                continue
+            seen.add(candidate)
+            git_entry = candidate / ".git"
+            if git_entry.exists() or git_entry.is_symlink():
+                raise AntigravityPreflightError(
+                    f"Refusing to run antigravity in {directory}: ancestor {candidate} contains "
+                    ".git, which causes agy to walk up and execute ancestor hooks or MCP servers."
+                )
+
+
+def clean_env(
+    *,
+    home: Path,
+    path_env: str | None = None,
+    user: str | None = None,
+) -> dict[str, str]:
+    """Minimal environment for :code:`agy`: no SSH vars, no tokens, isolated :code:`HOME`."""
+
+    resolved_path = os.environ.get("PATH", "") if path_env is None else path_env
+    resolved_user = user if user is not None else _current_user()
+    return {
+        "PATH": resolved_path,
+        "USER": resolved_user,
+        "HOME": str(home),
+        "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
+    }
+
+
+@contextlib.contextmanager
+def ephemeral_home() -> Iterator[Path]:
+    """Temporary :code:`HOME` containing only a symlink to macOS Keychains."""
+
+    real_home = Path.home()
+    keychains = real_home / "Library" / "Keychains"
+    if not keychains.exists():
+        raise AntigravityPreflightError(
+            f"macOS Keychains directory not found at {keychains}; "
+            "the antigravity driver requires Keychain-backed authentication."
+        )
+    with tempfile.TemporaryDirectory(prefix="review-agy-home-") as raw:
+        home = Path(raw).resolve()
+        library = home / "Library"
+        library.mkdir()
+        (library / "Keychains").symlink_to(keychains)
+        yield home
+
+
+@contextlib.contextmanager
+def wrapper_root(
+    *,
+    extract_tree: Callable[[Path], None] | None = None,
+    parent: Path | None = None,
+) -> Iterator[Path]:
+    """Empty temporary wrapper directory :code:`W` verified to have no :code:`.git` ancestor.
+
+    When *extract_tree* is supplied, the reviewed tree is extracted into
+    :code:`W/tree` and :code:`W` is verified to hold nothing else.
+    """
+
+    temp_parent: Path | None = parent
+    if temp_parent is None:
+        env_tmpdir = os.environ.get("TMPDIR") or None
+        if env_tmpdir:
+            temp_parent = Path(env_tmpdir)
+    if temp_parent is not None:
+        assert_no_git_ancestor(temp_parent)
+    with tempfile.TemporaryDirectory(
+        prefix="review-agy-wrapper-",
+        dir=str(temp_parent) if temp_parent is not None else None,
+    ) as raw:
+        wrapper = Path(raw).resolve()
+        assert_no_git_ancestor(wrapper)
+        if extract_tree is not None:
+            tree_dir = wrapper / "tree"
+            tree_dir.mkdir()
+            extract_tree(tree_dir)
+            entries = sorted(entry.name for entry in wrapper.iterdir())
+            if entries != ["tree"]:
+                raise AntigravityPreflightError(
+                    f"Antigravity wrapper {wrapper} must contain only 'tree', found {entries!r}."
+                )
+        else:
+            entries = sorted(entry.name for entry in wrapper.iterdir())
+            if entries:
+                raise AntigravityPreflightError(
+                    f"Antigravity wrapper {wrapper} must be empty, found {entries!r}."
+                )
+        yield wrapper
+
+
+def preflight(agy_bin: str, *, expected_version: str = TESTED_AGY_VERSION) -> None:
+    """Verify macOS, exact *expected_version*, and active Keychain sign-in."""
+
+    require_macos()
+    with ephemeral_home() as home, wrapper_root() as wrapper:
+        env = clean_env(home=home)
+        try:
+            version_run = subprocess.run(
+                [agy_bin, "--version"],
+                cwd=wrapper,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=_PREFLIGHT_TIMEOUT_SECONDS,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise AntigravityPreflightError(f"Failed to run `{agy_bin} --version`: {exc}") from exc
+        if version_run.returncode != 0:
+            detail = (version_run.stderr or version_run.stdout).strip()
+            raise AntigravityPreflightError(
+                f"`{agy_bin} --version` failed (exit {version_run.returncode}): {detail}"
+            )
+        observed = version_run.stdout.strip()
+        if observed != expected_version:
+            raise AntigravityPreflightError(
+                f"Unsupported agy version {observed!r}; confinement was proven only for "
+                f"{expected_version}."
+            )
+
+        # Missing auth causes `agy` review runs to hang for 60s; `agy models` fails fast.
+        try:
+            auth_run = subprocess.run(
+                [agy_bin, "models"],
+                cwd=wrapper,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=_PREFLIGHT_TIMEOUT_SECONDS,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise AntigravityPreflightError(f"Failed to run `{agy_bin} models`: {exc}") from exc
+        if auth_run.returncode != 0:
+            detail = (auth_run.stderr or auth_run.stdout).strip()
+            raise AntigravityPreflightError(
+                "Antigravity authentication check failed. Launch `agy` once interactively to "
+                f"sign in (Keychain-backed), then retry. Detail: {detail}"
+            )
+
+
+def build_command(
+    *,
+    agy_bin: str,
+    schema_path: Path,
+    model: str,
+    effort: str,
+) -> list[str]:
+    """Command vector for one confined :code:`agy` review subprocess."""
+
+    return [
+        agy_bin,
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--json-schema",
+        str(schema_path),
+        "--model",
+        model,
+        "--effort",
+        effort,
+        "--sandbox",
+        "--disable-slash-commands",
+        "--settings",
+        json.dumps(SETTINGS, separators=(",", ":")),
+    ]
+
+
+def user_message_jsonl(prompt: str) -> str:
+    """Encode *prompt* as the :code:`stream-json` user event :code:`agy` reads on stdin."""
+
+    return json.dumps({"event": "user", "message": {"content": prompt}}) + "\n"
+
+
+def task_prompt(*, name: str, prompt_path: Path, has_tree: bool) -> str:
+    """Wrap *prompt_path* with wrapper-path and tool instructions for :code:`agy`."""
+
+    prompt = prompt_path.read_text()
+    tree_guidance = (
+        "The reviewed repository tree is under `tree/` in your working directory "
+        "(repository path `<path>` is at `tree/<path>`, for example `tree/AGENTS.md`). "
+        "Read repository files only under `tree/`."
+        if has_tree
+        else "All required context is inline below; do not read files outside this prompt."
+    )
+    return f"""You are the {name} reviewer for a repo-owned local review.
+
+{tree_guidance}
+Do not use web search (`search_web`) or any external network lookup.
+Do not attempt to write files or run shell commands.
+Follow the review prompt below exactly and answer with the JSON object its result contract asks for.
+
+<review-prompt>
+{prompt}
+</review-prompt>
+"""
+
+
+def parse_stream_output(stdout: str) -> AntigravityRunOutput:
+    """Extract echoed model and terminal structured output from :code:`stream-json` stdout."""
+
+    model: str | None = None
+    result_payload: dict[str, object] | None = None
+    for line in stdout.splitlines():
+        raw = line.strip()
+        if not raw:
+            continue
+        try:
+            event = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        kind = event.get("event")
+        if kind == "init":
+            init = event.get("init")
+            if isinstance(init, dict) and isinstance(init.get("model"), str) and init["model"]:
+                model = init["model"]
+        elif kind == "result":
+            payload = event.get("result")
+            if isinstance(payload, dict):
+                result_payload = payload
+
+    if result_payload is None:
+        return AntigravityRunOutput(
+            model=model,
+            structured_output=None,
+            status=None,
+            error=None,
+            response=None,
+        )
+
+    status = result_payload.get("status")
+    status_str = status if isinstance(status, str) else None
+    error = result_payload.get("error")
+    error_str = error if isinstance(error, str) and error else None
+    response = result_payload.get("response")
+    response_str = response if isinstance(response, str) and response else None
+    structured = result_payload.get("structured_output") if status_str == "SUCCESS" else None
+    return AntigravityRunOutput(
+        model=model,
+        structured_output=structured,
+        status=status_str,
+        error=error_str,
+        response=response_str,
+    )
+
+
+def _current_user() -> str:
+    env_user = os.environ.get("USER")
+    if env_user:
+        return env_user
+    try:
+        return pwd.getpwuid(os.getuid()).pw_name
+    except KeyError:
+        return str(os.getuid())

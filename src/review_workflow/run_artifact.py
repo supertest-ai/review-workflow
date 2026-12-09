@@ -140,6 +140,8 @@ class ReviewRun(BaseModel):
     mode: str | None
     review_intent: str | None
     review_driver: str | None
+    review_model: str | None = None
+    review_effort: str | None = None
     review_origin: str | None
     status: str | None
     verdict: str | None
@@ -455,7 +457,7 @@ def build_review_run(
     findings = summary.findings
     dismissed_findings = summary.dismissed_findings
     specialists = _specialists(summary)
-    return ReviewRun(
+    run = ReviewRun(
         schema_version=SCHEMA_VERSION,
         run_id=run_id_for_summary(summary),
         source="local",
@@ -494,6 +496,11 @@ def build_review_run(
         errors=summary.errors,
         warnings=summary.warnings,
     )
+    if summary.review_model is not None:
+        run.review_model = summary.review_model
+    if summary.review_effort is not None:
+        run.review_effort = summary.review_effort
+    return run
 
 
 def run_id_for_summary(summary: ValidationReport) -> str:

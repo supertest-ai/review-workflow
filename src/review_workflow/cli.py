@@ -29,6 +29,8 @@ if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
 
 from review_workflow import (
+    antigravity,
+    antigravity_qualify,
     breadcrumbs,
     classify,
     driver_quota,
@@ -1250,6 +1252,10 @@ def _hand_off_to_in_session_review(
         # the summary's "Final pass" line. Whoever picks the packet up is who
         # reviewed it.
         manifest.review_driver = "manual"
+        manifest.review_model = None
+        manifest.review_effort = None
+        manifest.model_fields_set.discard("review_model")
+        manifest.model_fields_set.discard("review_effort")
         (packet_dir / "manifest.json").write_text(
             manifest.model_dump_json(indent=2, exclude_unset=True)
         )
@@ -2003,12 +2009,12 @@ def _local_run_next_step_hint(
 @click.option(
     "--driver",
     "review_driver",
-    type=click.Choice(["auto", "claude", "codex"]),
+    type=click.Choice(["auto", "claude", "codex", "antigravity"]),
     default="auto",
     show_default=True,
     help=(
         "Reviewer driver. `auto` checks REVIEW_DRIVER, REVIEW_DRIVER_PREFERENCE, "
-        ".env.local, then defaults to claude."
+        ".env.local, then defaults to claude (`antigravity` is opt-in only)."
     ),
 )
 @click.option(
@@ -2040,6 +2046,17 @@ def _local_run_next_step_hint(
     "--extra-claude-arg",
     multiple=True,
     help="Additional argument passed through before the claude -p prompt argument.",
+)
+@click.option("--antigravity-bin", default="agy", show_default=True)
+@click.option(
+    "--antigravity-model",
+    default=None,
+    help="Optional model passed to agy (defaults to gemini-4-neon).",
+)
+@click.option(
+    "--antigravity-effort",
+    default=None,
+    help="Optional effort passed to agy (defaults to high).",
 )
 @click.option(
     "--json-output",
@@ -2080,6 +2097,9 @@ def local_run_command(
     claude_bin: str,
     claude_model: str | None,
     extra_claude_arg: tuple[str, ...],
+    antigravity_bin: str,
+    antigravity_model: str | None,
+    antigravity_effort: str | None,
     json_output: Path | None,
     markdown_output: Path | None,
     dismiss_finding: tuple[local_validate.Dismissal, ...],
@@ -2119,6 +2139,9 @@ def local_run_command(
                 codex_bin=codex_bin,
                 codex_model=resolved.codex_model,
                 extra_codex_arg=tuple(resolved.extra_codex_args),
+                antigravity_bin=antigravity_bin,
+                antigravity_model=antigravity_model,
+                antigravity_effort=antigravity_effort,
                 output_dir=output_dir,
             )
         return
@@ -2141,6 +2164,9 @@ def local_run_command(
             claude_bin=claude_bin,
             claude_model=resolved.claude_model,
             extra_claude_arg=tuple(resolved.extra_claude_args),
+            antigravity_bin=antigravity_bin,
+            antigravity_model=antigravity_model,
+            antigravity_effort=antigravity_effort,
             sequential=sequential,
             triage_enabled=triage_enabled,
             json_output=json_output,
@@ -2163,7 +2189,7 @@ def local_run_command(
 @click.option(
     "--driver",
     "review_driver",
-    type=click.Choice(["auto", "claude", "codex"]),
+    type=click.Choice(["auto", "claude", "codex", "antigravity"]),
     default="auto",
     show_default=True,
 )
@@ -2414,7 +2440,7 @@ def scripted() -> None:
 @click.option(
     "--driver",
     "review_driver",
-    type=click.Choice(["codex", "claude"]),
+    type=click.Choice(["codex", "claude", "antigravity"]),
     default="codex",
     show_default=True,
     help="Scripted reviewer driver to use for model-backed local review execution.",
@@ -2430,6 +2456,22 @@ def scripted() -> None:
     "--extra-claude-arg",
     multiple=True,
     help="Additional argument passed through before the claude -p prompt argument.",
+)
+@click.option(
+    "--antigravity-bin",
+    default="agy",
+    show_default=True,
+    help="Absolute path to agy; default resolves pinned agy@TESTED_AGY_VERSION via mise.",
+)
+@click.option(
+    "--antigravity-model",
+    default=None,
+    help="Optional model passed to agy (defaults to gemini-4-neon).",
+)
+@click.option(
+    "--antigravity-effort",
+    default=None,
+    help="Optional effort passed to agy (defaults to high).",
 )
 @click.option("--sequential", is_flag=True, help="Run reviewers sequentially.")
 @click.option(
@@ -2481,6 +2523,9 @@ def scripted_local_review_command(
     claude_bin: str,
     claude_model: str | None,
     extra_claude_arg: tuple[str, ...],
+    antigravity_bin: str,
+    antigravity_model: str | None,
+    antigravity_effort: str | None,
     sequential: bool,
     triage_enabled: bool,
     json_output: Path | None,
@@ -2505,6 +2550,9 @@ def scripted_local_review_command(
         claude_bin=claude_bin,
         claude_model=claude_model,
         extra_claude_arg=extra_claude_arg,
+        antigravity_bin=antigravity_bin,
+        antigravity_model=antigravity_model,
+        antigravity_effort=antigravity_effort,
         sequential=sequential,
         triage_enabled=triage_enabled,
         json_output=json_output,
@@ -2536,6 +2584,9 @@ def _execute_scripted_local_review(
     markdown_output: Path | None,
     dismiss_finding: tuple[local_validate.Dismissal, ...],
     known_pr_head_sha: str | None = None,
+    antigravity_bin: str = "agy",
+    antigravity_model: str | None = None,
+    antigravity_effort: str | None = None,
 ) -> local_summary.LocalSummary | None:
     # A driver already known to be out of quota cannot review. Note it now, so
     # nothing below pays to rediscover it, but keep going: building the packet
@@ -2648,8 +2699,11 @@ def _execute_scripted_local_review(
     )
     # Neither the quota handoff nor a packet with no reviewers launches a driver.
     if quota_block is None and manifest.kind != "none":
-        claude_bin, codex_bin = _driver_bins(
-            review_driver, claude_bin=claude_bin, codex_bin=codex_bin
+        claude_bin, codex_bin, antigravity_bin = _prepare_driver_bins(
+            review_driver,
+            claude_bin=claude_bin,
+            codex_bin=codex_bin,
+            antigravity_bin=antigravity_bin,
         )
     if triage_enabled and quota_block is None:
         if _record_deterministic_convergence_triage_skip(
@@ -2667,6 +2721,9 @@ def _execute_scripted_local_review(
                 codex_bin=codex_bin,
                 codex_model=codex_model,
                 extra_codex_args=extra_codex_arg,
+                antigravity_bin=antigravity_bin,
+                antigravity_model=antigravity_model,
+                antigravity_effort=antigravity_effort,
                 cwd=Path.cwd(),
             )
             # Triage runs one subprocess on the same driver and falls back quietly
@@ -2699,26 +2756,22 @@ def _execute_scripted_local_review(
         # the full routed specialist set — broader coverage than a triaged
         # run, which is the safe direction to fail in.
         _hand_off_to_in_session_review(block=quota_block, manifest=manifest, packet_dir=packet_dir)
-    if review_driver == "claude":
-        review_exit = _run_claude_reviewers(
-            manifest=manifest,
-            packet_dir=packet_dir,
-            claude_bin=claude_bin,
-            claude_model=claude_model,
-            extra_claude_args=extra_claude_arg,
-            sequential=sequential,
-            cwd=Path.cwd(),
-        )
-    else:
-        review_exit = _run_codex_reviewers(
-            manifest=manifest,
-            packet_dir=packet_dir,
-            codex_bin=codex_bin,
-            codex_model=codex_model,
-            extra_codex_args=extra_codex_arg,
-            sequential=sequential,
-            cwd=Path.cwd(),
-        )
+    review_exit = _run_scripted_reviewers(
+        review_driver=review_driver,
+        manifest=manifest,
+        packet_dir=packet_dir,
+        claude_bin=claude_bin,
+        claude_model=claude_model,
+        extra_claude_args=extra_claude_arg,
+        codex_bin=codex_bin,
+        codex_model=codex_model,
+        extra_codex_args=extra_codex_arg,
+        antigravity_bin=antigravity_bin,
+        antigravity_model=antigravity_model,
+        antigravity_effort=antigravity_effort,
+        sequential=sequential,
+        cwd=Path.cwd(),
+    )
     validation_json = packet_dir / "local-validation.json"
     summary_json = json_output or packet_dir / "local-summary.json"
     summary_md = markdown_output or packet_dir / "local-summary.md"
@@ -2771,7 +2824,7 @@ def _execute_scripted_local_review(
 @click.option(
     "--driver",
     "review_driver",
-    type=click.Choice(["codex", "claude"]),
+    type=click.Choice(["codex", "claude", "antigravity"]),
     default="codex",
     show_default=True,
 )
@@ -2789,6 +2842,9 @@ def _execute_scripted_local_review(
 )
 @click.option("--codex-model", default=None)
 @click.option("--extra-codex-arg", multiple=True)
+@click.option("--antigravity-bin", default="agy", show_default=True)
+@click.option("--antigravity-model", default=None)
+@click.option("--antigravity-effort", default=None)
 @click.option("--output-dir", type=click.Path(path_type=Path), default=None)
 def scripted_local_follow_up_command(
     *,
@@ -2799,6 +2855,9 @@ def scripted_local_follow_up_command(
     codex_bin: str,
     codex_model: str | None,
     extra_codex_arg: tuple[str, ...],
+    antigravity_bin: str,
+    antigravity_model: str | None,
+    antigravity_effort: str | None,
     output_dir: Path | None,
 ) -> None:
     """Judge whether committed HEAD, pushed or not, addresses the PR's open review threads.
@@ -2817,6 +2876,9 @@ def scripted_local_follow_up_command(
         codex_bin=codex_bin,
         codex_model=codex_model,
         extra_codex_arg=extra_codex_arg,
+        antigravity_bin=antigravity_bin,
+        antigravity_model=antigravity_model,
+        antigravity_effort=antigravity_effort,
         output_dir=output_dir,
     )
 
@@ -2833,6 +2895,9 @@ def _execute_local_follow_up(
     codex_model: str | None,
     extra_codex_arg: tuple[str, ...],
     output_dir: Path | None,
+    antigravity_bin: str = "agy",
+    antigravity_model: str | None = None,
+    antigravity_effort: str | None = None,
 ) -> None:
     resolved_repo = _resolve_repo(repo)
     owner, name = _repo_parts(resolved_repo, repo_owner="", repo_name="")
@@ -2888,27 +2953,48 @@ def _execute_local_follow_up(
         # which writes the ledger this pass must stay out of.
         _echo_driver_quota_block(quota_block)
         _exit(EXIT_DRIVER_QUOTA_EXHAUSTED)
-    claude_bin, codex_bin = _driver_bins(review_driver, claude_bin=claude_bin, codex_bin=codex_bin)
-    if review_driver == "claude":
-        review_exit = _run_claude_reviewers(
+    if review_driver == "antigravity":
+        antigravity_bin = _prepare_antigravity_driver(antigravity_bin)
+        review_exit, observed_model = _run_antigravity_reviewers(
             manifest=manifest,
             packet_dir=packet_dir,
-            claude_bin=claude_bin,
-            claude_model=claude_model,
-            extra_claude_args=extra_claude_arg,
+            antigravity_bin=antigravity_bin,
+            antigravity_model=antigravity_model,
+            antigravity_effort=antigravity_effort,
             sequential=True,
             cwd=Path.cwd(),
+            preflighted=True,
+        )
+        manifest.review_driver = review_driver
+        manifest.review_model = observed_model or (antigravity_model or antigravity.DEFAULT_MODEL)
+        manifest.review_effort = antigravity_effort or antigravity.REVIEW_EFFORT
+        (packet_dir / "manifest.json").write_text(
+            manifest.model_dump_json(indent=2, exclude_unset=True)
         )
     else:
-        review_exit = _run_codex_reviewers(
-            manifest=manifest,
-            packet_dir=packet_dir,
-            codex_bin=codex_bin,
-            codex_model=codex_model,
-            extra_codex_args=extra_codex_arg,
-            sequential=True,
-            cwd=Path.cwd(),
+        claude_bin, codex_bin = _driver_bins(
+            review_driver, claude_bin=claude_bin, codex_bin=codex_bin
         )
+        if review_driver == "claude":
+            review_exit = _run_claude_reviewers(
+                manifest=manifest,
+                packet_dir=packet_dir,
+                claude_bin=claude_bin,
+                claude_model=claude_model,
+                extra_claude_args=extra_claude_arg,
+                sequential=True,
+                cwd=Path.cwd(),
+            )
+        else:
+            review_exit = _run_codex_reviewers(
+                manifest=manifest,
+                packet_dir=packet_dir,
+                codex_bin=codex_bin,
+                codex_model=codex_model,
+                extra_codex_args=extra_codex_arg,
+                sequential=True,
+                cwd=Path.cwd(),
+            )
     summary = local_summary.summarize_packet(packet_dir)
     (packet_dir / "local-validation.json").write_text(
         summary.model_dump_json(indent=2, exclude_unset=True)
@@ -2958,6 +3044,64 @@ def _record_latest_local_review_dir(packet_dir: Path) -> None:
     latest_file = scope_dir / "latest"
     with suppress(OSError):
         latest_file.write_text(str(packet_dir) + "\n")
+
+
+def _run_scripted_reviewers(
+    *,
+    review_driver: str,
+    manifest: local_packet.PacketManifest,
+    packet_dir: Path,
+    claude_bin: str,
+    claude_model: str | None,
+    extra_claude_args: tuple[str, ...],
+    codex_bin: str,
+    codex_model: str | None,
+    extra_codex_args: tuple[str, ...],
+    antigravity_bin: str,
+    antigravity_model: str | None,
+    antigravity_effort: str | None,
+    sequential: bool,
+    cwd: Path,
+) -> int:
+    if review_driver == "claude":
+        return _run_claude_reviewers(
+            manifest=manifest,
+            packet_dir=packet_dir,
+            claude_bin=claude_bin,
+            claude_model=claude_model,
+            extra_claude_args=extra_claude_args,
+            sequential=sequential,
+            cwd=cwd,
+        )
+    if review_driver == "antigravity":
+        review_exit, observed_model = _run_antigravity_reviewers(
+            manifest=manifest,
+            packet_dir=packet_dir,
+            antigravity_bin=antigravity_bin,
+            antigravity_model=antigravity_model,
+            antigravity_effort=antigravity_effort,
+            sequential=sequential,
+            cwd=cwd,
+            preflighted=True,
+        )
+        if manifest.kind != "none":
+            manifest.review_model = observed_model or (
+                antigravity_model or antigravity.DEFAULT_MODEL
+            )
+            manifest.review_effort = antigravity_effort or antigravity.REVIEW_EFFORT
+            (packet_dir / "manifest.json").write_text(
+                manifest.model_dump_json(indent=2, exclude_unset=True)
+            )
+        return review_exit
+    return _run_codex_reviewers(
+        manifest=manifest,
+        packet_dir=packet_dir,
+        codex_bin=codex_bin,
+        codex_model=codex_model,
+        extra_codex_args=extra_codex_args,
+        sequential=sequential,
+        cwd=cwd,
+    )
 
 
 def _run_codex_reviewers(
@@ -3083,6 +3227,102 @@ def _run_claude_reviewers(
     return EXIT_SUBPROCESS_FAILURE if failed else 0
 
 
+def _prepare_antigravity_driver(antigravity_bin: str) -> str:
+    try:
+        antigravity.require_macos()
+        resolved = antigravity.resolve_bin(antigravity_bin)
+        antigravity.preflight(resolved)
+    except antigravity.AntigravityPreflightError as exc:
+        raise click.ClickException(str(exc)) from exc
+    return resolved
+
+
+def _run_antigravity_reviewers(
+    *,
+    packet_dir: Path,
+    manifest: local_packet.PacketManifest,
+    antigravity_bin: str,
+    antigravity_model: str | None,
+    antigravity_effort: str | None,
+    sequential: bool,
+    cwd: Path,
+    preflighted: bool = False,
+) -> tuple[int, str | None]:
+    kind = manifest.kind
+    tasks = _scripted_review_tasks(manifest, packet_dir)
+    if not tasks:
+        click.echo("No Antigravity reviewer needed for this review.")
+        return 0, None
+    if not preflighted:
+        antigravity_bin = _prepare_antigravity_driver(antigravity_bin)
+    model = antigravity_model or antigravity.DEFAULT_MODEL
+    review_effort = antigravity_effort or antigravity.REVIEW_EFFORT
+    packet_dir = Path(manifest.output_dir)
+    logs_dir = packet_dir / "antigravity-logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    tracked_state_before = _tracked_worktree_state(cwd)
+    click.echo(
+        f"Running {len(tasks)} Antigravity reviewer(s)"
+        f"{' sequentially' if sequential else ' in parallel'} for {kind} review."
+    )
+    has_tree = kind == "specialist"
+
+    def extract_into(destination: Path) -> None:
+        _extract_tree(
+            manifest.review_tree_sha or manifest.head_sha,
+            repo=cwd,
+            destination=destination,
+        )
+
+    try:
+        with (
+            antigravity.ephemeral_home() as home,
+            antigravity.wrapper_root(extract_tree=extract_into if has_tree else None) as wrapper,
+        ):
+
+            def run(task: ReviewTask) -> tuple[ReviewerOutcome, str | None]:
+                is_clarity = specialist_of(task.name) == CLARITY
+                return _run_antigravity_review_task(
+                    task,
+                    antigravity_bin=antigravity_bin,
+                    model=model,
+                    effort=antigravity.CLARITY_EFFORT if is_clarity else review_effort,
+                    wrapper_dir=wrapper,
+                    home=home,
+                    logs_dir=logs_dir,
+                    has_tree=has_tree,
+                )
+
+            if sequential:
+                pairs = [run(task) for task in tasks]
+            else:
+                with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=min(len(tasks), MAX_PARALLEL_REVIEWERS)
+                ) as executor:
+                    pairs = list(executor.map(run, tasks))
+    except antigravity.AntigravityPreflightError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    results = [outcome for outcome, _ in pairs]
+    observed_model = next(
+        (echoed for outcome, echoed in pairs if echoed and specialist_of(outcome.name) != CLARITY),
+        next((echoed for _, echoed in pairs if echoed), None),
+    )
+    failed = [
+        result
+        for result in results
+        if result.exit_code != 0 and specialist_of(result.name) != CLARITY
+    ]
+    for result in results:
+        click.echo(f"{result.name}: exit {result.exit_code} -> {result.result_path}")
+    if _tracked_worktree_state(cwd) != tracked_state_before:
+        click.echo(
+            "An Antigravity reviewer modified tracked source files; refusing to trust this review."
+        )
+        return EXIT_TRUST_VIOLATION, observed_model
+    return (EXIT_SUBPROCESS_FAILURE if failed else 0), observed_model
+
+
 @contextlib.contextmanager
 def _reviewer_read_root(manifest: local_packet.PacketManifest, *, repo: Path) -> Iterator[Path]:
     """A temporary directory holding what a reviewer may read.
@@ -3192,6 +3432,9 @@ def _run_triage_step(
     codex_model: str | None,
     extra_codex_args: tuple[str, ...],
     cwd: Path,
+    antigravity_bin: str = "agy",
+    antigravity_model: str | None = None,
+    antigravity_effort: str | None = None,
 ) -> local_packet.PacketManifest:
     """Run a single triage subprocess and apply the result to :code:`manifest`.
 
@@ -3242,7 +3485,7 @@ def _run_triage_step(
         )
     )
 
-    logs_dir = packet_dir / ("claude-logs" if review_driver == "claude" else "codex-logs")
+    logs_dir = packet_dir / f"{review_driver}-logs"
     logs_dir.mkdir(parents=True, exist_ok=True)
     task = ReviewTask(
         name="triage",
@@ -3265,6 +3508,21 @@ def _run_triage_step(
             cwd=cwd,
             logs_dir=logs_dir,
         )
+    elif review_driver == "antigravity":
+        try:
+            with antigravity.ephemeral_home() as home, antigravity.wrapper_root() as wrapper:
+                result, _ = _run_antigravity_review_task(
+                    task,
+                    antigravity_bin=antigravity_bin,
+                    model=antigravity_model or antigravity.DEFAULT_MODEL,
+                    effort=antigravity_effort or antigravity.REVIEW_EFFORT,
+                    wrapper_dir=wrapper,
+                    home=home,
+                    logs_dir=logs_dir,
+                    has_tree=False,
+                )
+        except antigravity.AntigravityPreflightError as exc:
+            raise click.ClickException(str(exc)) from exc
     else:
         with tempfile.TemporaryDirectory(prefix="review-read-root-") as empty:
             result = _run_codex_review_task(
@@ -3381,15 +3639,15 @@ def _discard_stale_task_logs(logs_dir: Path, name: str) -> None:
     """Drop this task's logs from any earlier pass over the same packet dir.
 
     :code:`.review/run` is reused run over run, so a previous pass's last-message
-    would otherwise be read as this pass's diagnosis. Both drivers' directories
+    would otherwise be read as this pass's diagnosis. All drivers' directories
     are cleared, not just the active one: the driver is cache-neutral, so the
-    same packet dir legitimately sees a Codex pass followed by a Claude one,
-    and the log reader checks Codex's last-message first. Scoped to the one
-    task, because triage and the reviewers share a directory within a run.
+    same packet dir legitimately sees passes from different drivers, and the log
+    reader checks Codex's last-message first. Scoped to the one task, because
+    triage and the reviewers share a directory within a run.
     """
 
     packet_dir = logs_dir.parent
-    for driver_logs in ("codex-logs", "claude-logs"):
+    for driver_logs in ("codex-logs", "claude-logs", "antigravity-logs"):
         for suffix in ("last-message.md", "stdout.log", "stderr.log"):
             (packet_dir / driver_logs / f"{name}.{suffix}").unlink(missing_ok=True)
 
@@ -3439,6 +3697,19 @@ def _codex_reviewer_home() -> Iterator[Path]:
                 click.echo(
                     f"Warning: could not clean up Codex reviewer home {home}: {exc}", err=True
                 )
+
+
+def _prepare_driver_bins(
+    review_driver: str,
+    *,
+    claude_bin: str,
+    codex_bin: str,
+    antigravity_bin: str,
+) -> tuple[str, str, str]:
+    if review_driver == "antigravity":
+        return claude_bin, codex_bin, _prepare_antigravity_driver(antigravity_bin)
+    claude_bin, codex_bin = _driver_bins(review_driver, claude_bin=claude_bin, codex_bin=codex_bin)
+    return claude_bin, codex_bin, antigravity_bin
 
 
 def _driver_bins(review_driver: str, *, claude_bin: str, codex_bin: str) -> tuple[str, str]:
@@ -3811,6 +4082,87 @@ def _run_claude_review_task(
         ),
         driver="claude",
     )
+
+
+def _run_antigravity_review_task(
+    task: ReviewTask,
+    *,
+    antigravity_bin: str,
+    model: str,
+    effort: str,
+    wrapper_dir: Path,
+    home: Path,
+    logs_dir: Path,
+    has_tree: bool,
+) -> tuple[ReviewerOutcome, str | None]:
+    """Run one confined :code:`agy` reviewer inside *wrapper_dir*."""
+
+    name = task.name
+    prompt_path = task.prompt_path
+    result_path = task.result_path
+    last_message_path = (logs_dir / f"{name}.last-message.md").resolve()
+    schema_path = (logs_dir / f"{name}.schema.json").resolve()
+    schema_path.write_text(task.schema)
+    _discard_stale_task_logs(logs_dir, name)
+    prompt = antigravity.task_prompt(name=name, prompt_path=prompt_path, has_tree=has_tree)
+    stdin_payload = antigravity.user_message_jsonl(prompt)
+    command = antigravity.build_command(
+        agy_bin=antigravity_bin,
+        schema_path=schema_path,
+        model=model,
+        effort=effort,
+    )
+    environment = antigravity.clean_env(home=home)
+    click.echo(f"[{name}] reviewer started", err=False)
+    _start = _time.monotonic()
+    try:
+        completed = subprocess.run(
+            command,
+            input=stdin_payload,
+            text=True,
+            capture_output=True,
+            cwd=wrapper_dir,
+            env=environment,
+            check=False,
+        )
+    except OSError as exc:
+        (logs_dir / f"{name}.stdout.log").write_text("")
+        (logs_dir / f"{name}.stderr.log").write_text(
+            f"Failed to launch Antigravity reviewer: {exc}"
+        )
+        _elapsed = _time.monotonic() - _start
+        click.echo(f"[{name}] reviewer failed to launch ({_elapsed:.1f}s)", err=False)
+        return (
+            ReviewerOutcome(name=name, exit_code=EXIT_SUBPROCESS_FAILURE, result_path=result_path),
+            None,
+        )
+    (logs_dir / f"{name}.stdout.log").write_text(completed.stdout)
+    (logs_dir / f"{name}.stderr.log").write_text(completed.stderr)
+    parsed = antigravity.parse_stream_output(completed.stdout)
+    if completed.returncode == 0 and parsed.structured_output is not None:
+        result_path.write_text(json.dumps(parsed.structured_output, indent=2))
+    else:
+        reason = parsed.error or parsed.response
+        if reason:
+            last_message_path.write_text(reason)
+        elif completed.returncode == 0:
+            last_message_path.write_text(
+                "Antigravity exited 0 with no structured_output in its terminal result event."
+            )
+    _elapsed = _time.monotonic() - _start
+    click.echo(f"[{name}] reviewer done (exit {completed.returncode}, {_elapsed:.1f}s)", err=False)
+    outcome = _reviewer_outcome(
+        name=name,
+        returncode=completed.returncode,
+        result_path=result_path,
+        reason_paths=(
+            last_message_path,
+            logs_dir / f"{name}.stderr.log",
+            logs_dir / f"{name}.stdout.log",
+        ),
+        driver="antigravity",
+    )
+    return outcome, parsed.model
 
 
 # An architecture review of a few hundred lines runs to tens of turns; hitting
@@ -4338,6 +4690,63 @@ def required_evaluate(
         max_consecutive_errors=3,
     ):
         _exit(EXIT_GATE_UNSATISFIED)
+
+
+@main.command("antigravity-qualify")
+@click.option(
+    "--version",
+    "agy_version",
+    default=antigravity.TESTED_AGY_VERSION,
+    show_default=True,
+    help="Target agy version to qualify via mise.",
+)
+@click.option(
+    "--antigravity-bin",
+    default="agy",
+    show_default=True,
+    help="Absolute path to agy; default resolves agy@--version via mise.",
+)
+@click.option(
+    "--model",
+    default=antigravity.DEFAULT_MODEL,
+    show_default=True,
+    help="Model passed to agy during qualification.",
+)
+@click.option(
+    "--effort",
+    default=antigravity.REVIEW_EFFORT,
+    show_default=True,
+    help="Reasoning effort passed to agy during qualification.",
+)
+def antigravity_qualify_command(
+    *,
+    agy_version: str,
+    antigravity_bin: str,
+    model: str,
+    effort: str,
+) -> None:
+    """Run opt-in canary confinement checks against a candidate :code:`agy` release."""
+
+    try:
+        resolved_bin, results, verdict = antigravity_qualify.qualify(
+            version=agy_version,
+            agy_bin=antigravity_bin,
+            model=model,
+            effort=effort,
+            on_progress=click.echo,
+        )
+    except antigravity.AntigravityPreflightError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(
+        antigravity_qualify.format_report(
+            version=agy_version,
+            resolved_bin=resolved_bin,
+            results=results,
+            verdict=verdict,
+        )
+    )
+    if not verdict.passed:
+        _exit(1)
 
 
 def _context_payload(

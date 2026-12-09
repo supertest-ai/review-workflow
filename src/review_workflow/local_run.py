@@ -15,8 +15,9 @@ from pydantic import BaseModel
 from review_workflow.contract import run_gh
 from review_workflow.git_environment import clean_git_env
 
-DriverChoice = Literal["claude", "codex"]
-_VALID_DRIVERS = frozenset({"claude", "codex"})
+DriverChoice = Literal["claude", "codex", "antigravity"]
+_VALID_DRIVERS = frozenset({"claude", "codex", "antigravity"})
+_AUTO_DRIVERS = frozenset({"claude", "codex"})
 _ENV_LOCAL_PREF_RE = re.compile(r"^\s*(?:export\s+)?REVIEW_DRIVER_PREFERENCE\s*=(.*)$")
 _HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 
@@ -60,36 +61,53 @@ def git_repo_root(cwd: Path | None = None) -> Path:
     return Path(completed.stdout.strip())
 
 
+def _as_driver_choice(value: str) -> DriverChoice:
+    if value == "claude":
+        return "claude"
+    if value == "codex":
+        return "codex"
+    if value == "antigravity":
+        return "antigravity"
+    raise ValueError(f"Unknown driver {value!r}")
+
+
 def resolve_driver(
     driver_arg: str,
     *,
     repo_root: Path,
 ) -> DriverChoice:
-    """Resolve :code:`auto|claude|codex` with env and :code:`.env.local` preference support."""
+    """Resolve :code:`auto|claude|codex|antigravity` with env and :code:`.env.local` preference support.
+
+    :code:`auto` never resolves to :code:`antigravity`; opt in explicitly via
+    :code:`--driver antigravity` or :code:`REVIEW_DRIVER=antigravity`.
+    """
 
     normalized = (driver_arg or "auto").strip()
     if normalized in _VALID_DRIVERS:
-        return "claude" if normalized == "claude" else "codex"
+        return _as_driver_choice(normalized)
     if normalized != "auto":
-        raise ValueError(f"Unknown --driver {normalized!r} (expected auto, claude, or codex)")
+        raise ValueError(
+            f"Unknown --driver {normalized!r} (expected auto, claude, codex, or antigravity)"
+        )
 
     env_driver = os.environ.get("REVIEW_DRIVER", "").strip()
     if env_driver and env_driver != "auto":
         if env_driver not in _VALID_DRIVERS:
             raise ValueError(
-                f"Invalid REVIEW_DRIVER={env_driver!r} (expected auto, claude, or codex)"
+                f"Invalid REVIEW_DRIVER={env_driver!r} "
+                "(expected auto, claude, codex, or antigravity)"
             )
-        return "claude" if env_driver == "claude" else "codex"
+        return _as_driver_choice(env_driver)
 
     preference = os.environ.get("REVIEW_DRIVER_PREFERENCE", "").strip()
     if not preference:
         preference = read_env_local_driver_preference(repo_root) or ""
     resolved = preference or "claude"
-    if resolved not in _VALID_DRIVERS:
+    if resolved not in _AUTO_DRIVERS:
         raise ValueError(
             f"Invalid REVIEW_DRIVER_PREFERENCE={resolved!r} (expected claude or codex)"
         )
-    return "claude" if resolved == "claude" else "codex"
+    return _as_driver_choice(resolved)
 
 
 def read_env_local_driver_preference(repo_root: Path) -> str | None:

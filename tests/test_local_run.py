@@ -46,6 +46,15 @@ def test_resolve_driver_precedence_and_env_local_parsing(
     monkeypatch.setenv("REVIEW_DRIVER", "codex")
     assert local_run.resolve_driver("auto", repo_root=tmp_path) == "codex"
 
+    monkeypatch.setenv("REVIEW_DRIVER", "antigravity")
+    assert local_run.resolve_driver("auto", repo_root=tmp_path) == "antigravity"
+
+    monkeypatch.delenv("REVIEW_DRIVER", raising=False)
+    monkeypatch.setenv("REVIEW_DRIVER_PREFERENCE", "antigravity")
+    with pytest.raises(ValueError, match="REVIEW_DRIVER_PREFERENCE"):
+        local_run.resolve_driver("auto", repo_root=tmp_path)
+
+    assert local_run.resolve_driver("antigravity", repo_root=tmp_path) == "antigravity"
     assert local_run.resolve_driver("claude", repo_root=tmp_path) == "claude"
 
 
@@ -344,10 +353,18 @@ def test_branch_mode_local_run_converges_then_posts_and_passes_check_approval(
     assert round2.exit_code == 0, round2.output
     assert "approve" in round2.output
 
-    manifest_path = repo.path / ".review/run/manifest.json"
+    packet_dir = repo.path / ".review/run"
+    manifest_path = packet_dir / "manifest.json"
     manifest = json.loads(manifest_path.read_text())
     assert manifest["pr_number"] is None
     assert manifest["repo"] == "example/standalone"
+    for name in ("manifest.json", "local-validation.json", "local-summary.json", "review-run.json"):
+        payload = json.loads((packet_dir / name).read_text())
+        assert "review_model" not in payload, name
+        assert "review_effort" not in payload, name
+    nested_run = json.loads((packet_dir / "local-summary.json").read_text())["review_run"]
+    assert "review_model" not in nested_run
+    assert "review_effort" not in nested_run
     # Verify local post also auto-resolves origin when manifest.repo is non-qualified.
     manifest["repo"] = "local"
     manifest_path.write_text(json.dumps(manifest))

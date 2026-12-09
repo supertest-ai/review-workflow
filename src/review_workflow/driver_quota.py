@@ -56,7 +56,15 @@ _QUOTA_MARKERS = (
     "usage limit reached",
     "exceeded your current quota",
     "insufficient_quota",
+    "quota_exhausted",
+    "resource_exhausted",
+    "model_capacity_exhausted",
+    "quotaresetdelay",
+    "quotaresettimestamp",
 )
+# "Resets in" only counts when paired with a quota cue on the same line, so
+# unrelated output mentioning a reset window cannot quarantine a driver.
+_QUOTA_RESET_CUES = ("quota", "rate limit", "usage limit")
 
 # ``try again at Sep 7th, 2026 7:56 PM.`` — Codex's absolute form.
 _RESET_AT = re.compile(r"try again at\s+([^.\n]+)", re.IGNORECASE)
@@ -78,7 +86,7 @@ class QuotaBlock:
     """One driver's quota exhaustion: when it lifts, and how we know.
 
     Attributes:
-        driver: Driver name as the CLI spells it (:code:`codex` / :code:`claude`).
+        driver: Driver name as the CLI spells it (:code:`codex`, :code:`claude`, or :code:`antigravity`).
         reset_at: When the driver becomes usable again. Timezone-aware.
         reset_reported: True when :attr:`reset_at` came from the provider
             rather than from :data:`UNREPORTED_RESET_COOLDOWN`.
@@ -268,6 +276,8 @@ def _quota_line(text: str) -> str | None:
         line = " ".join(raw.split())
         haystack = line.replace(_CURLY_APOSTROPHE, "'").lower()
         if any(marker in haystack for marker in _QUOTA_MARKERS):
+            return line
+        if "resets in" in haystack and any(cue in haystack for cue in _QUOTA_RESET_CUES):
             return line
     return None
 
