@@ -289,6 +289,8 @@ def _setup_antigravity_env(
     monkeypatch.setenv("SSH_CLIENT", "10.0.0.1 12345 22")
     monkeypatch.setenv("MISE_SHELL", "zsh")
     monkeypatch.setenv("MISE_DATA_DIR", str(tmp_path / "mise-data"))
+    # On a GitHub runner a quota stop keeps the run's driver instead of recording "manual".
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     if tmpdir is not None:
         monkeypatch.setenv("TMPDIR", str(tmpdir))
     else:
