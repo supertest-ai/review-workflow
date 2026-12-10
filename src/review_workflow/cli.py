@@ -3279,6 +3279,8 @@ def _run_antigravity_reviewers(
             antigravity.ephemeral_home() as home,
             antigravity.wrapper_root(extract_tree=extract_into if has_tree else None) as wrapper,
         ):
+            if has_tree:
+                antigravity.install_tree_tools(home, wrapper / "tree")
 
             def run(task: ReviewTask) -> tuple[ReviewerOutcome, str | None]:
                 is_clarity = specialist_of(task.name) == CLARITY

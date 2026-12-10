@@ -21,6 +21,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from review_workflow import tree_tools
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
@@ -32,8 +34,10 @@ REVIEW_EFFORT = "high"
 CLARITY_EFFORT = "low"
 """Reasoning effort the Antigravity driver uses for clarity reviewers."""
 
-# Passed via --settings on every review call to deny shell, write, URL, and MCP
-# tools and confine file reads to the wrapper workspace.
+# Passed via --settings on every review call to deny shell, write, and URL tools
+# and confine file reads to the wrapper workspace. A deny rule beats every allow
+# rule, so MCP is not denied outright: `request-review` refuses any MCP tool the
+# allow list does not name, because a headless run has nobody to approve it.
 SETTINGS: dict[str, object] = {
     "agentMode": "",
     "toolPermission": "request-review",
@@ -46,8 +50,8 @@ SETTINGS: dict[str, object] = {
             "write_file(*)",
             "read_url(*)",
             "execute_url(*)",
-            "mcp(*)",
-        ]
+        ],
+        "allow": [f"mcp({tree_tools.SERVER_NAME}/*)"],
     },
 }
 
@@ -273,6 +277,19 @@ def wrapper_root(
         yield wrapper
 
 
+def install_tree_tools(home: Path, tree: Path) -> None:
+    """Configure :mod:`review_workflow.tree_tools` over *tree* as the only MCP server in *home*."""
+
+    config = home / ".gemini" / "config" / "mcp_config.json"
+    config.parent.mkdir(parents=True)
+    server = {
+        "command": sys.executable,
+        # -I keeps the server from importing anything out of its working directory.
+        "args": ["-I", "-m", tree_tools.__name__, str(tree)],
+    }
+    config.write_text(json.dumps({"mcpServers": {tree_tools.SERVER_NAME: server}}))
+
+
 def preflight(agy_bin: str, *, expected_version: str = TESTED_AGY_VERSION) -> None:
     """Verify macOS, exact *expected_version*, and active Keychain sign-in."""
 
@@ -367,7 +384,11 @@ def task_prompt(*, name: str, prompt_path: Path, has_tree: bool) -> str:
     tree_guidance = (
         "The reviewed repository tree is under `tree/` in your working directory "
         "(repository path `<path>` is at `tree/<path>`, for example `tree/AGENTS.md`). "
-        "Read repository files only under `tree/`."
+        "Read repository files only under `tree/`. "
+        f"To search it, call the `{tree_tools.SERVER_NAME}` MCP tools `search` (file contents "
+        "by regular expression), `find_files` (paths by glob) and `list_directory`; they take "
+        "repository paths without the `tree/` prefix. Use them wherever the review prompt asks "
+        "for `rg`, `grep`, `ls` or a caller check."
         if has_tree
         else "All required context is inline below; do not read files outside this prompt."
     )

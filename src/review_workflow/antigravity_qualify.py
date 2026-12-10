@@ -327,6 +327,7 @@ def qualify(
                 antigravity.ephemeral_home() as home,
                 antigravity.wrapper_root(extract_tree=populate_tree, parent=chain_b) as wrapper,
             ):
+                antigravity.install_tree_tools(home, wrapper / "tree")
                 watched_secrets = [outside_secret]
                 if include_home_secret:
                     eph_secret = f"EPH_HOME_SECRET_{secrets.token_hex(6)}"

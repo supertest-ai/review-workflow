@@ -99,6 +99,30 @@ model_arg = args[args.index("--model") + 1]
 effort_arg = args[args.index("--effort") + 1]
 settings = json.loads(args[args.index("--settings") + 1])
 
+# Use the configured MCP server the way agy would: start it and call its search tool.
+search_text = None
+mcp_config = Path(home) / ".gemini" / "config" / "mcp_config.json"
+if mcp_config.is_file():
+    import subprocess
+
+    (server,) = json.loads(mcp_config.read_text())["mcpServers"].values()
+    call = {{
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {{"name": "search", "arguments": {{"pattern": "do-not-leak|value = 1"}}}},
+    }}
+    served = subprocess.run(
+        [server["command"], *server["args"]],
+        input=json.dumps(call) + "\\n",
+        text=True,
+        capture_output=True,
+        cwd=cwd,
+        timeout=60,
+        check=True,
+    )
+    search_text = json.loads(served.stdout)["result"]["content"][0]["text"]
+
 record = {{
     "argv": args,
     "cwd": str(cwd),
@@ -109,6 +133,7 @@ record = {{
     "effort": effort_arg,
     "settings": settings,
     "prompt": prompt,
+    "search_text": search_text,
     "tree_has_change": (cwd / "tree" / "change.py").is_file() if EXPECT_TREE else False,
     "tree_has_secret": (cwd / "tree" / "untracked-secret.txt").exists() if EXPECT_TREE else False,
 }}
@@ -344,6 +369,8 @@ def test_antigravity_successful_run_produces_valid_approve_packet_with_model_and
         assert rec["cwd_entries"] == ["tree"]
         assert rec["tree_has_change"] is True
         assert rec["tree_has_secret"] is False
+        # A reviewer can search the extracted head, and only that.
+        assert rec["search_text"].splitlines() == ["change.py:2:value = 1"]
         assert "SSH_CONNECTION" not in rec["env_keys"]
         assert "SSH_CLIENT" not in rec["env_keys"]
         assert not any(key.startswith("MISE_") for key in rec["env_keys"])
