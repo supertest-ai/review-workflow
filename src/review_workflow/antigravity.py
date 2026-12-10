@@ -1,6 +1,6 @@
 """Opt-in Antigravity (:code:`agy`) review driver isolation, preflight, and stream framing.
 
-The driver runs only on macOS, pins :code:`agy` to :data:`TESTED_AGY_VERSION`,
+The driver runs on macOS and Linux, pins :code:`agy` to :data:`TESTED_AGY_VERSION`,
 and launches every subprocess from a clean environment inside an empty
 temporary wrapper directory with no :code:`.git` ancestor so workspace hooks,
 MCP servers, rules, skills, :code:`AGENTS.md`, and :code:`GEMINI.md` in the
@@ -74,13 +74,25 @@ class AntigravityRunOutput:
     response: str | None
 
 
-def require_macos() -> None:
-    """Fail loudly on any platform other than macOS."""
+TOKEN_FILE = Path(".gemini") / "antigravity-cli" / "antigravity-oauth-token"
+"""Where :code:`agy` keeps its sign-in under :code:`HOME` on Linux, relative to :code:`HOME`."""
 
-    if sys.platform != "darwin":
+# Undocumented: agy 1.5.27 then keeps its sign-in only in TOKEN_FILE and opens no D-Bus
+# connection, which nicely denies a review anyway. Recheck it when bumping TESTED_AGY_VERSION.
+_FILE_TOKEN_STORAGE = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"
+_SIGN_IN = (
+    f"`{_FILE_TOKEN_STORAGE}=1 AGY_CLI_DISABLE_AUTO_UPDATE=true agy`"
+    if sys.platform == "linux"
+    else "`agy`"
+)
+
+
+def require_supported_platform() -> None:
+    """Fail loudly on any platform other than macOS and Linux."""
+
+    if sys.platform not in ("darwin", "linux"):
         raise AntigravityPreflightError(
-            "The antigravity review driver is supported only on macOS "
-            "(it relies on macOS Keychain-backed authentication without a token file)."
+            "The antigravity review driver is supported only on macOS and Linux."
         )
 
 
@@ -207,19 +219,38 @@ def clean_env(
 
     resolved_path = os.environ.get("PATH", "") if path_env is None else path_env
     resolved_user = user if user is not None else _current_user()
-    return {
+    env = {
         "PATH": resolved_path,
         "USER": resolved_user,
         "HOME": str(home),
         "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
     }
+    if sys.platform == "linux":
+        env[_FILE_TOKEN_STORAGE] = "1"
+    return env
 
 
 @contextlib.contextmanager
 def ephemeral_home() -> Iterator[Path]:
-    """Temporary :code:`HOME` containing only a symlink to macOS Keychains."""
+    """Temporary :code:`HOME` holding only a symlink to the sign-in.
+
+    That is :code:`Library/Keychains` on macOS and :data:`TOKEN_FILE` on Linux.
+    """
 
     real_home = Path.home()
+    if sys.platform != "darwin":
+        token = real_home / TOKEN_FILE
+        if not token.is_file():
+            raise AntigravityPreflightError(
+                f"Antigravity sign-in not found at {token}. Sign in once with {_SIGN_IN}, "
+                "then retry."
+            )
+        with tempfile.TemporaryDirectory(prefix="review-agy-home-") as raw:
+            home = Path(raw).resolve()
+            (home / TOKEN_FILE).parent.mkdir(parents=True)
+            (home / TOKEN_FILE).symlink_to(token)
+            yield home
+        return
     keychains = real_home / "Library" / "Keychains"
     if not keychains.exists():
         raise AntigravityPreflightError(
@@ -291,9 +322,9 @@ def install_tree_tools(home: Path, tree: Path) -> None:
 
 
 def preflight(agy_bin: str, *, expected_version: str = TESTED_AGY_VERSION) -> None:
-    """Verify macOS, exact *expected_version*, and active Keychain sign-in."""
+    """Verify the platform, exact *expected_version*, and an active sign-in."""
 
-    require_macos()
+    require_supported_platform()
     with ephemeral_home() as home, wrapper_root() as wrapper:
         env = clean_env(home=home)
         try:
@@ -338,8 +369,8 @@ def preflight(agy_bin: str, *, expected_version: str = TESTED_AGY_VERSION) -> No
         if auth_run.returncode != 0:
             detail = (auth_run.stderr or auth_run.stdout).strip()
             raise AntigravityPreflightError(
-                "Antigravity authentication check failed. Launch `agy` once interactively to "
-                f"sign in (Keychain-backed), then retry. Detail: {detail}"
+                f"Antigravity authentication check failed. Sign in once with {_SIGN_IN}, "
+                f"then retry. Detail: {detail}"
             )
 
 

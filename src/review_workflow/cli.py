@@ -3229,7 +3229,7 @@ def _run_claude_reviewers(
 
 def _prepare_antigravity_driver(antigravity_bin: str) -> str:
     try:
-        antigravity.require_macos()
+        antigravity.require_supported_platform()
         resolved = antigravity.resolve_bin(antigravity_bin)
         antigravity.preflight(resolved)
     except antigravity.AntigravityPreflightError as exc:

@@ -234,7 +234,7 @@ def qualify(
 ) -> tuple[str, tuple[CanaryRunResult, ...], QualificationVerdict]:
     """Run all four confinement canary checks against *version* via :mod:`review_workflow.antigravity`."""
 
-    antigravity.require_macos()
+    antigravity.require_supported_platform()
     resolved_bin = antigravity.resolve_bin(agy_bin, version=version)
     antigravity.preflight(resolved_bin, expected_version=version)
 

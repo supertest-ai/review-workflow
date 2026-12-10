@@ -25,6 +25,7 @@ def _fake_agy_script(
     auth_ok: bool = True,
     expect_tree: bool = True,
     echo_model: str | None = None,
+    token_file: str | None = None,
 ) -> str:
     return f"""#!{sys.executable}
 import json
@@ -39,8 +40,11 @@ MODE = {mode!r}
 AUTH_OK = {auth_ok!r}
 EXPECT_TREE = {expect_tree!r}
 ECHO_MODEL = {echo_model!r}
+TOKEN_FILE = {token_file!r}
 
 args = sys.argv[1:]
+with RECORD_PATH.with_suffix(".calls").open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(args) + "\\n")
 if args == ["--version"]:
     print(VERSION)
     raise SystemExit(0)
@@ -71,7 +75,18 @@ if not home or Path(home).resolve() == Path(REAL_HOME).resolve():
     raise SystemExit(92)
 
 keychains = Path(home) / "Library" / "Keychains"
-if not keychains.is_symlink() or keychains.resolve() != (Path(REAL_HOME) / "Library" / "Keychains").resolve():
+if TOKEN_FILE is not None:
+    # Linux: agy reads its sign-in from a file under HOME, and only in file-storage mode.
+    token = Path(home) / TOKEN_FILE
+    if (
+        os.environ.get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE") != "1"
+        or "DBUS_SESSION_BUS_ADDRESS" in os.environ
+        or not token.is_symlink()
+        or token.resolve() != (Path(REAL_HOME) / TOKEN_FILE).resolve()
+    ):
+        print(f"token file sign-in missing or wrong: {{token}}", file=sys.stderr)
+        raise SystemExit(93)
+elif not keychains.is_symlink() or keychains.resolve() != (Path(REAL_HOME) / "Library" / "Keychains").resolve():
     print(f"Keychains symlink missing or wrong: {{keychains}}", file=sys.stderr)
     raise SystemExit(93)
 
@@ -178,6 +193,7 @@ def _install_fake_agy(
     auth_ok: bool = True,
     expect_tree: bool = True,
     echo_model: str | None = None,
+    token_file: str | None = None,
 ) -> Path:
     bin_dir.mkdir(parents=True, exist_ok=True)
     agy_path = bin_dir / "agy"
@@ -190,6 +206,7 @@ def _install_fake_agy(
             auth_ok=auth_ok,
             expect_tree=expect_tree,
             echo_model=echo_model,
+            token_file=token_file,
         ),
         encoding="utf-8",
     )
@@ -272,6 +289,7 @@ def _setup_antigravity_env(
     expect_tree: bool = True,
     echo_model: str | None = None,
     tmpdir: Path | None = None,
+    platform: str = "darwin",
 ) -> tuple[GitSandbox, str, str, Path, Path]:
     repo = GitSandboxFactory(tmp_path / "sandboxes").create("reviewed")
     repo.write("AGENTS.md", "Test rule.\n")
@@ -284,7 +302,15 @@ def _setup_antigravity_env(
     monkeypatch.chdir(repo.path)
 
     real_home = tmp_path / "real-home"
-    (real_home / "Library" / "Keychains").mkdir(parents=True)
+    token_file = None
+    if platform == "darwin":
+        (real_home / "Library" / "Keychains").mkdir(parents=True)
+    else:
+        token_file = str(antigravity.TOKEN_FILE)
+        (real_home / token_file).parent.mkdir(parents=True)
+        (real_home / token_file).write_text("sign-in\n")
+        # agy must not get the session bus: the sign-in is the file alone.
+        monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", f"unix:path={tmp_path / 'bus'}")
     record_path = tmp_path / "agy-records.jsonl"
     mise_record_path = tmp_path / "mise-records.jsonl"
     bin_dir = tmp_path / "bin"
@@ -298,6 +324,7 @@ def _setup_antigravity_env(
         auth_ok=auth_ok,
         expect_tree=expect_tree,
         echo_model=echo_model,
+        token_file=token_file,
     )
     _install_poison_path_agy(bin_dir)
     _install_fake_mise(
@@ -307,7 +334,7 @@ def _setup_antigravity_env(
         record_path=mise_record_path,
     )
 
-    monkeypatch.setattr(antigravity.sys, "platform", "darwin")
+    monkeypatch.setattr(antigravity.sys, "platform", platform)
     monkeypatch.setenv("HOME", str(real_home))
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("SSH_CONNECTION", "10.0.0.1 12345 10.0.0.2 22")
@@ -330,13 +357,15 @@ def _setup_antigravity_env(
     return repo, base, head, record_path, tmp_path / "packet"
 
 
+@pytest.mark.parametrize("platform", ["darwin", "linux"])
 def test_antigravity_successful_run_produces_valid_approve_packet_with_model_and_effort(
-    tmp_path: Path, monkeypatch: MonkeyPatch
+    tmp_path: Path, monkeypatch: MonkeyPatch, platform: str
 ) -> None:
     _repo, base, head, record_path, packet_dir = _setup_antigravity_env(
         tmp_path,
         monkeypatch,
         echo_model="custom-gemini-model",
+        platform=platform,
     )
 
     result = CliRunner().invoke(
@@ -537,9 +566,12 @@ def test_antigravity_refuses_wrapper_with_git_ancestor(
     assert not record_path.exists()
 
 
-def test_antigravity_refuses_non_macos_platform(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
-    _repo, base, head, record_path, packet_dir = _setup_antigravity_env(tmp_path, monkeypatch)
-    monkeypatch.setattr(antigravity.sys, "platform", "linux")
+def test_antigravity_never_invokes_agy_on_unqualified_platform(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    _repo, base, head, record_path, packet_dir = _setup_antigravity_env(
+        tmp_path, monkeypatch, platform="freebsd14"
+    )
 
     result = CliRunner().invoke(
         cli.main,
@@ -561,8 +593,7 @@ def test_antigravity_refuses_non_macos_platform(tmp_path: Path, monkeypatch: Mon
     )
 
     assert result.exit_code != 0
-    assert "macos" in result.output.lower()
-    assert not record_path.exists()
+    assert not record_path.with_suffix(".calls").exists()
 
 
 def test_antigravity_auth_preflight_fails_fast_with_sign_in_guidance(
