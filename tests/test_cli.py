@@ -1240,7 +1240,7 @@ def test_local_finalize_applies_recorded_declines(
         ("tests/test_orders.py", "implementation-convergence", "new", "approve", "low", True),
         ("src/orders.py", "implementation-convergence", "new", "changes-requested", "low", True),
         (
-            "apps/platform/frontend-next/src/orders.test.ts",
+            "apps/platform/frontend/src/orders.test.ts",
             "implementation-convergence",
             "new",
             "changes-requested",
