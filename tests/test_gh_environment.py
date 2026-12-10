@@ -29,7 +29,14 @@ fi
 @pytest.fixture
 def forced_color_gh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("AGENT_IDENTITY_KEY_DIR", str(tmp_path / "keys"))
-    for name in ("GH_TOKEN", "GITHUB_TOKEN", "CLAUDECODE", "CODEX_THREAD_ID", "AI_AGENT"):
+    for name in (
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "CLAUDECODE",
+        "CODEX_THREAD_ID",
+        "AI_AGENT",
+        "ANTIGRAVITY_AGENT",
+    ):
         monkeypatch.delenv(name, raising=False)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()

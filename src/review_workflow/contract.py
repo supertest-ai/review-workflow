@@ -62,6 +62,7 @@ _GH_ENV_ALLOWLIST = frozenset(
         # scripts/gh.sh uses these to select and enforce the agent's App identity.
         "AGENT_IDENTITY_KEY_DIR",
         "AI_AGENT",
+        "ANTIGRAVITY_AGENT",
         "CLAUDECODE",
         "CODEX_THREAD_ID",
         "GITHUB_ACTIONS",
