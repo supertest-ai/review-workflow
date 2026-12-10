@@ -175,12 +175,17 @@ class DiffRuleConfig(_Config):
     It fires on a changed file under one of its path globs when the diff adds a
     match of its pattern that the diff does not remove, or brings back a removed
     line with a different match. Moving a line raises nothing.
+
+    Attributes:
+        changed_only: When true, fire only when a removed match is replaced or a
+            removed line comes back with a different match.
     """
 
     paths: tuple[str, ...] = Field(min_length=1)
     pattern: str = Field(min_length=1)
     title: str = Field(min_length=1)
     issue: str = Field(min_length=1)
+    changed_only: bool = False
 
 
 class GhConfig(_Config):

@@ -48,7 +48,7 @@ def between(base: str, reviewed: str) -> list[extract_result.NormalizedFinding]:
 
 
 def findings(diff: str, rules: Sequence[DiffRuleConfig]) -> list[extract_result.NormalizedFinding]:
-    """One low-severity finding per changed file that adds a match of a rule's pattern it does not remove."""
+    """One low-severity finding per changed file that triggers a diff rule."""
     reported: list[extract_result.ReportedFinding] = []
     for change in clarity.changed_lines(diff):
         for rule in rules:
@@ -67,18 +67,26 @@ def findings(diff: str, rules: Sequence[DiffRuleConfig]) -> list[extract_result.
                 for line, text in change.added
                 for m in pattern.finditer(text)
             ]
-            introduced = Counter(match for *_, match in new) - Counter(match for _, match in old)
+            old_matches = Counter(match for _, match in old)
+            new_matches = Counter(match for *_, match in new)
+            introduced = (
+                Counter[str]()
+                if rule.changed_only and not (old_matches - new_matches)
+                else new_matches - old_matches
+            )
             # Removed lines that come back with a different match.
-            rematched_lines = {
-                rest
-                for rest, _ in Counter((rest, match) for _, rest, match in new) - Counter(old)
-                if rest in {rest for rest, _ in old}
+            old_pairs = Counter(old)
+            new_pairs = Counter((rest, match) for _, rest, match in new)
+            added_pairs = new_pairs - old_pairs
+            rematched_lines = {rest for rest, _ in added_pairs} & {
+                rest for rest, _ in old_pairs - new_pairs
             }
             line = next(
                 (
                     line
                     for line, rest, match in new
-                    if match in introduced or rest in rematched_lines
+                    if match in introduced
+                    or (rest in rematched_lines and (rest, match) in added_pairs)
                 ),
                 None,
             )

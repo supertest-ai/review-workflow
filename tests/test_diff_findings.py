@@ -5,6 +5,13 @@ from review_workflow import diff_findings
 from review_workflow.routing import DiffRuleConfig
 
 RULE = DiffRuleConfig(paths=("*/moon.yml",), pattern=r"--cpus\s+\S+", title="W", issue="I")
+CHANGED_ONLY_RULE = DiffRuleConfig(
+    paths=("*/moon.yml",),
+    pattern=r"nicely .*? --(?=\s|$)",
+    changed_only=True,
+    title="W",
+    issue="I",
+)
 
 
 def _diff(path: str, removed: list[str], added: list[str]) -> str:
@@ -15,30 +22,64 @@ def _diff(path: str, removed: list[str], added: list[str]) -> str:
 
 
 @pytest.mark.parametrize(
-    ("removed", "added", "flagged_line"),
+    ("rule", "removed", "added", "flagged_line"),
     [
-        pytest.param(["a: nicely --cpus 2 -- x"], ["a: nicely --cpus 4 -- x"], 1, id="changed"),
-        pytest.param([], ["# why", "a: nicely --cpus 1..32 -- x"], 2, id="override-added"),
         pytest.param(
+            RULE, ["a: nicely --cpus 2 -- x"], ["a: nicely --cpus 4 -- x"], 1, id="changed"
+        ),
+        pytest.param(RULE, [], ["# why", "a: nicely --cpus 1..32 -- x"], 2, id="override-added"),
+        pytest.param(
+            RULE,
             ["a: nicely --cpus 2 -- x", "b: nicely --cpus 4 -- y"],
             ["a: nicely --cpus 4 -- x", "b: nicely --cpus 2 -- y"],
             1,
             id="swapped-between-tasks",
         ),
-        pytest.param(["a: nicely --cpus 2 -- x"], ["a: nicely --cpus 2 -- x -v"], None, id="kept"),
         pytest.param(
+            RULE, ["a: nicely --cpus 2 -- x"], ["a: nicely --cpus 2 -- x -v"], None, id="kept"
+        ),
+        pytest.param(
+            RULE,
             ["a: nicely --cpus 2 -- x", "b: nicely --cpus 4 -- y"],
             ["b: nicely --cpus 4 -- y", "a: nicely --cpus 2 -- x"],
             None,
             id="moved",
         ),
-        pytest.param(["a: nicely --cpus 2 -- x"], [], None, id="deleted"),
+        pytest.param(RULE, ["a: nicely --cpus 2 -- x"], [], None, id="deleted"),
+        pytest.param(
+            CHANGED_ONLY_RULE,
+            ["a: x"],
+            ["a: nicely --cpus 2 -- x"],
+            None,
+            id="changed-only-first-wrap",
+        ),
+        pytest.param(
+            CHANGED_ONLY_RULE,
+            ["a: nicely --cpus 4 -- x"],
+            ["a: nicely --cpus 8 -- x --workers={cpus}"],
+            1,
+            id="changed-only-width-changed",
+        ),
+        pytest.param(
+            CHANGED_ONLY_RULE,
+            ["a: nicely --cpus 4 -- x", "b: nicely --cpus 4 --mem 2G -- y"],
+            ["a: nicely --cpus 4 --mem 2G -- x", "b: nicely --cpus 4 -- y"],
+            1,
+            id="changed-only-flag-swapped",
+        ),
+        pytest.param(
+            CHANGED_ONLY_RULE,
+            ["a: nicely --cpus 4 -- x"],
+            ["a: nicely --cpus 4 -- x", "a: nicely --cpus 4 -- x"],
+            None,
+            id="changed-only-duplicate-added",
+        ),
     ],
 )
 def test_a_width_change_raises_one_advisory_finding(
-    removed: list[str], added: list[str], flagged_line: int | None
+    rule: DiffRuleConfig, removed: list[str], added: list[str], flagged_line: int | None
 ) -> None:
-    found = diff_findings.findings(_diff("svc/moon.yml", removed, added), [RULE])
+    found = diff_findings.findings(_diff("svc/moon.yml", removed, added), [rule])
 
     assert [(f.file, f.line, f.blocking) for f in found] == (
         [] if flagged_line is None else [("svc/moon.yml", flagged_line, False)]
