@@ -12,8 +12,9 @@
 _.python.venv = { path = ".venv", create = true }
 UV_PROJECT_ENVIRONMENT = "{{config_root}}/.venv"
 
-# The CLIs the review drivers run. run-local-review-task.sh installs them on a
-# review that runs, and commissioning installs them on a dev box.
+# The CLIs the review drivers run. run-local-review-model-task.sh and
+# run-local-follow-up-task.sh install them when a review runs, and
+# commissioning installs them on a dev box.
 [tools]
 "npm:@anthropic-ai/claude-code" = { version = "2.1.322", allow_builds = ["@anthropic-ai/claude-code"] }
 "npm:@openai/codex" = "0.167.2"
