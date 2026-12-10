@@ -47,6 +47,25 @@ def _diff(path: str, removed: list[str], added: list[str]) -> str:
         ),
         pytest.param(RULE, ["a: nicely --cpus 2 -- x"], [], None, id="deleted"),
         pytest.param(
+            RULE,
+            ["a: nicely --cpus 2 -- x", "b: nicely --cpus 1 -- x", "a: nicely --cpus 4 -- x"],
+            [
+                "b: y",
+                "a: nicely --cpus 4 -- x",
+                "b: nicely --cpus 1 -- x",
+                "b: nicely --cpus 2 -- x",
+            ],
+            None,
+            id="moved-with-kept-sibling",
+        ),
+        pytest.param(
+            RULE,
+            ["a: nicely --cpus 2 -- x", "b: nicely --cpus 1 -- x", "a: nicely --cpus 4 -- x"],
+            ["b: y", "a: nicely --cpus 4 -- x", "a: nicely --cpus 1 -- x"],
+            3,
+            id="rematched-after-kept-sibling",
+        ),
+        pytest.param(
             CHANGED_ONLY_RULE,
             ["a: x"],
             ["a: nicely --cpus 2 -- x"],
