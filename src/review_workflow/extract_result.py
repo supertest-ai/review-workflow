@@ -166,7 +166,8 @@ def findings_from_answer(
                 case _:
                     assert_never(reported.convergence)
 
-        if specialist_of(specialist) == CLARITY:
+        # Clarity is advisory except for the shapes its prompt names, which it reports with `rule` set.
+        if specialist_of(specialist) == CLARITY and rule is None:
             blocking = False
         priority = SEVERITY_TO_PRIORITY[severity]
         if blocking and priority == "P3":

@@ -241,6 +241,12 @@ Flag prose only when that reader could not understand it without great effort:
 - Clauses chained with semicolons, dashes and parentheses until the point is lost.
 - A claim you cannot restate in one plain sentence even after reading the code.
 
+Flag these shapes even when the reader could work the meaning out, and set `rule` to the shape's first words, such as "A wh-clause":
+- A wh-clause or placeholder noun in place of a noun the writer could name, such as "tells it what the participant presses", "reads where the study stands" or "the thing that runs it". A real question may use these words.
+- A thing given a person's verb that hides who acts and by which mechanism, such as "the page tells the interviewer".
+- A second claim attached by a comma, colon or dash instead of written as its own sentence, such as ", by the ids you write into the source" or ", not what they press".
+- A pronoun whose noun is not in its own sentence or the one before.
+
 Flag a name only when it would mislead that reader or tell them nothing:
 - It says the wrong kind of thing: a config named a selection, a stamp named `wall` that is not wall-clock time, an event named for audio ending when no audio played.
 - It leaves out what it acts on or holds: `reverse` (reverse what?), `expire_due`, `told`, `data`, `handle`.
@@ -250,7 +256,7 @@ Flag a name only when it would mislead that reader or tell them nothing:
 - It is an abbreviation or internal label a newcomer cannot expand.
 Do not flag a name that is plain and accurate, or a name the code takes from an external API or protocol.
 
-Do not flag domain terms an engineer knows (IAM, Pub/Sub, SDP), terse comments that are clear, text that is long but clear, spelling, grammar or style. Flag the worst cases, not everything imperfect. No findings is a fine answer.
+Do not flag domain terms an engineer knows (IAM, Pub/Sub, SDP), terse comments that are clear, text that is long but clear, spelling, grammar or other style. Outside the shapes above, flag the worst cases, not everything imperfect. No findings is a fine answer.
 
 For each finding, anchor `line` on the passage's or definition's line and set `severity` to low. Give a `title` naming what makes it hard. In `issue`, quote the passage or name and say in one sentence what makes it hard. Flag only: do not suggest a rewrite or another name.""",
 }
@@ -281,7 +287,7 @@ NO_RULES_FIELD = "This repository has no rules file, so leave `rule` null on eve
 
 @dataclass(frozen=True)
 class RepositoryRules:
-    """What a review answers to: the AGENTS.md files over the change and the repository's prompt text."""
+    """The rules a review answers to: the AGENTS.md files over the change and the repository's prompt text."""
 
     agents_md: str = ""
     # Each AGENTS.md between the root and a changed file, by path.
@@ -494,7 +500,7 @@ Answer with one JSON object matching this JSON Schema:
 
 {json.dumps(extract_result.specialist_answer_model(review_intent).model_json_schema())}
 
-An empty `findings` list is a pass. Leave `tier` and `rule` null. {convergence}When you cannot carry out these instructions, such as when the file is not readable, set `cannot_review` to the instruction you could not follow, and why. Leave it null otherwise.
+An empty `findings` list is a pass. Leave `tier` null, and leave `rule` null except where the instructions above say to set it. {convergence}When you cannot carry out these instructions, such as when the file is not readable, set `cannot_review` to the instruction you could not follow, and why. Leave it null otherwise.
 """
 
 

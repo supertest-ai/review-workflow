@@ -321,7 +321,7 @@ def write_packet(
         branch=context.branch,
         base_sha=context.base_sha,
         branch_base_sha=context.branch_base_sha,
-        # What the packet attests to. The head is the commit it was taken on,
+        # The content the packet attests to. The head is the commit it was taken on,
         # which for staged work is the commit it will sit on top of, so only
         # the tree identifies the reviewed content.
         review_tree_sha=context.review_tree_sha,
@@ -419,7 +419,8 @@ the agent runtime owns model usage.
 Spawn one reviewer per prompt below, in parallel where your agent environment
 supports it. Give each reviewer only its prompt file and ask it to write the
 JSON result to `{manifest.results_dir}/<specialist>.json`. Run each
-`{CLARITY}--*` prompt on Claude `{CLARITY_MODEL}`; its findings are advisory.
+`{CLARITY}--*` prompt on Claude `{CLARITY_MODEL}`. Its findings are advisory
+unless they set `rule`.
 
 {prompt_lines}
 

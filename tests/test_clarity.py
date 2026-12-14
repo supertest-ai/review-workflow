@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import pytest
 from conftest import finding, specialist_answer
 from review_workflow import clarity, extract_result
 
@@ -40,13 +41,14 @@ def test_data_files_that_hold_no_prose_are_not_reviewed() -> None:
     assert [target.path for target in clarity.targets(diff)] == ["README.md"]
 
 
-def test_a_clarity_finding_never_blocks_whatever_its_severity_or_rule() -> None:
+@pytest.mark.parametrize(("rule", "blocks"), [(None, False), ("A wh-clause", True)])
+def test_a_clarity_finding_blocks_only_when_it_names_a_shape(
+    rule: str | None, blocks: bool
+) -> None:
     answer = extract_result.SpecialistAnswer.model_validate_json(
-        specialist_answer(
-            finding("money.py", 7, "high", "`reverse`: reverse what?", rule="Documentation rule")
-        )
+        specialist_answer(finding("money.py", 7, "high", "`reverse`: reverse what?", rule=rule))
     )
 
     [reported] = extract_result.findings_from_answer(answer, "clarity--money-py")
 
-    assert reported.blocking is False
+    assert reported.blocking is blocks

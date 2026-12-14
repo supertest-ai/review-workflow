@@ -72,14 +72,14 @@ from review_workflow.routing import (
 # Exit code contract, in one sentence:
 #   0 = the review ran; non-zero = it didn't.
 # The verdict (approve / changes-requested) is NOT here. It lives in the
-# packet, which is where every consumer already reads it — a second channel
-# for one fact only drifts from the first.
+# packet, and every consumer already reads it there. A second channel for one
+# fact only drifts from the first.
 # Codes 11-13 and 15 all mean "the review tooling broke", never "the review
 # found problems". A packet that reports no verdict at all is in this band by
 # construction, and 13 outranks 11: it names the cause rather than the missing
-# evidence that cause produced. 15 outranks 13 for the same reason — a driver
-# with no quota left is WHY the machinery produced nothing, and unlike the
-# rest of the band, rerunning it cannot help until the provider resets. 15 is
+# evidence that cause produced. 15 outranks 13 for the same reason: a driver
+# with no quota left explains WHY the machinery produced nothing. Unlike the
+# rest of the band, rerunning cannot help until the provider resets. 15 is
 # also the one code in the band that still leaves a usable artifact: the
 # packet needed no driver, so a verdict is reachable without one.
 # ``EXIT_MEANINGS`` below is the single source: the ``--help`` epilog and the
@@ -151,8 +151,8 @@ class _NamedExit(click.ClickException):
     """A failure that names its own exit code, plus where to read the evidence.
 
     Carrying it as a :class:`click.ClickException` rather than
-    :class:`click.exceptions.Exit` is what lets :class:`_NamedExitGroup` render
-    the meaning in one place for both our codes and Click's own.
+    :class:`click.exceptions.Exit` lets :class:`_NamedExitGroup` render the
+    meaning in one place for both our codes and Click's own.
     """
 
     def __init__(self, code: int, detail: str | None = None) -> None:
@@ -205,7 +205,7 @@ class _NamedExitGroup(click.Group):
         """Run the CLI in non-standalone mode, then own the exit ourselves.
 
         Non-standalone is the only mode in which Click hands back its own
-        usage/config failures instead of exiting on them, which is what lets
+        usage/config failures instead of exiting on them. That lets
         :func:`_echo_exit_meaning` reach exits 1 and 2.
         """
 
@@ -566,9 +566,9 @@ def _apply_local_convergence_context(
     no_baseline: list[str] = []
     plan = planning.plan_local_review_from_artifact(
         artifact=prior,
-        # A pull request reviews its pushed head: the commit is what reviewers
-        # comment on and what the verdict attaches to, and nothing uncommitted
-        # can be in it.
+        # A pull request reviews its pushed head. Reviewers comment on that
+        # commit and the verdict attaches to it, and nothing uncommitted can be
+        # in it.
         reviewed_oid=head_sha,
         diff_loader=lambda anchor, reviewed: _load_local_diff(
             anchor,
@@ -685,8 +685,8 @@ def _write_branch_local_packet(
             # Commits are the branch's own, so they come from the checkout's
             # head rather than from the diff endpoints: a tree has no history,
             # and the anchor on a convergence pass is the tree a prior pass
-            # read. What that pass had not seen starts at the head it was taken
-            # on.
+            # read. The commits that pass had not seen start at the head it was
+            # taken on.
             head_sha=head_sha,
             commits_from=(prior.head_sha or base_sha) if prior else base_sha,
         ),
@@ -772,9 +772,8 @@ def _write_branch_local_packet(
         payload = local_packet.PrPayload(
             pr=follow_up.PrSummary(
                 title=f"Local branch review: {branch}",
-                # A local branch has no pull-request body, and this field is
-                # what both the specialist and triage prompts render as
-                # REVIEW DESCRIPTION. Without the commit messages a reviewer
+                # A local branch has no pull-request body. Both the specialist
+                # and triage prompts render this field as REVIEW DESCRIPTION. Without the commit messages a reviewer
                 # cannot tell a deliberate deletion from an accidental one.
                 # Staged work has no commit, so a first pass on it renders the
                 # endpoints alone and the diff carries the whole account.
@@ -1007,7 +1006,7 @@ def _is_orphaned_base(base_sha: str, head_sha: str) -> bool:
 
 
 def _local_changed_files(*, base_sha: str, reviewed_tree: str) -> tuple[ReviewChangedFile, ...]:
-    """What differs between the base and the reviewed tree.
+    """The files that differ between the base and the reviewed tree.
 
     Two endpoints, not a range: a tree has no history for a range to walk. The
     base is already the merge base this branch grew from, so comparing the two
@@ -1066,8 +1065,8 @@ def _local_commits_since(*, base_sha: str, head_sha: str) -> tuple[ReviewCommit,
     The order is the contract, not a presentation choice. The replay walks a
     series against its counterpart by position and reads the last entry as the
     tip, and the pull-request classifier finds its base by scanning forward.
-    Both are oldest-first, which is what the GitHub API hands them; :code:`git
-    log` defaults to newest-first, so this asks for the other one.
+    Both are oldest-first, the order the GitHub API hands them. :code:`git log`
+    defaults to newest-first, so this asks for the other one.
     """
 
     output = _git_output(
@@ -1109,8 +1108,8 @@ def _note_driver_quota(driver: str, log_paths: tuple[Path, ...]) -> None:
     """Mark :code:`driver` out of commission if its own output says it is out of quota.
 
     Reads each log whole. The provider's line lands after unrelated startup
-    noise, so the excerpt that reaches an error message routinely misses it —
-    which is how quota exhaustion came to be diagnosed as a concurrency bug.
+    noise, so the excerpt that reaches an error message routinely misses it.
+    A missed line makes quota exhaustion look like a concurrency bug.
     """
 
     for path in log_paths:
@@ -1150,8 +1149,8 @@ def _acquire_local_packet(
     :func:`~review_workflow.local_packet.write_packet` opens by removing
     :code:`results/`. A second run between the handoff and :code:`local finalize`
     would silently delete every hand-written result and reprint the same
-    recipe. A packet for a DIFFERENT tree is never reused — rebuilding is what
-    clears results belonging to code nobody is reviewing any more.
+    recipe. A packet for a DIFFERENT tree is never reused. Rebuilding clears
+    results that belong to code nobody is reviewing.
     """
 
     reusable = (
@@ -1203,8 +1202,8 @@ def _packet_already_built_for(
     """The packet sitting at :code:`packet_dir` for this tree, or :data:`None`.
 
     Only ever used to AVOID rebuilding. A packet for a different tree is not
-    reusable and must be rebuilt, which is what clears results belonging to
-    code nobody is reviewing any more.
+    reusable and must be rebuilt. Rebuilding clears results that belong to code
+    nobody is reviewing.
     """
 
     try:
@@ -1249,7 +1248,7 @@ def _hand_off_to_in_session_review(
     if manifest.review_origin != "ci":
         # The driver stamped two lines earlier never reviewed this packet, and
         # the attribution rides into local-validation.json, the run ledger, and
-        # the summary's "Final pass" line. Whoever picks the packet up is who
+        # the summary's "Final pass" line. Whoever picks the packet up
         # reviewed it.
         manifest.review_driver = "manual"
         manifest.review_model = None
@@ -1277,8 +1276,8 @@ def _echo_in_session_recipe(*, manifest: local_packet.PacketManifest, packet_dir
     Every pair below comes from :func:`_scripted_review_tasks` — the same
     resolution the driver run would have used, so the reviewer is pointed at
     exactly the files :code:`local finalize` will look for, including a follow-up
-    packet's single JSON result. Deriving it a second time here is how the
-    handoff would come to promise a set finalize disagrees with.
+    packet's single JSON result. Deriving it a second time here would let the
+    handoff promise a set that finalize disagrees with.
     """
 
     tasks = _scripted_review_tasks(manifest, packet_dir)
@@ -1317,7 +1316,7 @@ def _echo_in_session_recipe(*, manifest: local_packet.PacketManifest, packet_dir
 def _recorded_branch_base(base: str, *, head_sha: str) -> str | None:
     """The merge base to record beside a packet, or :data:`None` if git cannot say.
 
-    What the next pass compares to decide whether what this one read still
+    The next pass compares it to decide whether the tree this one read still
     bounds the branch's own work. Each caller decides what :data:`None` means.
     """
 
@@ -1542,7 +1541,7 @@ class ReviewTask:
 
 @dataclass(frozen=True)
 class ReviewerOutcome:
-    """How one reviewer subprocess ended."""
+    """The exit of one reviewer subprocess."""
 
     name: str
     exit_code: int
@@ -1590,8 +1589,8 @@ def _finalize_local_review(
 
     if local_validate.evidence_incomplete(report):
         # The ledger records EVERY local review attempt, including the ones
-        # that produced no evidence — the ledger is how a broken run is
-        # accounted for at all. It gets no summary, so nothing downstream can
+        # that produced no evidence. Without it, a broken run would leave no
+        # record at all. It gets no summary, so nothing downstream can
         # mistake it for a review; the validation report it is built from
         # carries a null verdict.
         review_run = run_artifact.write_review_run(
@@ -2590,7 +2589,7 @@ def _execute_scripted_local_review(
 ) -> local_summary.LocalSummary | None:
     # A driver already known to be out of quota cannot review. Note it now, so
     # nothing below pays to rediscover it, but keep going: building the packet
-    # needs no driver, and the packet is what the fallback reviews.
+    # needs no driver, and the fallback reviews the packet.
     quota_block = driver_quota.active_block(review_driver, state_dir=driver_quota.state_dir())
     resolved_repo = _resolve_repo(repo)
     reviewed_tree = _reviewed_tree(tree_sha_arg)
@@ -3117,7 +3116,8 @@ def _run_codex_reviewers(
     kind = manifest.kind
     tasks = _scripted_review_tasks(manifest, packet_dir)
     if os.environ.get("HARNESS_AGENT_DRIVER"):
-        # The harness runs only the Codex model it declares; clarity is advisory.
+        # The harness runs only the Codex model it declares. Skipping clarity loses its
+        # model-judged findings; the wh-clauses repo policy still gates the patterned ones.
         tasks = [task for task in tasks if specialist_of(task.name) != CLARITY]
     if not tasks:
         click.echo("No Codex reviewer needed for this review.")
@@ -4475,8 +4475,8 @@ def _reviewed_tree(tree_sha_arg: str | None) -> str:
     """The tree this pass reviews, or a refusal naming what to do about it.
 
     One place answers it for every caller shape, because the two refusals
-    belong to the same question: what is on disk has to be what the index
-    holds, and a caller naming a tree has to name that one.
+    belong to the same question. The files on disk have to match the index,
+    and a caller naming a tree has to name that one.
     """
 
     unstaged_paths = _unstaged_tracked_changes()
