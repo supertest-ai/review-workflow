@@ -14,7 +14,6 @@ import os
 import re
 import secrets
 import shlex
-import subprocess
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -385,16 +384,12 @@ def _run_stage(
         model=model,
         effort=effort,
     )
-    env = antigravity.clean_env(home=home)
-    completed = subprocess.run(
+    completed = antigravity.run_agy(
         command,
-        input=antigravity.user_message_jsonl(prompt),
-        text=True,
-        capture_output=True,
         cwd=cwd,
-        env=env,
+        home=home,
+        input_text=antigravity.user_message_jsonl(prompt),
         timeout=_RUN_TIMEOUT_SECONDS,
-        check=False,
     )
     parsed = antigravity.parse_stream_output(completed.stdout)
     combined = f"{completed.stdout}\n{completed.stderr}"

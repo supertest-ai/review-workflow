@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -24,7 +25,7 @@ from typing import TYPE_CHECKING
 from review_workflow import tree_tools
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Iterator, Sequence
 
 TESTED_AGY_VERSION = "1.5.27"
 """The only :code:`agy` CLI version whose confinement has been proven."""
@@ -57,6 +58,8 @@ SETTINGS: dict[str, object] = {
 
 _PREFLIGHT_TIMEOUT_SECONDS = 30
 _MISE_INSTALL_TIMEOUT_SECONDS = 300
+MAX_DENIED_TOOL_CONTINUATIONS = 3
+"""Maximum follow-up turns sent in one :code:`stream-json` session after headless tool auto-deny."""
 
 
 class AntigravityPreflightError(RuntimeError):
@@ -72,6 +75,17 @@ class AntigravityRunOutput:
     status: str | None
     error: str | None
     response: str | None
+    denied_actions: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class AntigravitySessionResult:
+    """Exit status, logs, and parsed terminal output from one :code:`agy` review session."""
+
+    returncode: int
+    stdout: str
+    stderr: str
+    output: AntigravityRunOutput
 
 
 TOKEN_FILE = Path(".gemini") / "antigravity-cli" / "antigravity-oauth-token"
@@ -80,11 +94,13 @@ TOKEN_FILE = Path(".gemini") / "antigravity-cli" / "antigravity-oauth-token"
 # Undocumented: agy 1.5.27 then keeps its sign-in only in TOKEN_FILE and opens no D-Bus
 # connection, which nicely denies a review anyway. Recheck it when bumping TESTED_AGY_VERSION.
 _FILE_TOKEN_STORAGE = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"
-_SIGN_IN = (
-    f"`{_FILE_TOKEN_STORAGE}=1 AGY_CLI_DISABLE_AUTO_UPDATE=true agy`"
-    if sys.platform == "linux"
-    else "`agy`"
-)
+_DISABLE_AUTO_UPDATE = "AGY_CLI_DISABLE_AUTO_UPDATE"
+
+
+def _sign_in_command() -> str:
+    if sys.platform == "linux":
+        return f"`{_FILE_TOKEN_STORAGE}=1 {_DISABLE_AUTO_UPDATE}=true agy`"
+    return f"`{_DISABLE_AUTO_UPDATE}=true agy`"
 
 
 def require_supported_platform() -> None:
@@ -223,11 +239,34 @@ def clean_env(
         "PATH": resolved_path,
         "USER": resolved_user,
         "HOME": str(home),
-        "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
+        _DISABLE_AUTO_UPDATE: "true",
     }
     if sys.platform == "linux":
         env[_FILE_TOKEN_STORAGE] = "1"
     return env
+
+
+def run_agy(
+    command: list[str],
+    *,
+    cwd: Path,
+    home: Path,
+    input_text: str | None = None,
+    timeout: int | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run one :code:`agy` subprocess through :func:`clean_env` with auto-update disabled."""
+
+    return subprocess.run(
+        command,
+        cwd=cwd,
+        env=clean_env(home=home),
+        input=input_text,
+        stdin=subprocess.DEVNULL if input_text is None else None,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
 
 
 @contextlib.contextmanager
@@ -242,8 +281,8 @@ def ephemeral_home() -> Iterator[Path]:
         token = real_home / TOKEN_FILE
         if not token.is_file():
             raise AntigravityPreflightError(
-                f"Antigravity sign-in not found at {token}. Sign in once with {_SIGN_IN}, "
-                "then retry."
+                f"Antigravity sign-in not found at {token}. Sign in once with "
+                f"{_sign_in_command()}, then retry."
             )
         with tempfile.TemporaryDirectory(prefix="review-agy-home-") as raw:
             home = Path(raw).resolve()
@@ -326,17 +365,12 @@ def preflight(agy_bin: str, *, expected_version: str = TESTED_AGY_VERSION) -> No
 
     require_supported_platform()
     with ephemeral_home() as home, wrapper_root() as wrapper:
-        env = clean_env(home=home)
         try:
-            version_run = subprocess.run(
+            version_run = run_agy(
                 [agy_bin, "--version"],
                 cwd=wrapper,
-                env=env,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
+                home=home,
                 timeout=_PREFLIGHT_TIMEOUT_SECONDS,
-                check=False,
             )
         except (OSError, subprocess.SubprocessError) as exc:
             raise AntigravityPreflightError(f"Failed to run `{agy_bin} --version`: {exc}") from exc
@@ -348,28 +382,26 @@ def preflight(agy_bin: str, *, expected_version: str = TESTED_AGY_VERSION) -> No
         observed = version_run.stdout.strip()
         if observed != expected_version:
             raise AntigravityPreflightError(
-                f"Unsupported agy version {observed!r}; confinement was proven only for "
-                f"{expected_version}."
+                f"Unsupported agy version {observed!r}; expected pinned {expected_version} "
+                "(confinement was proven only for that version). "
+                f"Reinstall `agy@{expected_version}` via mise or qualify the new release before "
+                "bumping TESTED_AGY_VERSION."
             )
 
         # Missing auth causes `agy` review runs to hang for 60s; `agy models` fails fast.
         try:
-            auth_run = subprocess.run(
+            auth_run = run_agy(
                 [agy_bin, "models"],
                 cwd=wrapper,
-                env=env,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
+                home=home,
                 timeout=_PREFLIGHT_TIMEOUT_SECONDS,
-                check=False,
             )
         except (OSError, subprocess.SubprocessError) as exc:
             raise AntigravityPreflightError(f"Failed to run `{agy_bin} models`: {exc}") from exc
         if auth_run.returncode != 0:
             detail = (auth_run.stderr or auth_run.stdout).strip()
             raise AntigravityPreflightError(
-                f"Antigravity authentication check failed. Sign in once with {_SIGN_IN}, "
+                f"Antigravity authentication check failed. Sign in once with {_sign_in_command()}, "
                 f"then retry. Detail: {detail}"
             )
 
@@ -436,6 +468,164 @@ Follow the review prompt below exactly and answer with the JSON object its resul
 """
 
 
+def denied_tool_followup(denied_actions: Sequence[str], *, has_tree: bool) -> str:
+    """Follow-up user message sent after headless auto-deny ends a turn before a JSON result."""
+
+    action_list = ", ".join(denied_actions)
+    if has_tree:
+        scope = (
+            "Keep file reads under `tree/` (or use the "
+            f"`{tree_tools.SERVER_NAME}` MCP tools `search`, `find_files`, and "
+            "`list_directory` with repository paths without the `tree/` prefix), "
+            "and finish your review now with the JSON answer the prompt asks for."
+        )
+    else:
+        scope = (
+            "Finish your answer now using only the context in the prompt and respond with "
+            "the JSON object its result contract asks for."
+        )
+    return (
+        f"Your previous turn stopped because a tool call ({action_list}) was refused by the "
+        f"review sandbox policy and cannot run. Do not retry it. {scope}"
+    )
+
+
+def run_review_session(
+    command: list[str],
+    *,
+    prompt: str,
+    cwd: Path,
+    home: Path,
+    has_tree: bool,
+    on_denied_retry: Callable[[tuple[str, ...], int], None] | None = None,
+) -> AntigravitySessionResult:
+    """Run one :code:`stream-json` review session, continuing after headless tool auto-deny."""
+
+    with subprocess.Popen(
+        command,
+        cwd=cwd,
+        env=clean_env(home=home),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+    ) as process:
+        assert process.stdin is not None
+        assert process.stdout is not None
+        assert process.stderr is not None
+
+        stderr_chunks: list[str] = []
+
+        def _drain_stderr() -> None:
+            assert process.stderr is not None
+            stderr_chunks.append(process.stderr.read())
+
+        stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+        stderr_thread.start()
+
+        stdout_lines: list[str] = []
+        continuations = 0
+        stdin_closed = False
+
+        def _close_stdin() -> None:
+            nonlocal stdin_closed
+            if stdin_closed:
+                return
+            stdin_closed = True
+            assert process.stdin is not None
+            with contextlib.suppress(OSError):
+                process.stdin.close()
+
+        def _send_user_turn(text: str) -> bool:
+            assert process.stdin is not None
+            try:
+                process.stdin.write(user_message_jsonl(text))
+                process.stdin.flush()
+            except OSError:
+                return False
+            return True
+
+        try:
+            if _send_user_turn(prompt):
+                for line in process.stdout:
+                    stdout_lines.append(line)
+                    payload = _extract_result_payload(line)
+                    if payload is None:
+                        continue
+                    status = payload.get("status")
+                    structured = payload.get("structured_output")
+                    denied = _parse_denied_actions(payload.get("denied_actions"))
+                    if (
+                        status == "SUCCESS"
+                        and structured is None
+                        and denied
+                        and continuations < MAX_DENIED_TOOL_CONTINUATIONS
+                    ):
+                        continuations += 1
+                        if on_denied_retry is not None:
+                            on_denied_retry(denied, continuations)
+                        followup = denied_tool_followup(denied, has_tree=has_tree)
+                        if not _send_user_turn(followup):
+                            break
+                        continue
+                    _close_stdin()
+                    break
+            _close_stdin()
+            stdout_lines.extend(process.stdout)
+        except BaseException:
+            _close_stdin()
+            process.kill()
+            process.wait()
+            stderr_thread.join(timeout=5)
+            raise
+
+        returncode = process.wait()
+        stderr_thread.join()
+
+    stdout = "".join(stdout_lines)
+    stderr = "".join(stderr_chunks)
+    return AntigravitySessionResult(
+        returncode=returncode,
+        stdout=stdout,
+        stderr=stderr,
+        output=parse_stream_output(stdout),
+    )
+
+
+def _extract_result_payload(line: str) -> dict[str, object] | None:
+    raw = line.strip()
+    if not raw:
+        return None
+    try:
+        event = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(event, dict) or event.get("event") != "result":
+        return None
+    payload = event.get("result")
+    return payload if isinstance(payload, dict) else None
+
+
+def _parse_denied_actions(raw: object) -> tuple[str, ...]:
+    if not isinstance(raw, list):
+        return ()
+    actions: list[str] = []
+    for entry in raw:
+        if isinstance(entry, str) and entry:
+            name = entry
+        elif isinstance(entry, dict):
+            candidate = entry.get("action") or entry.get("display_name")
+            if not isinstance(candidate, str) or not candidate:
+                continue
+            name = candidate
+        else:
+            continue
+        if name not in actions:
+            actions.append(name)
+    return tuple(actions)
+
+
 def parse_stream_output(stdout: str) -> AntigravityRunOutput:
     """Extract echoed model and terminal structured output from :code:`stream-json` stdout."""
 
@@ -477,12 +667,14 @@ def parse_stream_output(stdout: str) -> AntigravityRunOutput:
     response = result_payload.get("response")
     response_str = response if isinstance(response, str) and response else None
     structured = result_payload.get("structured_output") if status_str == "SUCCESS" else None
+    denied_actions = _parse_denied_actions(result_payload.get("denied_actions"))
     return AntigravityRunOutput(
         model=model,
         structured_output=structured,
         status=status_str,
         error=error_str,
         response=response_str,
+        denied_actions=denied_actions,
     )
 
 

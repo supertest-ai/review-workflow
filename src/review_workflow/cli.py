@@ -4107,25 +4107,30 @@ def _run_antigravity_review_task(
     schema_path.write_text(task.schema)
     _discard_stale_task_logs(logs_dir, name)
     prompt = antigravity.task_prompt(name=name, prompt_path=prompt_path, has_tree=has_tree)
-    stdin_payload = antigravity.user_message_jsonl(prompt)
     command = antigravity.build_command(
         agy_bin=antigravity_bin,
         schema_path=schema_path,
         model=model,
         effort=effort,
     )
-    environment = antigravity.clean_env(home=home)
     click.echo(f"[{name}] reviewer started", err=False)
     _start = _time.monotonic()
+
+    def _log_denied_retry(actions: tuple[str, ...], attempt: int) -> None:
+        click.echo(
+            f"[{name}] reviewer hit denied tool(s) ({', '.join(actions)}); "
+            f"continuing session (attempt {attempt}/{antigravity.MAX_DENIED_TOOL_CONTINUATIONS})",
+            err=True,
+        )
+
     try:
-        completed = subprocess.run(
+        session = antigravity.run_review_session(
             command,
-            input=stdin_payload,
-            text=True,
-            capture_output=True,
+            prompt=prompt,
             cwd=wrapper_dir,
-            env=environment,
-            check=False,
+            home=home,
+            has_tree=has_tree,
+            on_denied_retry=_log_denied_retry,
         )
     except OSError as exc:
         (logs_dir / f"{name}.stdout.log").write_text("")
@@ -4138,24 +4143,30 @@ def _run_antigravity_review_task(
             ReviewerOutcome(name=name, exit_code=EXIT_SUBPROCESS_FAILURE, result_path=result_path),
             None,
         )
-    (logs_dir / f"{name}.stdout.log").write_text(completed.stdout)
-    (logs_dir / f"{name}.stderr.log").write_text(completed.stderr)
-    parsed = antigravity.parse_stream_output(completed.stdout)
-    if completed.returncode == 0 and parsed.structured_output is not None:
+    (logs_dir / f"{name}.stdout.log").write_text(session.stdout)
+    (logs_dir / f"{name}.stderr.log").write_text(session.stderr)
+    parsed = session.output
+    if session.returncode == 0 and parsed.structured_output is not None:
         result_path.write_text(json.dumps(parsed.structured_output, indent=2))
     else:
         reason = parsed.error or parsed.response
         if reason:
             last_message_path.write_text(reason)
-        elif completed.returncode == 0:
+        elif session.returncode == 0 and parsed.denied_actions:
+            actions = ", ".join(parsed.denied_actions)
+            last_message_path.write_text(
+                "Antigravity exited 0 with no structured_output after denied tool call(s): "
+                f"{actions}."
+            )
+        elif session.returncode == 0:
             last_message_path.write_text(
                 "Antigravity exited 0 with no structured_output in its terminal result event."
             )
     _elapsed = _time.monotonic() - _start
-    click.echo(f"[{name}] reviewer done (exit {completed.returncode}, {_elapsed:.1f}s)", err=False)
+    click.echo(f"[{name}] reviewer done (exit {session.returncode}, {_elapsed:.1f}s)", err=False)
     outcome = _reviewer_outcome(
         name=name,
-        returncode=completed.returncode,
+        returncode=session.returncode,
         result_path=result_path,
         reason_paths=(
             last_message_path,

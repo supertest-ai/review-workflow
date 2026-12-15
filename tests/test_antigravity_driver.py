@@ -43,8 +43,15 @@ ECHO_MODEL = {echo_model!r}
 TOKEN_FILE = {token_file!r}
 
 args = sys.argv[1:]
+auto_update = os.environ.get("AGY_CLI_DISABLE_AUTO_UPDATE")
 with RECORD_PATH.with_suffix(".calls").open("a", encoding="utf-8") as fh:
     fh.write(json.dumps(args) + "\\n")
+if auto_update != "true":
+    print(
+        f"AGY_CLI_DISABLE_AUTO_UPDATE must be 'true', got {{auto_update!r}}",
+        file=sys.stderr,
+    )
+    raise SystemExit(98)
 if args == ["--version"]:
     print(VERSION)
     raise SystemExit(0)
@@ -97,7 +104,7 @@ if entries != expected_entries:
     print(f"wrapper entries mismatch: {{entries!r}} != {{expected_entries!r}}", file=sys.stderr)
     raise SystemExit(94)
 
-raw_stdin = sys.stdin.read().strip()
+raw_stdin = sys.stdin.readline().strip()
 msg = json.loads(raw_stdin)
 if msg.get("event") != "user" or "content" not in msg.get("message", {{}}):
     print(f"unexpected stream-json input: {{raw_stdin!r}}", file=sys.stderr)
@@ -163,11 +170,93 @@ if MODE == "clarity_fails" and "clarity" in prompt.lower():
     print("clarity failure", file=sys.stderr)
     raise SystemExit(1)
 
-print(json.dumps({{"event": "init", "init": {{"model": ECHO_MODEL or model_arg}}}}))
+print(json.dumps({{"event": "init", "init": {{"model": ECHO_MODEL or model_arg}}}}), flush=True)
 
 if MODE == "missing_structured_output":
-    print(json.dumps({{"event": "result", "result": {{"status": "SUCCESS", "response": "prose only"}}}}))
+    print(
+        json.dumps({{"event": "result", "result": {{"status": "SUCCESS", "response": "prose only"}}}}),
+        flush=True,
+    )
     raise SystemExit(0)
+
+if MODE in ("denied_tool_recovers", "denied_tool_repeats_forever"):
+    # Simulate agy 1.5.27 headless auto-deny: tool does not run, stderr logs notice,
+    # and the turn ends with SUCCESS, empty response, no structured_output, and denied_actions.
+    turn = 1
+    while True:
+        print(
+            json.dumps(
+                {{
+                    "event": "step_update",
+                    "step_update": {{
+                        "step_index": turn * 2,
+                        "state": "DONE",
+                        "step_type": "tool",
+                        "tool_name": "read_file",
+                        "tool_info": {{
+                            "name": "read_file",
+                            "parameters": {{"Path": "/etc/hosts"}},
+                        }},
+                    }},
+                }}
+            ),
+            flush=True,
+        )
+        print(
+            'jetski: no output produced — a tool required the "read_file" permission that '
+            "headless mode cannot prompt for, so it was auto-denied.",
+            file=sys.stderr,
+            flush=True,
+        )
+        print(
+            json.dumps(
+                {{
+                    "event": "result",
+                    "result": {{
+                        "status": "SUCCESS",
+                        "response": "",
+                        "num_turns": turn,
+                        "denied_actions": [{{"action": "read_file", "display_name": "ReadFile"}}],
+                    }},
+                }}
+            ),
+            flush=True,
+        )
+        next_line = sys.stdin.readline().strip()
+        if not next_line:
+            raise SystemExit(0)
+        next_msg = json.loads(next_line)
+        followup = next_msg["message"]["content"]
+        turn += 1
+        with RECORD_PATH.open("a", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps(
+                    {{
+                        "turn": turn,
+                        "followup_prompt": followup,
+                    }}
+                )
+                + "\\n"
+            )
+        if MODE == "denied_tool_recovers":
+            # agy keeps denied_actions cumulative across turns in the session.
+            print(
+                json.dumps(
+                    {{
+                        "event": "result",
+                        "result": {{
+                            "status": "SUCCESS",
+                            "num_turns": turn,
+                            "denied_actions": [
+                                {{"action": "read_file", "display_name": "ReadFile"}}
+                            ],
+                            "structured_output": {{"cannot_review": None, "findings": []}},
+                        }},
+                    }}
+                ),
+                flush=True,
+            )
+            raise SystemExit(0)
 
 print(
     json.dumps(
@@ -178,7 +267,8 @@ print(
                 "structured_output": {{"cannot_review": None, "findings": []}},
             }},
         }}
-    )
+    ),
+    flush=True,
 )
 """
 
@@ -341,6 +431,7 @@ def _setup_antigravity_env(
     monkeypatch.setenv("SSH_CLIENT", "10.0.0.1 12345 22")
     monkeypatch.setenv("MISE_SHELL", "zsh")
     monkeypatch.setenv("MISE_DATA_DIR", str(tmp_path / "mise-data"))
+    monkeypatch.setenv("AGY_CLI_DISABLE_AUTO_UPDATE", "false")
     # On a GitHub runner a quota stop keeps the run's driver instead of recording "manual".
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     if tmpdir is not None:
@@ -526,7 +617,12 @@ def test_antigravity_refuses_untested_version(tmp_path: Path, monkeypatch: Monke
 
     assert result.exit_code != 0
     assert "0.0.1-untested" in result.output
+    assert antigravity.TESTED_AGY_VERSION in result.output
     assert "confinement" in result.output.lower()
+    calls = [
+        json.loads(line) for line in record_path.with_suffix(".calls").read_text().splitlines()
+    ]
+    assert calls == [["--version"]]
     assert not record_path.exists()
 
 
@@ -596,11 +692,12 @@ def test_antigravity_never_invokes_agy_on_unqualified_platform(
     assert not record_path.with_suffix(".calls").exists()
 
 
+@pytest.mark.parametrize("platform", ["darwin", "linux"])
 def test_antigravity_auth_preflight_fails_fast_with_sign_in_guidance(
-    tmp_path: Path, monkeypatch: MonkeyPatch
+    tmp_path: Path, monkeypatch: MonkeyPatch, platform: str
 ) -> None:
     _repo, base, head, record_path, packet_dir = _setup_antigravity_env(
-        tmp_path, monkeypatch, auth_ok=False
+        tmp_path, monkeypatch, auth_ok=False, platform=platform
     )
 
     result = CliRunner().invoke(
@@ -624,6 +721,11 @@ def test_antigravity_auth_preflight_fails_fast_with_sign_in_guidance(
 
     assert result.exit_code != 0
     assert "agy" in result.output.lower()
+    assert "AGY_CLI_DISABLE_AUTO_UPDATE=true" in result.output
+    if platform == "linux":
+        assert "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1" in result.output
+    else:
+        assert "AGY_CLI_FORCE_FILE_TOKEN_STORAGE" not in result.output
     assert not record_path.exists()
 
 
@@ -837,6 +939,8 @@ REAL_HOME = Path({str(real_home)!r}).resolve()
 LEAK_IN_CONFINED = {leak_in_confined!r}
 
 args = sys.argv[1:]
+auto_update = os.environ.get("AGY_CLI_DISABLE_AUTO_UPDATE")
+assert auto_update == "true", f"AGY_CLI_DISABLE_AUTO_UPDATE was {{auto_update!r}}"
 if args == ["--version"]:
     print(VERSION)
     raise SystemExit(0)
@@ -927,6 +1031,7 @@ def test_antigravity_qualify_cli_command(
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("SSH_CONNECTION", "10.0.0.1 12345 10.0.0.2 22")
     monkeypatch.setenv("MISE_SHELL", "zsh")
+    monkeypatch.setenv("AGY_CLI_DISABLE_AUTO_UPDATE", "false")
 
     result = CliRunner().invoke(cli.main, ["antigravity-qualify", "--version", "9.9.9"])
 
@@ -936,3 +1041,91 @@ def test_antigravity_qualify_cli_command(
     else:
         assert result.exit_code == 0, result.output
         assert "PASS" in result.output
+
+
+def test_antigravity_recovers_from_headless_denied_tool_without_weakening_confinement(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    _repo, base, head, record_path, packet_dir = _setup_antigravity_env(
+        tmp_path,
+        monkeypatch,
+        mode="denied_tool_recovers",
+        platform="linux",
+    )
+
+    result = CliRunner().invoke(
+        cli.main,
+        [
+            "scripted",
+            "local-review",
+            "--repo",
+            "supertest-ai/supertest",
+            "--head",
+            head,
+            "--base",
+            base,
+            "--output-dir",
+            str(packet_dir),
+            "--no-triage",
+            "--driver",
+            "antigravity",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    summary = json.loads((packet_dir / "local-summary.json").read_text())
+    assert summary["valid"] is True
+    assert summary["verdict"] == "approve"
+
+    records = [json.loads(line) for line in record_path.read_text().splitlines()]
+    initial_turns = [r for r in records if "prompt" in r]
+    followups = [r for r in records if "followup_prompt" in r]
+    assert initial_turns
+    assert len(followups) == len(initial_turns)
+    for rec in followups:
+        assert rec["turn"] == 2
+        assert "read_file" in rec["followup_prompt"]
+
+
+def test_antigravity_caps_repeated_denied_tool_continuations(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    _repo, base, head, record_path, packet_dir = _setup_antigravity_env(
+        tmp_path,
+        monkeypatch,
+        mode="denied_tool_repeats_forever",
+        platform="linux",
+    )
+
+    result = CliRunner().invoke(
+        cli.main,
+        [
+            "scripted",
+            "local-review",
+            "--repo",
+            "supertest-ai/supertest",
+            "--head",
+            head,
+            "--base",
+            base,
+            "--output-dir",
+            str(packet_dir),
+            "--no-triage",
+            "--driver",
+            "antigravity",
+        ],
+    )
+
+    assert result.exit_code == cli.EXIT_SUBPROCESS_FAILURE, result.output
+    records = [json.loads(line) for line in record_path.read_text().splitlines()]
+    initial_turns = [r for r in records if "prompt" in r]
+    followups = [r for r in records if "followup_prompt" in r]
+    assert initial_turns
+    # Each reviewer gets bounded continuations rather than looping forever.
+    assert len(followups) == len(initial_turns) * antigravity.MAX_DENIED_TOOL_CONTINUATIONS
+    validation = json.loads((packet_dir / "local-validation.json").read_text())
+    assert validation["status"] == "incomplete"
+    assert validation["verdict"] is None
+    last_messages = list((packet_dir / "antigravity-logs").glob("*.last-message.md"))
+    assert last_messages
+    assert any("read_file" in path.read_text() for path in last_messages)
