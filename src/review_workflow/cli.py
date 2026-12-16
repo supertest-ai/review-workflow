@@ -3770,6 +3770,8 @@ def _run_codex_review_task(
     reasoning_effort: str | None = None,
 ) -> ReviewerOutcome:
     """Run one Codex reviewer that may read files under :code:`read_root` and nothing else."""
+    if (stopped := _stopped_by_quota(task, driver="codex", logs_dir=logs_dir)) is not None:
+        return stopped
     name = task.name
     prompt_path = task.prompt_path
     result_path = task.result_path
@@ -3935,6 +3937,25 @@ def _run_codex_review_task(
     )
 
 
+def _stopped_by_quota(task: ReviewTask, *, driver: str, logs_dir: Path) -> ReviewerOutcome | None:
+    """The outcome of a task whose driver is already out of quota, or :data:`None` to launch it.
+
+    A driver can run out mid-run, so each task reads the mark as it launches.
+    A stopped task ends as one that hit the quota itself: no result, and the
+    provider's own line on stderr, where validation quotes it.
+    """
+
+    block = driver_quota.active_block(driver, state_dir=driver_quota.state_dir())
+    if block is None:
+        return None
+    _discard_stale_task_logs(logs_dir, task.name)
+    (logs_dir / f"{task.name}.stderr.log").write_text(block.reported)
+    click.echo(f"[{task.name}] not launched: {driver} is out of provider quota", err=True)
+    return ReviewerOutcome(
+        name=task.name, exit_code=EXIT_SUBPROCESS_FAILURE, result_path=task.result_path
+    )
+
+
 def _reviewer_outcome(
     *,
     name: str,
@@ -3971,6 +3992,8 @@ def _run_claude_review_task(
 
     Without :code:`read_root` the reviewer has no tools and answers from its prompt.
     """
+    if (stopped := _stopped_by_quota(task, driver="claude", logs_dir=logs_dir)) is not None:
+        return stopped
     name = task.name
     prompt_path = task.prompt_path
     result_path = task.result_path
@@ -4076,6 +4099,8 @@ def _run_antigravity_review_task(
 ) -> tuple[ReviewerOutcome, str | None]:
     """Run one confined :code:`agy` reviewer inside *wrapper_dir*."""
 
+    if (stopped := _stopped_by_quota(task, driver="antigravity", logs_dir=logs_dir)) is not None:
+        return stopped, None
     name = task.name
     prompt_path = task.prompt_path
     result_path = task.result_path
@@ -4186,11 +4211,13 @@ _NO_RESULT_REMINDER = (
 def _claude_answer(
     command: list[str], prompt: str, *, cwd: Path, env: dict[str, str], name: str
 ) -> subprocess.CompletedProcess[str]:
-    """Run the reviewer, and once more if it exited cleanly with no result."""
+    """Run the reviewer, and once more if it ended cleanly with no result and quota left."""
     completed = subprocess.run(
         command, input=prompt, text=True, capture_output=True, cwd=cwd, env=env, check=False
     )
     if completed.returncode != 0 or _claude_structured_output(completed.stdout) is not None:
+        return completed
+    if driver_quota.active_block("claude", state_dir=driver_quota.state_dir()) is not None:
         return completed
     click.echo(f"[{name}] reviewer stopped before a result; retrying once", err=True)
     return subprocess.run(

@@ -3138,7 +3138,8 @@ def test_quota_exhaustion_hands_the_built_packet_to_the_in_session_reviewer(
     launched: list[list[str]] = []
 
     def out_of_quota(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
-        launched.append(command)
+        if "exec" in command:
+            launched.append(command)
         return subprocess.CompletedProcess(command, 1, stdout="", stderr=codex_quota_stderr)
 
     monkeypatch.setattr(cli.subprocess, "run", _git_passes(out_of_quota))
@@ -3166,23 +3167,32 @@ def test_quota_exhaustion_hands_the_built_packet_to_the_in_session_reviewer(
     assert json.loads((packet_dir / "manifest.json").read_text())["review_driver"] == "manual"
 
 
-def test_a_reviewer_that_hits_the_wall_marks_the_driver_for_the_next_run(
+def test_a_reviewer_that_hits_the_wall_marks_the_driver_and_stops_the_queue(
     monkeypatch, tmp_path, codex_quota_stderr, quota_seed
 ) -> None:
     _stub_quota_review_environment(monkeypatch, tmp_path, quota_seed)
+    launched: list[list[str]] = []
 
     def out_of_quota(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        if "exec" in command:
+            launched.append(command)
         return subprocess.CompletedProcess(command, 1, stdout="", stderr=codex_quota_stderr)
 
     monkeypatch.setattr(cli.subprocess, "run", _git_passes(out_of_quota))
 
     packet_dir = tmp_path / "packet"
-    result = CliRunner().invoke(cli.main, [*_quota_review_argv(packet_dir), "--no-triage"])
+    result = CliRunner().invoke(
+        cli.main, [*_quota_review_argv(packet_dir), "--no-triage", "--sequential"]
+    )
 
     assert result.exit_code != 0, result.output
     block = driver_quota.active_block("codex", state_dir=driver_quota.state_dir())
     assert block is not None
     assert block.reset_reported is True
+    assert len(launched) == 1, "the reviewers queued behind the first must not launch"
+    report = json.loads((packet_dir / "local-validation.json").read_text())
+    assert len(report["errors"]) > 1
+    assert all(block.reported in error["message"] for error in report["errors"])
     # This is the site a FIRST exhaustion reaches — a marked driver only exists
     # after one — so it owes the same handoff as the pre-fan-out branch.
     assert str(packet_dir / "prompts") in result.output

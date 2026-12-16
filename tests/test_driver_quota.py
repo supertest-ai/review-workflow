@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
+from zoneinfo import ZoneInfo
 
 import pytest
 from conftest import CODEX_USAGE_LIMIT_STDERR as CODEX_QUOTA_STDERR
@@ -10,8 +11,6 @@ from review_workflow import driver_quota
 
 if TYPE_CHECKING:
     from pathlib import Path
-
-CLAUDE_QUOTA_STDERR = "Claude usage limit reached. Your limit will reset at 3pm.\n"
 
 
 def _local(year: int, month: int, day: int, hour: int, minute: int) -> datetime:
@@ -29,28 +28,47 @@ def test_detect_reads_the_codex_reset_time_out_of_its_own_error() -> None:
     assert "usage limit" in block.reported
 
 
-def test_detect_falls_back_to_a_bounded_window_when_no_reset_is_reported() -> None:
+@pytest.mark.parametrize(
+    ("line", "reset_at"),
+    [
+        (
+            "ERROR: You've hit your usage limit. Try again in 4 hours 30 minutes.",
+            datetime(2026, 9, 4, 5, 30, tzinfo=UTC),
+        ),
+        ("Rate limit reached. Resets in 2 hours.", datetime(2026, 9, 4, 3, 0, tzinfo=UTC)),
+        ("Model quota resets in 45 minutes.", datetime(2026, 9, 4, 1, 45, tzinfo=UTC)),
+        (
+            "Model quota exhausted. Resets in 108h18m46s.",
+            datetime(2026, 9, 8, 13, 18, 46, tzinfo=UTC),
+        ),
+        ("quota exceeded; quotaResetDelay=180s", datetime(2026, 9, 4, 1, 3, tzinfo=UTC)),
+        (
+            "quota exceeded; quotaResetTimeStamp=2026-12-09T04:00:00Z",
+            datetime(2026, 12, 9, 4, 0, tzinfo=UTC),
+        ),
+        (
+            "You've hit your 5-hour limit \u00b7 resets 4:30pm (UTC)",
+            datetime(2026, 9, 4, 16, 30, tzinfo=UTC),
+        ),
+        (
+            "You've hit your 5-hour limit \u00b7 resets 12:15am (UTC)",
+            datetime(2026, 9, 5, 0, 15, tzinfo=UTC),
+        ),
+        (
+            '{"is_error":true,"result":"You\'ve hit your weekly limit \u00b7 '
+            'resets Sep 9, 10am (Europe/London)"}',
+            datetime(2026, 9, 9, 10, 0, tzinfo=ZoneInfo("Europe/London")),
+        ),
+    ],
+)
+def test_detect_reads_the_reset_the_provider_named(line: str, reset_at: datetime) -> None:
     now = datetime(2026, 9, 4, 1, 0, tzinfo=UTC)
 
-    block = driver_quota.detect("claude", CLAUDE_QUOTA_STDERR, now=now)
-
-    assert block is not None
-    assert block.reset_reported is False
-    assert block.reset_at > now
-
-
-def test_detect_reads_a_relative_reset_window() -> None:
-    now = datetime(2026, 9, 4, 1, 0, tzinfo=UTC)
-
-    block = driver_quota.detect(
-        "codex",
-        "ERROR: You've hit your usage limit. Try again in 4 hours 30 minutes.",
-        now=now,
-    )
+    block = driver_quota.detect("antigravity", line, now=now)
 
     assert block is not None
     assert block.reset_reported is True
-    assert block.reset_at == now + timedelta(hours=4, minutes=30)
+    assert block.reset_at == reset_at
 
 
 @pytest.mark.parametrize(
@@ -59,19 +77,17 @@ def test_detect_reads_a_relative_reset_window() -> None:
         "Error: QUOTA_EXHAUSTED for model gemini-4-neon",
         "rpc error: code = ResourceExhausted desc = RESOURCE_EXHAUSTED",
         "MODEL_CAPACITY_EXHAUSTED: no capacity available",
-        "quota exceeded; quotaResetDelay=180s",
-        "quota exceeded; quotaResetTimeStamp=2026-12-09T04:00:00Z",
-        "Rate limit reached. Resets in 2 hours.",
-        "Model quota resets in 45 minutes.",
+        '{"type":"error","error":{"type":"usage_limit_reached"}}',
+        "Claude usage limit reached. Your limit will reset at 3pm.",
     ],
 )
-def test_detect_recognizes_antigravity_quota_errors(line: str) -> None:
+def test_detect_recognizes_quota_errors_that_name_no_reset(line: str) -> None:
     now = datetime(2026, 9, 4, 1, 0, tzinfo=UTC)
 
-    block = driver_quota.detect("antigravity", line, now=now)
+    block = driver_quota.detect("claude", line, now=now)
 
     assert block is not None
-    assert block.driver == "antigravity"
+    assert block.reset_reported is False
     assert block.reset_at > now
 
 

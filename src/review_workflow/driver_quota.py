@@ -9,10 +9,10 @@ then escalate) spends two more full fan-outs learning nothing.
 
 :func:`detect` recognises that refusal in captured driver output,
 :func:`record` marks the driver out of commission until the reset the
-provider named, and :func:`active_block` reports the mark so a later run can
-refuse to launch reviewers that cannot answer. :func:`describe` writes the
-operator-facing line: which driver, until when, and what still produces a
-verdict meanwhile.
+provider named, and :func:`active_block` reports the mark so a later run, or
+a later task in the same run, can refuse to launch reviewers that cannot
+answer. :func:`describe` writes the operator-facing line: which driver, until
+when, and what still produces a verdict meanwhile.
 
 State lives under git's common directory — the same machine-scoped, worktree-
 shared location the gate's :code:`repo-locks` uses — so a discovery in one
@@ -30,6 +30,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel
 
@@ -54,6 +55,7 @@ in a shape :func:`_reported_reset` cannot read.
 _QUOTA_MARKERS = (
     "you've hit your usage limit",
     "usage limit reached",
+    "usage_limit_reached",
     "exceeded your current quota",
     "insufficient_quota",
     "quota_exhausted",
@@ -62,16 +64,35 @@ _QUOTA_MARKERS = (
     "quotaresetdelay",
     "quotaresettimestamp",
 )
+# Claude names the window that ran out: "You've hit your 5-hour limit".
+_HIT_LIMIT = re.compile(r"you've hit your [\w -]*limit")
 # "Resets in" only counts when paired with a quota cue on the same line, so
 # unrelated output mentioning a reset window cannot quarantine a driver.
 _QUOTA_RESET_CUES = ("quota", "rate limit", "usage limit")
 
 # ``try again at Sep 7th, 2026 7:56 PM.`` — Codex's absolute form.
 _RESET_AT = re.compile(r"try again at\s+([^.\n]+)", re.IGNORECASE)
-# ``Try again in 4 hours 30 minutes.`` — the relative form used for the
-# rolling plan windows.
+# ``Try again in 4 hours 30 minutes.`` or ``Resets in 45 minutes.`` — the
+# relative form used for the rolling plan windows.
 _RESET_IN = re.compile(
-    r"try again in\s+(?:(\d+)\s*hours?)?\s*(?:(\d+)\s*minutes?)?",
+    r"(?:try again|resets) in\s+(?:(\d+)\s*hours?)?\s*(?:(\d+)\s*minutes?)?",
+    re.IGNORECASE,
+)
+# ``Resets in 108h18m46s`` and ``quotaResetDelay=180s`` — Antigravity's
+# compact duration.
+_RESET_DURATION = re.compile(
+    r"(?:resets in|quotaresetdelay\W*)\s*(?:(\d+)h)?(?:(\d+)m(?!in))?(?:(\d+(?:\.\d+)?)s)?",
+    re.IGNORECASE,
+)
+_RESET_TIMESTAMP = re.compile(
+    r"quotaresettimestamp\W*(\d{4}-\d{2}-\d{2}T[\d:.]+(?:Z|[+-]\d{2}:?\d{2}))",
+    re.IGNORECASE,
+)
+# ``resets 4:30pm (UTC)`` or ``resets Sep 9, 10am (Europe/London)`` — Claude's
+# clock form, in the zone it names.
+_RESET_CLOCK = re.compile(
+    r"resets\s+(?:([a-z]{3})\s+(\d{1,2}),?\s+)?(\d{1,2})(?::(\d{2}))?\s*([ap]m)"
+    r"(?:\s*\(([^)]+)\))?",
     re.IGNORECASE,
 )
 # Codex renders "You\u2019ve" with a typographic apostrophe; the markers are
@@ -124,8 +145,8 @@ def state_dir(*, git_common_dir: Path | None = None) -> Path:
     """Directory holding the per-driver marks.
 
     Git's common directory is the same path from every worktree of a clone,
-    which is what makes a mark machine-scoped rather than worktree-scoped;
-    it is discovered from the current directory unless passed in. Outside a
+    so a mark is machine-scoped rather than worktree-scoped. The directory is
+    discovered from the current directory unless passed in. Outside a
     repository this falls back to a fixed temporary directory, so a mark is
     still shared by everything running on the machine.
     """
@@ -275,7 +296,7 @@ def _quota_line(text: str) -> str | None:
     for raw in text.splitlines():
         line = " ".join(raw.split())
         haystack = line.replace(_CURLY_APOSTROPHE, "'").lower()
-        if any(marker in haystack for marker in _QUOTA_MARKERS):
+        if any(marker in haystack for marker in _QUOTA_MARKERS) or _HIT_LIMIT.search(haystack):
             return line
         if "resets in" in haystack and any(cue in haystack for cue in _QUOTA_RESET_CUES):
             return line
@@ -283,6 +304,20 @@ def _quota_line(text: str) -> str | None:
 
 
 def _reported_reset(line: str, *, now: datetime) -> datetime | None:
+    duration = _RESET_DURATION.search(line)
+    if duration and any(duration.groups()):
+        hours, minutes, seconds = (float(part or 0) for part in duration.groups())
+        return now + timedelta(hours=hours, minutes=minutes, seconds=seconds)
+    timestamp = _RESET_TIMESTAMP.search(line)
+    clock = _RESET_CLOCK.search(line)
+    try:
+        if timestamp:
+            return datetime.fromisoformat(timestamp.group(1))
+        if clock:
+            return _next_clock_time(clock, now=now)
+    except ValueError:
+        # A month or day no calendar has: the reset is unreadable, not absent.
+        return None
     relative = _RESET_IN.search(line)
     if relative and (relative.group(1) or relative.group(2)):
         return now + timedelta(
@@ -301,3 +336,27 @@ def _reported_reset(line: str, *, now: datetime) -> datetime | None:
         except ValueError:
             continue
     return None
+
+
+def _next_clock_time(clock: re.Match[str], *, now: datetime) -> datetime:
+    """The first moment after *now* at the reset clock time *clock* names."""
+
+    month, day, hour, minute, meridiem, zone_name = clock.groups()
+    zone = now.astimezone().tzinfo
+    if zone_name:
+        with suppress(ZoneInfoNotFoundError, ValueError):
+            zone = ZoneInfo(zone_name)
+    local_now = now.astimezone(zone)
+    hour_24 = int(hour) % 12 + (12 if meridiem.lower() == "pm" else 0)
+    if month:
+        moment = datetime(
+            local_now.year,
+            datetime.strptime(month.title(), "%b").month,
+            int(day),
+            hour_24,
+            int(minute or 0),
+            tzinfo=zone,
+        )
+        return moment if moment > now else moment.replace(year=moment.year + 1)
+    moment = local_now.replace(hour=hour_24, minute=int(minute or 0), second=0, microsecond=0)
+    return moment if moment > now else moment + timedelta(days=1)
