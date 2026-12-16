@@ -261,7 +261,6 @@ def main() -> None:
 @click.option("--event-action", default="")
 @click.option("--draft", "is_draft", is_flag=True)
 @click.option("--remote-review-requested", is_flag=True)
-@click.option("--force-full", is_flag=True)
 @click.option(
     "--decision-output", type=click.Path(path_type=Path), default=Path("review-decision.json")
 )
@@ -288,7 +287,6 @@ def prepare(
     event_action: str,
     is_draft: bool,
     remote_review_requested: bool,
-    force_full: bool,
     decision_output: Path,
     context_output: Path,
     follow_up_plan_output: Path,
@@ -305,7 +303,6 @@ def prepare(
             event_action=event_action,
             is_draft=is_draft,
             remote_review_requested=remote_review_requested,
-            force_full_override=force_full,
         )
     )
     context = _context_payload(
@@ -413,7 +410,6 @@ def local() -> None:
 @click.option("--head", "head_sha", default="")
 @click.option("--base", "base_ref", default="origin/main", show_default=True)
 @click.option("--event-action", default="synchronize")
-@click.option("--force-full", is_flag=True)
 @click.option(
     "--output-dir",
     type=click.Path(path_type=Path),
@@ -432,7 +428,6 @@ def local_packet_command(
     head_sha: str,
     base_ref: str,
     event_action: str,
-    force_full: bool,
     output_dir: Path | None,
 ) -> None:
     """Write an LLM-friendly packet for a local agent-controlled review."""
@@ -452,7 +447,6 @@ def local_packet_command(
         head_sha=resolved_head,
         base_ref=base_ref,
         event_action=event_action,
-        force_full=force_full,
         output_dir=packet_dir,
     )
     _record_latest_local_review_dir(packet_dir)
@@ -469,7 +463,6 @@ def _write_local_packet(
     reviewed_tree: str = "",
     base_ref: str,
     event_action: str = "synchronize",
-    force_full: bool = False,
     output_dir: Path,
 ) -> local_packet.PacketManifest:
     owner, name = _repo_parts(repo, repo_owner=repo_owner, repo_name=repo_name)
@@ -486,19 +479,16 @@ def _write_local_packet(
             pr_number,
             resolved_head,
             event_action=event_action,
-            force_full_override=force_full,
             routing=_local_convergence_routing(branch_base=branch_base, reviewed=resolved_head),
         )
     )
-    convergence_diff = None
-    if not force_full:
-        decision, convergence_diff = _apply_local_convergence_context(
-            decision=decision,
-            pr_number=pr_number,
-            head_sha=resolved_head,
-            base_ref=base_ref,
-            branch_base=branch_base,
-        )
+    decision, convergence_diff = _apply_local_convergence_context(
+        decision=decision,
+        pr_number=pr_number,
+        head_sha=resolved_head,
+        base_ref=base_ref,
+        branch_base=branch_base,
+    )
     context = _context_payload(
         repo=repo,
         repo_owner=owner,
@@ -663,13 +653,12 @@ def _write_branch_local_packet(
     base_sha: str,
     head_sha: str,
     reviewed_tree: str,
-    force_full: bool,
     output_dir: Path,
 ) -> local_packet.PacketManifest:
     owner, name = _repo_parts(repo, repo_owner="", repo_name="")
     prior = (
         None
-        if force_full or branch == "(explicit-shas)"
+        if branch == "(explicit-shas)"
         else run_artifact.latest_artifact_for_target(
             exclude_tree=reviewed_tree,
             branch=branch,
@@ -739,7 +728,6 @@ def _write_branch_local_packet(
                     head_sha=reviewed_tree,
                     files=files,
                     commits_since_review=commits,
-                    force_full=force_full,
                     routing=_local_convergence_routing(
                         branch_base=base_sha, reviewed=reviewed_tree
                     ),
@@ -1138,7 +1126,6 @@ def _acquire_local_packet(
     head_sha: str,
     reviewed_tree: str,
     event_action: str,
-    force_full: bool,
     packet_dir: Path,
     driver_is_blocked: bool,
 ) -> local_packet.PacketManifest:
@@ -1172,7 +1159,6 @@ def _acquire_local_packet(
             base_sha=target.base_sha,
             head_sha=head_sha,
             reviewed_tree=reviewed_tree,
-            force_full=force_full,
             output_dir=packet_dir,
         )
     else:
@@ -1183,7 +1169,6 @@ def _acquire_local_packet(
             reviewed_tree=reviewed_tree,
             base_ref=target.base_ref,
             event_action=event_action,
-            force_full=force_full,
             output_dir=packet_dir,
         )
     reason = manifest.reason.strip()
@@ -2029,7 +2014,6 @@ def _local_run_next_step_hint(
     show_default=True,
     help="Narrow specialists with triage before fan-out. Pass --no-triage for all specialists.",
 )
-@click.option("--force-full", is_flag=True)
 @click.option("--event-action", default="synchronize")
 @click.option("--sequential", is_flag=True, help="Run reviewers sequentially.")
 @click.option("--codex-bin", default="codex", show_default=True)
@@ -2087,7 +2071,6 @@ def local_run_command(
     review_driver: str,
     follow_up_mode: bool,
     triage_enabled: bool,
-    force_full: bool,
     event_action: str,
     sequential: bool,
     codex_bin: str,
@@ -2153,7 +2136,6 @@ def local_run_command(
             tree_sha_arg=resolved.tree_sha,
             head_sha_arg=resolved.head_sha,
             event_action=event_action,
-            force_full=force_full,
             base_ref=resolved.base_sha,
             output_dir=output_dir,
             codex_bin=codex_bin,
@@ -2413,7 +2395,6 @@ def scripted() -> None:
     ),
 )
 @click.option("--event-action", default="synchronize")
-@click.option("--force-full", is_flag=True)
 @click.option("--base", "base_ref", default="origin/main", show_default=True)
 @click.option(
     "--output-dir",
@@ -2512,7 +2493,6 @@ def scripted_local_review_command(
     tree_sha_arg: str | None,
     head_sha_arg: str | None,
     event_action: str,
-    force_full: bool,
     base_ref: str,
     output_dir: Path | None,
     codex_bin: str,
@@ -2539,7 +2519,6 @@ def scripted_local_review_command(
         tree_sha_arg=tree_sha_arg,
         head_sha_arg=head_sha_arg,
         event_action=event_action,
-        force_full=force_full,
         base_ref=base_ref,
         output_dir=output_dir,
         codex_bin=codex_bin,
@@ -2567,7 +2546,6 @@ def _execute_scripted_local_review(
     tree_sha_arg: str | None,
     head_sha_arg: str | None,
     event_action: str,
-    force_full: bool,
     base_ref: str,
     output_dir: Path | None,
     codex_bin: str,
@@ -2692,7 +2670,6 @@ def _execute_scripted_local_review(
         head_sha=head_sha,
         reviewed_tree=reviewed_tree,
         event_action=event_action,
-        force_full=force_full,
         packet_dir=packet_dir,
         driver_is_blocked=quota_block is not None,
     )

@@ -553,7 +553,6 @@ def test_local_packet_clears_generated_files_between_runs(monkeypatch, tmp_path)
         head_sha: str,
         *,
         event_action: str,
-        force_full_override: bool,
         routing: LocalConvergenceRouting | None,
     ) -> ReviewDecision:
         return decisions.pop(0)
@@ -1681,7 +1680,6 @@ def test_local_packet_default_writes_generated_run_dir_and_latest(monkeypatch, t
         head_sha: str,
         *,
         event_action: str,
-        force_full_override: bool,
         routing: LocalConvergenceRouting | None,
     ) -> ReviewDecision:
         return ReviewDecision(
@@ -2966,7 +2964,7 @@ def test_scripted_local_review_reports_broken_tooling_not_a_verdict(monkeypatch,
         return manifest
 
     def refuse_the_work(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
-        # What a broken driver actually does: answer, exit 0, write nothing.
+        # A broken driver answers, exits 0 and writes nothing.
         last_message = Path(command[command.index("--output-last-message") + 1])
         last_message.parent.mkdir(parents=True, exist_ok=True)
         last_message.write_text(
@@ -3152,12 +3150,11 @@ def test_quota_exhaustion_hands_the_built_packet_to_the_in_session_reviewer(
     assert len(launched) == 1, "triage failed on quota; the fan-out must not follow"
     assert "codex" in result.output
     # Derived from the fixture's own block, not a literal: the reset moment
-    # moves with the fixture now, and pinning yesterday's capture here is
-    # what made these tests expire.
+    # moves with the fixture, and a pinned capture would expire.
     expected = driver_quota.detect("codex", codex_quota_stderr)
     assert expected is not None
     assert expected.reset_at.strftime("%Y-%m-%d %H:%M") in result.output
-    # The packet survives the refusal — it is what the fallback reviews.
+    # The packet survives the refusal, and the fallback reviews it.
     assert (packet_dir / "manifest.json").exists()
     assert sorted(p.name for p in (packet_dir / "prompts").glob("*.md"))
     # And the run says how to review it here rather than sending anyone to a
@@ -3210,8 +3207,7 @@ def test_a_marked_driver_skips_straight_to_the_in_session_handoff(
 
     assert result.exit_code != 0, result.output
     # Derived from the fixture's own block, not a literal: the reset moment
-    # moves with the fixture now, and pinning yesterday's capture here is
-    # what made these tests expire.
+    # moves with the fixture, and a pinned capture would expire.
     expected = driver_quota.detect("codex", codex_quota_stderr)
     assert expected is not None
     assert expected.reset_at.strftime("%Y-%m-%d %H:%M") in result.output
@@ -3964,7 +3960,6 @@ def test_branch_packet_reviews_only_the_amend_delta(
         base_sha=branch_point,
         head_sha=amended_head,
         reviewed_tree=repo.run("rev-parse", "HEAD^{tree}").stdout.strip(),
-        force_full=False,
         output_dir=tmp_path / "packet",
     )
 
@@ -4008,7 +4003,6 @@ def test_branch_packet_raises_a_diff_rule_finding_the_convergence_pass_did_not_r
         base_sha=base,
         head_sha=head,
         reviewed_tree=repo.run("rev-parse", "HEAD^{tree}").stdout.strip(),
-        force_full=False,
         output_dir=tmp_path / "packet",
     )
 
@@ -4098,7 +4092,6 @@ def test_branch_packet_after_merging_main_reviews_the_branch_not_main(
         base_sha=main_tip,
         head_sha=merged_head,
         reviewed_tree=repo.run("rev-parse", "HEAD^{tree}").stdout.strip(),
-        force_full=False,
         output_dir=tmp_path / "packet",
     )
 
@@ -4132,7 +4125,6 @@ def test_branch_packet_scopes_a_light_branch_to_security_and_compliance(
         base_sha=base,
         head_sha=head,
         reviewed_tree=repo.run("rev-parse", "HEAD^{tree}").stdout.strip(),
-        force_full=False,
         output_dir=tmp_path / "packet",
     )
 
@@ -4817,7 +4809,6 @@ def test_rebase_cannot_carry_an_approval_past_a_rejection(
             base_sha=base,
             head_sha=head,
             reviewed_tree=repo.run("write-tree").stdout.strip(),
-            force_full=False,
             output_dir=output_dir,
         )
         decision = local_packet.ReviewDecisionRecord.model_validate_json(
@@ -4918,7 +4909,6 @@ def test_rebase_packet_preserves_review_of_the_same_file_patches(
             base_sha=new_base,
             head_sha=_head(repo),
             reviewed_tree=repo.run("write-tree").stdout.strip(),
-            force_full=False,
             output_dir=output_dir,
         )
     decision = local_packet.ReviewDecisionRecord.model_validate_json(
@@ -5005,7 +4995,6 @@ def test_a_written_packet_carries_why_its_baseline_was_rejected(monkeypatch, tmp
         base_sha=base,
         head_sha=head,
         reviewed_tree=repo.run("rev-parse", "HEAD^{tree}").stdout.strip(),
-        force_full=False,
         output_dir=output_dir,
     )
 

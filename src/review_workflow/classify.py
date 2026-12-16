@@ -31,7 +31,6 @@ ReviewVerdict = Literal["approve", "changes-requested"]
 AuthorityStatus = Literal["absent", "valid", "invalid"]
 
 LARGE_DIFF_CHANGED_LINES = 20_000
-FORCED_FULL_REVIEW_REASON = "full review forced by workflow dispatch input"
 BOT_LOGINS = {"github-actions", "github-actions[bot]"}
 REVIEW_VERDICT_STATUS_CONTEXT = "Review / verdict"
 REVIEW_APPROVAL_STATUS_CONTEXTS = {
@@ -155,7 +154,7 @@ class ReviewDecision:
 
     def __post_init__(self) -> None:
         if self.review_intent is None:
-            object.__setattr__(self, "review_intent", _review_intent(self.mode, self.reason))
+            object.__setattr__(self, "review_intent", _review_intent(self.mode))
 
     @property
     def new_files(self) -> tuple[ReviewChangedFile, ...]:
@@ -213,27 +212,10 @@ def classify_review(
     latest_bot_verdict: ReviewVerdict | None = None,
     commits_since_review: tuple[ReviewCommit, ...] = (),
     compare_capped: bool = False,
-    force_full: bool = False,
     ignored_label_event: bool = False,
     routing: LocalConvergenceRouting | None = None,
 ) -> ReviewDecision:
     full_specialists = _full_specialists_for_files(files, routing)
-    if force_full:
-        return _decision(
-            "escalated",
-            FORCED_FULL_REVIEW_REASON,
-            prior_bot_inline_comments,
-            prior_bot_pr_comments,
-            latest_bot_verdict,
-            latest_bot_activity,
-            base_sha,
-            head_sha,
-            files,
-            commits_since_review,
-            compare_capped,
-            specialists=full_specialists,
-        )
-
     if ignored_label_event:
         return _decision(
             "ignored_event",
@@ -701,7 +683,7 @@ def _decision(
 ) -> ReviewDecision:
     from review_workflow.routing import DEFAULT_FULL_SPECIALISTS
 
-    review_intent = _review_intent(mode, reason)
+    review_intent = _review_intent(mode)
     selected_specialists = (
         specialists
         if specialists is not None
@@ -740,10 +722,8 @@ def _full_specialists_for_files(
     return tuple(specialist for specialist in routing.full_specialists if specialist != "design")
 
 
-def _review_intent(mode: ReviewMode, reason: str) -> ReviewIntent:
+def _review_intent(mode: ReviewMode) -> ReviewIntent:
     if mode == "first":
-        return "implementation-discovery"
-    if mode == "escalated" and reason == FORCED_FULL_REVIEW_REASON:
         return "implementation-discovery"
     return "implementation-convergence"
 
@@ -768,7 +748,6 @@ def classify_review_from_github(
     event_action: str | None = None,
     is_draft: bool = False,
     remote_review_requested: bool = False,
-    force_full_override: bool = False,
     routing: LocalConvergenceRouting | None = None,
 ) -> ReviewDecision:
     from review_workflow.routing import load_local_convergence_routing
@@ -778,7 +757,6 @@ def classify_review_from_github(
         event_action=event_action,
         is_draft=is_draft,
         remote_review_requested=remote_review_requested,
-        force_full_override=force_full_override,
     ):
         return _decision(
             "no_review",
@@ -854,7 +832,7 @@ def classify_review_from_github(
     commits_since_review = _commits_after_base(commits, base_sha)
     ignored_label_event = _is_ignored_label_event(event_action, None)
 
-    if local_review_approved and not force_full_override and not ignored_label_event:
+    if local_review_approved and not ignored_label_event:
         return _decision(
             "no_review",
             "local review approved current head; skipping duplicate remote review",
@@ -902,7 +880,6 @@ def classify_review_from_github(
         files=files,
         commits_since_review=commits_since_review,
         compare_capped=compare_capped,
-        force_full=force_full_override,
         ignored_label_event=ignored_label_event,
         routing=routing or load_local_convergence_routing(),
     )
@@ -914,10 +891,7 @@ def _should_skip_remote_review(
     event_action: str | None,
     is_draft: bool,
     remote_review_requested: bool,
-    force_full_override: bool,
 ) -> bool:
-    if force_full_override:
-        return False
     if remote_review_requested:
         return False
     if event_name == "issue_comment":
@@ -1164,7 +1138,7 @@ class ReviewAnchor:
         it rewrote, so those messages describe work already reviewed rather
         than the change being classified.
     :param established_by_replay: whether the reviewed series was replayed onto
-        this history and reproduced it. That is what separates an anchor equal
+        this history and reproduced it. The replay separates an anchor equal
         to the head — every commit on the branch proved to carry reviewed
         content — from a caller simply handing back the head, which proves
         nothing and must still be reviewed in full.
@@ -1223,9 +1197,8 @@ def resolve_review_anchor(
 def _is_amended_in_place(candidate_sha: str, commits: tuple[ReviewCommit, ...]) -> bool:
     """Whether this history rewrote the candidate without moving its base.
 
-    An amend is what an author does to answer a review finding, and it leaves
-    the base alone — which is what makes the orphan a sound thing to diff
-    against. The reviewer read the candidate's whole net diff from that base,
+    An author amends to answer a review finding, and an amend leaves the base
+    alone. The unchanged base makes the orphan a sound thing to diff against. The reviewer read the candidate's whole net diff from that base,
     so the current head is that content plus the difference between the two
     heads, and nothing can hide between them.
 
@@ -1318,7 +1291,7 @@ def _replayed_series_matches(
     Each historical patch is applied to a scratch index seeded with the current
     base, and the tree it writes must equal the current commit's own. The
     three-way apply absorbs context that moved underneath the patch; the tree
-    comparison is what refuses anything the author actually changed, whitespace
+    comparison refuses anything the author actually changed, whitespace
     included, because a differing byte is a differing blob.
 
     Two kinds of commit yield no patch, and only one is a no-op. An empty

@@ -131,7 +131,7 @@ class ReviewDecisionRecord(BaseModel):
 
         return cls(
             mode=decision.mode,
-            review_intent=decision.review_intent or _review_intent(decision.mode, decision.reason),
+            review_intent=decision.review_intent or _review_intent(decision.mode),
             reason=decision.reason,
             specialists=list(decision.specialists),
             prior_bot_inline_comments=decision.prior_bot_inline_comments,

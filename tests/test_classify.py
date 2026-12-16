@@ -16,8 +16,6 @@ from review_workflow.classify import (
     _latest_local_review_for_head,
     _latest_review_verdict,
     _message_has_hint,
-    _review_intent,
-    _should_skip_remote_review,
     classify_local_convergence,
     classify_review,
     classify_review_from_github,
@@ -242,48 +240,6 @@ def test_new_production_file_after_prior_review_escalates() -> None:
 
     assert decision.mode == "escalated"
     assert decision.review_intent == "implementation-convergence"
-
-
-def test_force_full_review_override_escalates_with_full_specialists() -> None:
-    decision = classify_review(
-        prior_bot_inline_comments=1,
-        prior_bot_pr_comments=1,
-        latest_bot_activity="2026-05-15T09:00:00Z",
-        base_sha="base",
-        head_sha="head",
-        files=(),
-        commits_since_review=(),
-        force_full=True,
-        routing=_routing(),
-    )
-
-    assert decision.mode == "escalated"
-    assert decision.review_intent == "implementation-discovery"
-    assert decision.specialists == _routing().full_specialists
-
-
-def test_force_full_review_override_excludes_design_when_no_frontend_files_changed() -> None:
-    decision = classify_review(
-        prior_bot_inline_comments=1,
-        prior_bot_pr_comments=1,
-        latest_bot_activity="2026-05-15T09:00:00Z",
-        base_sha="base",
-        head_sha="head",
-        files=(_file("tools/repo-scripts/tests/test_makefile_push_ready.py"),),
-        commits_since_review=(),
-        force_full=True,
-        routing=_routing(),
-    )
-
-    assert decision.mode == "escalated"
-    assert decision.review_intent == "implementation-discovery"
-    assert "design" not in decision.specialists
-
-
-def test_enforced_escalation_reason_stays_convergence() -> None:
-    assert _review_intent("escalated", "enforced policy requires a fresh look") == (
-        "implementation-convergence"
-    )
 
 
 def test_local_convergence_uses_typed_decision_path() -> None:
@@ -589,19 +545,6 @@ def test_issue_comment_without_review_trigger_is_skipped(monkeypatch) -> None:
     )
 
     assert decision.mode == "no_review"
-
-
-def test_force_full_override_precedes_draft_skip() -> None:
-    assert (
-        _should_skip_remote_review(
-            event_name="pull_request",
-            event_action="synchronize",
-            is_draft=True,
-            remote_review_requested=False,
-            force_full_override=True,
-        )
-        is False
-    )
 
 
 def test_prior_review_without_base_sha_escalates() -> None:
@@ -1438,32 +1381,6 @@ def test_classify_from_github_does_not_skip_after_compact_changes_requested(gith
     decision = classify_review_from_github("supertest-ai/supertest", 1648, "abc123")
 
     assert decision.mode == "first"
-
-
-def test_classify_from_github_force_full_overrides_local_approval(github_data) -> None:
-    github_data["repos/supertest-ai/supertest/issues/1648/comments"] = [
-        {
-            "user": {"login": "jkp"},
-            "author_association": "COLLABORATOR",
-            "created_at": "2026-05-15T10:00:00Z",
-            "body": "\n".join(
-                [
-                    "<!-- review-workflow-local-summary -->",
-                    "<!-- review-workflow-local-head: abc123 -->",
-                    "<!-- review-workflow-local-verdict: approve -->",
-                ]
-            ),
-        }
-    ]
-
-    decision = classify_review_from_github(
-        "supertest-ai/supertest",
-        1648,
-        "abc123",
-        force_full_override=True,
-    )
-
-    assert decision.mode == "escalated"
 
 
 @pytest.mark.parametrize("association", ["OWNER", "CONTRIBUTOR"])
