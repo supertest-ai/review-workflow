@@ -3793,6 +3793,17 @@ def _reviewer_read_root(manifest: local_packet.PacketManifest, *, repo: Path) ->
         yield Path(tree)
 
 
+def _ignore_mise_config(environment: dict[str, str], read_root: Path) -> dict[str, str]:
+    """:code:`environment` with mise told to ignore every config file under :code:`read_root`."""
+    ignored = environment.get("MISE_IGNORED_CONFIG_PATHS")
+    root = str(read_root.resolve())
+    return {
+        **environment,
+        # Trusting the reviewed tree's mise config would load its tools and environment.
+        "MISE_IGNORED_CONFIG_PATHS": os.pathsep.join(filter(None, (ignored, root))),
+    }
+
+
 def _extract_tree(revision: str, *, repo: Path, destination: Path) -> None:
     """Write the tracked files of :code:`revision` to :code:`destination`.
 
@@ -4329,10 +4340,10 @@ def _run_codex_review_task(
         # A fresh home would install enabled plugins from the linked config.
         command.extend(["--disable", "plugins", "-"])
         subprocess_input = prompt
-        environment = {
-            **os.environ,
-            "CODEX_HOME": str(isolation.enter_context(_codex_reviewer_home())),
-        }
+        environment = _ignore_mise_config(
+            {**os.environ, "CODEX_HOME": str(isolation.enter_context(_codex_reviewer_home()))},
+            read_root,
+        )
     with isolation:
         try:
             completed = subprocess.run(
@@ -4546,6 +4557,8 @@ def _run_claude_review_task(
     _start = _time.monotonic()
     # Auto memory is one person's notes, and no setting source turns it off.
     environment = {**os.environ, "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
+    if read_root is not None:
+        environment = _ignore_mise_config(environment, read_root)
     # Read the subscription OAuth token only for reviewer subprocesses so ambient
     # workers in the same shell do not inherit it.
     token_dir = os.environ.get("AGENT_IDENTITY_KEY_DIR") or (

@@ -4353,6 +4353,41 @@ def test_codex_review_preserves_its_specialist_result_when_home_cleanup_fails(
         assert os.strerror(errno.ENOTEMPTY) in capsys.readouterr().err
 
 
+def test_codex_reviewer_behind_a_mise_shim_starts_in_a_read_root_holding_mise_config(
+    monkeypatch, tmp_path, codex_cleanup_inputs: tuple[Path, Path]
+) -> None:
+    real_codex, prompt_path = codex_cleanup_inputs
+    read_root = tmp_path / "read-root"
+    read_root.mkdir()
+    (read_root / "mise.toml").write_text('[env]\nREVIEWED_TREE = "1"\n')
+    # A mise shim loads the config of its working directory before it execs.
+    shim = tmp_path / "codex"
+    shim.write_text(
+        f'#!/bin/sh\nmise env >/dev/null || exit 1\nexec {shlex.quote(str(real_codex))} "$@"\n'
+    )
+    shim.chmod(0o755)
+    # CI=true makes mise trust every config, which would hide the refusal.
+    monkeypatch.delenv("CI", raising=False)
+    logs_dir = tmp_path / "logs"
+    logs_dir.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "user-home"))
+    monkeypatch.delenv("HARNESS_AGENT_DRIVER", raising=False)
+    monkeypatch.delenv("HARNESS_MODEL_OPERATION_ID", raising=False)
+
+    result = cli._run_codex_review_task(
+        cli.ReviewTask(
+            name="tests", prompt_path=prompt_path, result_path=tmp_path / "r.json", schema="{}"
+        ),
+        codex_bin=str(shim),
+        codex_model="codex-model",
+        cwd=tmp_path,
+        read_root=read_root,
+        logs_dir=logs_dir,
+    )
+
+    assert result.exit_code == 0, (logs_dir / "tests.stderr.log").read_text()
+
+
 def test_codex_review_uses_declared_harness_driver_and_writes_request(
     monkeypatch, tmp_path
 ) -> None:
