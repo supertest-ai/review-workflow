@@ -1832,6 +1832,8 @@ def test_codex_local_review_uses_prior_branch_artifact_for_convergence(
             "local-review",
             "--repo",
             "supertest-ai/supertest",
+            "--driver",
+            "codex",
             "--output-dir",
             str(packet_dir),
         ],
@@ -1861,7 +1863,7 @@ def test_local_review_without_an_output_dir_writes_a_packet(monkeypatch, tmp_pat
 
     result = CliRunner().invoke(
         cli.main,
-        ["scripted", "local-review", "--repo", "supertest-ai/supertest"],
+        ["scripted", "local-review", "--repo", "supertest-ai/supertest", "--driver", "codex"],
     )
 
     assert result.exit_code == 0, result.output
@@ -1968,6 +1970,8 @@ def test_codex_local_review_ignores_failed_branch_artifact_as_baseline(
             "local-review",
             "--repo",
             "supertest-ai/supertest",
+            "--driver",
+            "codex",
             "--output-dir",
             str(packet_dir),
         ],
