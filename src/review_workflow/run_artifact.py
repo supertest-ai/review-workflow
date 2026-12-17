@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
 from review_workflow import driver_quota
 from review_workflow.classify import (  # noqa: TC001 — pydantic resolves field annotations at class creation
@@ -27,7 +27,7 @@ from review_workflow.local_packet import RejectedPrior, ReviewDecisionRecord
 from review_workflow.triage import TriageAudit
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
 
     from review_workflow.follow_up import FollowUpAnswer
     from review_workflow.local_validate import ValidationReport
@@ -40,8 +40,11 @@ if TYPE_CHECKING:
 # carried in, and, when it did not, why the recorded prior was unusable.
 # 5: ``convergence.baseline_miss_cause`` names a cause for every ``first`` pass.
 # 6: ``convergence.escalation_trigger`` names the escape hatch on a full-set re-review.
-SCHEMA_VERSION = 6
+# 7: ``usage`` — per-call spend and timing telemetry for triage and specialists.
+SCHEMA_VERSION = 7
 PACKET_ARTIFACT_NAME = "review-run.json"
+USAGE_ARTIFACT_NAME = "usage.json"
+"""Per-call spend telemetry file in a packet."""
 # Per reviewed tree or head — whatever a pass reviewed — beside its runs: what
 # the author answered about a finding once the run had recorded it.
 DISPOSITIONS_NAME = "dispositions.json"
@@ -97,6 +100,29 @@ class SpecialistRunEntry(BaseModel):
     blocking_count: int
     result_sha256: str | None
     source_result_file: str | None
+
+
+class TokenUsage(BaseModel):
+    """Token counts reported by one model call."""
+
+    input: int | None = None
+    output: int | None = None
+    cache_read: int | None = None
+
+
+class CallUsage(BaseModel):
+    """Spend and timing telemetry for one model call."""
+
+    driver: str
+    model: str
+    effort: str | None = None
+    tokens: TokenUsage = Field(default_factory=TokenUsage)
+    cost_usd: float | None = None
+    duration_s: float
+    quota_block: bool = False
+
+
+_USAGE_MAP_ADAPTER: TypeAdapter[dict[str, CallUsage]] = TypeAdapter(dict[str, CallUsage])
 
 
 class HeadCommit(BaseModel):
@@ -158,6 +184,7 @@ class ReviewRun(BaseModel):
     triage: TriageAudit | None = None
     convergence: Convergence | None = None
     head_commit: HeadCommit | None = None
+    usage: dict[str, CallUsage] = Field(default_factory=dict)
     packet_artifact_path: str | None = None
 
 
@@ -257,6 +284,11 @@ def write_review_run(
     artifact.triage = _triage(packet_dir)
     artifact.convergence = _convergence(packet_dir)
     artifact.head_commit = _head_commit(summary.head_sha)
+    # Attached after run_id is computed and never copied from saved_summary so a
+    # cache hit with no usage.json records no spend while keeping the same run_id.
+    usage = load_usage(packet_dir)
+    if usage:
+        artifact.usage = usage
     saved = saved_summary.review_run if saved_summary is not None else None
     if (
         saved is not None
@@ -385,6 +417,32 @@ def _triage(packet_dir: Path) -> TriageAudit | None:
     return TriageAudit.model_validate_json(text)
 
 
+def load_usage(packet_dir: Path) -> dict[str, CallUsage]:
+    """Read per-call spend telemetry from *packet_dir*, or an empty map when absent."""
+
+    try:
+        text = (packet_dir / USAGE_ARTIFACT_NAME).read_text()
+    except FileNotFoundError:
+        return {}
+    return _USAGE_MAP_ADAPTER.validate_json(text)
+
+
+def record_usage(packet_dir: Path, entries: Mapping[str, CallUsage]) -> dict[str, CallUsage]:
+    """Merge *entries* into *packet_dir*'s :data:`USAGE_ARTIFACT_NAME` atomically."""
+
+    if not entries:
+        return load_usage(packet_dir)
+    merged = load_usage(packet_dir)
+    merged.update(entries)
+    ordered = dict(sorted(merged.items()))
+    payload = json.dumps(
+        {key: value.model_dump(mode="json") for key, value in ordered.items()},
+        indent=2,
+    )
+    _write_atomically(packet_dir / USAGE_ARTIFACT_NAME, payload)
+    return ordered
+
+
 def _convergence(packet_dir: Path) -> Convergence | None:
     """The relation of this pass to the last reviewed head.
 
@@ -447,6 +505,7 @@ def persist_review_run(
     ledger_path = ledger_artifact_path(artifact, ledger_root)
     artifact.packet_artifact_path = str(packet_path)
 
+    preserved_usage: dict[str, CallUsage] | None = None
     try:
         previous = ReviewRun.model_validate_json(ledger_path.read_bytes())
     except (FileNotFoundError, ValidationError):
@@ -455,10 +514,17 @@ def persist_review_run(
         if previous.run_id == artifact.run_id:
             # Re-finalizing or publishing the same evidence cannot reorder the ledger.
             artifact.completed_at = previous.completed_at
+            if not artifact.usage and previous.usage:
+                preserved_usage = previous.usage
 
-    payload = artifact.model_dump_json(indent=2, exclude_unset=True)
-    _write_atomically(packet_path, payload)
-    _write_atomically(ledger_path, payload)
+    packet_payload = artifact.model_dump_json(indent=2, exclude_unset=True)
+    _write_atomically(packet_path, packet_payload)
+    if preserved_usage is not None:
+        ledger_artifact = artifact.model_copy(update={"usage": preserved_usage})
+        ledger_payload = ledger_artifact.model_dump_json(indent=2, exclude_unset=True)
+    else:
+        ledger_payload = packet_payload
+    _write_atomically(ledger_path, ledger_payload)
     return artifact
 
 

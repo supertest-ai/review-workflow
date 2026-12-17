@@ -7,6 +7,7 @@ import functools
 import hashlib
 import io
 import json
+import math
 import os
 import shlex
 import shutil
@@ -1150,7 +1151,7 @@ def _git_output(args: list[str]) -> str:
         return ""
 
 
-def _note_driver_quota(driver: str, log_paths: tuple[Path, ...]) -> None:
+def _note_driver_quota(driver: str, log_paths: tuple[Path, ...]) -> bool:
     """Mark :code:`driver` out of commission if its own output says it is out of quota.
 
     Reads each log whole. The provider's line lands after unrelated startup
@@ -1168,7 +1169,8 @@ def _note_driver_quota(driver: str, log_paths: tuple[Path, ...]) -> None:
             continue
         driver_quota.record(block, state_dir=driver_quota.state_dir())
         click.echo(f"[{driver}] out of provider quota until {block.reset_at}", err=True)
-        return
+        return True
+    return False
 
 
 def _echo_driver_quota_block(block: driver_quota.QuotaBlock) -> None:
@@ -1657,11 +1659,12 @@ class ReviewTask:
 
 @dataclass(frozen=True)
 class ReviewerOutcome:
-    """The exit of one reviewer subprocess."""
+    """The exit and spend telemetry of one reviewer subprocess."""
 
     name: str
     exit_code: int
     result_path: Path
+    usage: run_artifact.CallUsage
 
 
 @dataclass(frozen=True)
@@ -3406,6 +3409,7 @@ def _run_codex_reviewers(
                 max_workers=min(len(tasks), MAX_PARALLEL_REVIEWERS)
             ) as executor:
                 results = list(executor.map(run, tasks))
+    _record_outcomes_usage(packet_dir, results)
     failed = [
         result
         for result in results
@@ -3464,6 +3468,7 @@ def _run_claude_reviewers(
                 max_workers=min(len(tasks), MAX_PARALLEL_REVIEWERS)
             ) as executor:
                 results = list(executor.map(run, tasks))
+    _record_outcomes_usage(packet_dir, results)
     failed = [
         result
         for result in results
@@ -3556,6 +3561,7 @@ def _run_antigravity_reviewers(
         raise click.ClickException(str(exc)) from exc
 
     results = [outcome for outcome, _ in pairs]
+    _record_outcomes_usage(packet_dir, results)
     observed_model = next(
         (echoed for outcome, echoed in pairs if echoed and specialist_of(outcome.name) != CLARITY),
         next((echoed for _, echoed in pairs if echoed), None),
@@ -3746,6 +3752,7 @@ def _run_triage_step(
                 logs_dir=logs_dir,
                 reasoning_effort=rung.effort,
             )
+    _record_outcomes_usage(packet_dir, (result,))
     if _tracked_worktree_state(cwd) != tracked_state_before:
         click.echo(
             "Triage subprocess modified tracked source files; "
@@ -3999,7 +4006,24 @@ def _run_codex_review_task(
     reasoning_effort: str | None = None,
 ) -> ReviewerOutcome:
     """Run one Codex reviewer that may read files under :code:`read_root` and nothing else."""
-    if (stopped := _stopped_by_quota(task, driver="codex", logs_dir=logs_dir)) is not None:
+    driver_bin = os.environ.get("HARNESS_AGENT_DRIVER")
+    effective_model = (
+        (os.environ.get("HARNESS_CODEX_MODEL") or codex_model) if driver_bin else codex_model
+    )
+    effective_effort = (
+        (os.environ.get("HARNESS_CODEX_EFFORT") or reasoning_effort or "low")
+        if driver_bin
+        else reasoning_effort
+    )
+    if (
+        stopped := _stopped_by_quota(
+            task,
+            driver="codex",
+            model=effective_model,
+            effort=effective_effort,
+            logs_dir=logs_dir,
+        )
+    ) is not None:
         return stopped
     name = task.name
     prompt_path = task.prompt_path
@@ -4014,7 +4038,6 @@ def _run_codex_review_task(
     prompt = _inline_task_prompt(name=name, prompt_path=prompt_path)
     isolation = contextlib.ExitStack()
     environment: dict[str, str] | None = None
-    driver_bin = os.environ.get("HARNESS_AGENT_DRIVER")
     harness_operation = os.environ.get("HARNESS_MODEL_OPERATION_ID")
     if harness_operation and not driver_bin:
         raise click.ClickException(
@@ -4039,6 +4062,7 @@ def _run_codex_review_task(
             )
         driver_environment = cast("dict[str, str]", required_environment)
         model = driver_environment["HARNESS_CODEX_MODEL"]
+        effective_model = model
         session_operation = f"{harness_operation}:{name}:{os.getpid()}"
         artifacts_dir = logs_dir / f"{name}.driver-{os.getpid()}"
         request_path = logs_dir / f"{name}.driver-request-{os.getpid()}.json"
@@ -4092,6 +4116,9 @@ def _run_codex_review_task(
             "--cd",
             str(read_root),
             "--skip-git-repo-check",
+            # Codex reports its token split only in its NDJSON event stream;
+            # --output-last-message still writes the final structured answer.
+            "--json",
             "-c",
             'default_permissions="review"',
             "-c",
@@ -4132,7 +4159,18 @@ def _run_codex_review_task(
             _elapsed = _time.monotonic() - _start
             click.echo(f"[{name}] reviewer failed to launch ({_elapsed:.1f}s)", err=False)
             return ReviewerOutcome(
-                name=name, exit_code=EXIT_SUBPROCESS_FAILURE, result_path=result_path
+                name=name,
+                exit_code=EXIT_SUBPROCESS_FAILURE,
+                result_path=result_path,
+                usage=run_artifact.CallUsage(
+                    driver="codex",
+                    model=effective_model,
+                    effort=effective_effort,
+                    tokens=run_artifact.TokenUsage(input=None, output=None, cache_read=None),
+                    cost_usd=None,
+                    duration_s=round(_elapsed, 3),
+                    quota_block=False,
+                ),
             )
         (logs_dir / f"{name}.stdout.log").write_text(completed.stdout)
         (logs_dir / f"{name}.stderr.log").write_text(completed.stderr)
@@ -4148,6 +4186,7 @@ def _run_codex_review_task(
                 result_path.write_text(message)
     _elapsed = _time.monotonic() - _start
     click.echo(f"[{name}] reviewer done (exit {completed.returncode}, {_elapsed:.1f}s)", err=False)
+    tokens, cost_usd = _codex_usage(completed.stdout)
     return _reviewer_outcome(
         name=name,
         returncode=completed.returncode,
@@ -4161,10 +4200,22 @@ def _run_codex_review_task(
             logs_dir / f"{name}.stdout.log",
         ),
         driver="codex",
+        model=effective_model,
+        effort=effective_effort,
+        tokens=tokens,
+        cost_usd=cost_usd,
+        duration_s=_elapsed,
     )
 
 
-def _stopped_by_quota(task: ReviewTask, *, driver: str, logs_dir: Path) -> ReviewerOutcome | None:
+def _stopped_by_quota(
+    task: ReviewTask,
+    *,
+    driver: str,
+    model: str,
+    effort: str | None,
+    logs_dir: Path,
+) -> ReviewerOutcome | None:
     """The outcome of a task whose driver is already out of quota, or :data:`None` to launch it.
 
     A driver can run out mid-run, so each task reads the mark as it launches.
@@ -4179,7 +4230,18 @@ def _stopped_by_quota(task: ReviewTask, *, driver: str, logs_dir: Path) -> Revie
     (logs_dir / f"{task.name}.stderr.log").write_text(block.reported)
     click.echo(f"[{task.name}] not launched: {driver} is out of provider quota", err=True)
     return ReviewerOutcome(
-        name=task.name, exit_code=EXIT_SUBPROCESS_FAILURE, result_path=task.result_path
+        name=task.name,
+        exit_code=EXIT_SUBPROCESS_FAILURE,
+        result_path=task.result_path,
+        usage=run_artifact.CallUsage(
+            driver=driver,
+            model=model,
+            effort=effort,
+            tokens=run_artifact.TokenUsage(input=None, output=None, cache_read=None),
+            cost_usd=None,
+            duration_s=0.0,
+            quota_block=True,
+        ),
     )
 
 
@@ -4190,6 +4252,11 @@ def _reviewer_outcome(
     result_path: Path,
     reason_paths: tuple[Path, ...],
     driver: str,
+    model: str,
+    effort: str | None,
+    tokens: run_artifact.TokenUsage,
+    cost_usd: float | None,
+    duration_s: float,
 ) -> ReviewerOutcome:
     exit_code = returncode
     if returncode == 0:
@@ -4197,12 +4264,26 @@ def _reviewer_outcome(
         if reason is not None:
             click.echo(f"[{name}] reviewer produced no result: {reason}", err=True)
             exit_code = EXIT_SUBPROCESS_FAILURE
+    quota_block = False
     if exit_code != 0:
         # Only a reviewer that failed can have hit its quota. A reviewer that
         # answered may have been reading code about quotas, and must never
         # take its own driver out of commission.
-        _note_driver_quota(driver, reason_paths)
-    return ReviewerOutcome(name=name, exit_code=exit_code, result_path=result_path)
+        quota_block = _note_driver_quota(driver, reason_paths)
+    return ReviewerOutcome(
+        name=name,
+        exit_code=exit_code,
+        result_path=result_path,
+        usage=run_artifact.CallUsage(
+            driver=driver,
+            model=model,
+            effort=effort,
+            tokens=tokens,
+            cost_usd=cost_usd,
+            duration_s=round(duration_s, 3),
+            quota_block=quota_block,
+        ),
+    )
 
 
 def _run_claude_review_task(
@@ -4219,7 +4300,15 @@ def _run_claude_review_task(
 
     Without :code:`read_root` the reviewer has no tools and answers from its prompt.
     """
-    if (stopped := _stopped_by_quota(task, driver="claude", logs_dir=logs_dir)) is not None:
+    if (
+        stopped := _stopped_by_quota(
+            task,
+            driver="claude",
+            model=claude_model,
+            effort=effort,
+            logs_dir=logs_dir,
+        )
+    ) is not None:
         return stopped
     name = task.name
     prompt_path = task.prompt_path
@@ -4282,15 +4371,27 @@ def _run_claude_review_task(
         # -p always prefers an API key, which bills per call.
         environment.pop("ANTHROPIC_API_KEY", None)
     try:
-        completed = _claude_answer(command, prompt, cwd=cwd, env=environment, name=name)
+        attempts = _claude_answer(command, prompt, cwd=cwd, env=environment, name=name)
     except OSError as exc:
         (logs_dir / f"{name}.stdout.log").write_text("")
         (logs_dir / f"{name}.stderr.log").write_text(f"Failed to launch Claude reviewer: {exc}")
         _elapsed = _time.monotonic() - _start
         click.echo(f"[{name}] reviewer failed to launch ({_elapsed:.1f}s)", err=False)
         return ReviewerOutcome(
-            name=name, exit_code=EXIT_SUBPROCESS_FAILURE, result_path=result_path
+            name=name,
+            exit_code=EXIT_SUBPROCESS_FAILURE,
+            result_path=result_path,
+            usage=run_artifact.CallUsage(
+                driver="claude",
+                model=claude_model,
+                effort=effort,
+                tokens=run_artifact.TokenUsage(input=None, output=None, cache_read=None),
+                cost_usd=None,
+                duration_s=round(_elapsed, 3),
+                quota_block=False,
+            ),
         )
+    completed = attempts[-1]
     (logs_dir / f"{name}.stdout.log").write_text(completed.stdout)
     (logs_dir / f"{name}.stderr.log").write_text(completed.stderr)
     # Only write a result the reviewer actually produced. Leaving the file
@@ -4301,6 +4402,7 @@ def _run_claude_review_task(
         result_path.write_text(json.dumps(answer, indent=2))
     _elapsed = _time.monotonic() - _start
     click.echo(f"[{name}] reviewer done (exit {completed.returncode}, {_elapsed:.1f}s)", err=False)
+    observed_model, tokens, cost_usd = _claude_usage(attempts, default_model=claude_model)
     return _reviewer_outcome(
         name=name,
         returncode=completed.returncode,
@@ -4310,6 +4412,11 @@ def _run_claude_review_task(
             logs_dir / f"{name}.stdout.log",
         ),
         driver="claude",
+        model=observed_model,
+        effort=effort,
+        tokens=tokens,
+        cost_usd=cost_usd,
+        duration_s=_elapsed,
     )
 
 
@@ -4326,7 +4433,15 @@ def _run_antigravity_review_task(
 ) -> tuple[ReviewerOutcome, str | None]:
     """Run one confined :code:`agy` reviewer inside *wrapper_dir*."""
 
-    if (stopped := _stopped_by_quota(task, driver="antigravity", logs_dir=logs_dir)) is not None:
+    if (
+        stopped := _stopped_by_quota(
+            task,
+            driver="antigravity",
+            model=model,
+            effort=effort,
+            logs_dir=logs_dir,
+        )
+    ) is not None:
         return stopped, None
     name = task.name
     prompt_path = task.prompt_path
@@ -4369,7 +4484,20 @@ def _run_antigravity_review_task(
         _elapsed = _time.monotonic() - _start
         click.echo(f"[{name}] reviewer failed to launch ({_elapsed:.1f}s)", err=False)
         return (
-            ReviewerOutcome(name=name, exit_code=EXIT_SUBPROCESS_FAILURE, result_path=result_path),
+            ReviewerOutcome(
+                name=name,
+                exit_code=EXIT_SUBPROCESS_FAILURE,
+                result_path=result_path,
+                usage=run_artifact.CallUsage(
+                    driver="antigravity",
+                    model=model,
+                    effort=effort,
+                    tokens=run_artifact.TokenUsage(input=None, output=None, cache_read=None),
+                    cost_usd=None,
+                    duration_s=round(_elapsed, 3),
+                    quota_block=False,
+                ),
+            ),
             None,
         )
     (logs_dir / f"{name}.stdout.log").write_text(session.stdout)
@@ -4403,6 +4531,15 @@ def _run_antigravity_review_task(
             logs_dir / f"{name}.stdout.log",
         ),
         driver="antigravity",
+        model=parsed.model or model,
+        effort=effort,
+        tokens=run_artifact.TokenUsage(
+            input=parsed.input_tokens,
+            output=parsed.output_tokens,
+            cache_read=parsed.cache_read_tokens,
+        ),
+        cost_usd=parsed.cost_usd,
+        duration_s=_elapsed,
     )
     return outcome, parsed.model
 
@@ -4435,19 +4572,133 @@ _NO_RESULT_REMINDER = (
 )
 
 
+def _record_outcomes_usage(packet_dir: Path, outcomes: Sequence[ReviewerOutcome]) -> None:
+    run_artifact.record_usage(packet_dir, {outcome.name: outcome.usage for outcome in outcomes})
+
+
+def _optional_int(value: object) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return None
+
+
+def _optional_float(value: object) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        parsed = float(value)
+        return parsed if math.isfinite(parsed) else None
+    return None
+
+
+def _add_optional_int(total: int | None, value: int | None) -> int | None:
+    if value is None:
+        return total
+    return value if total is None else total + value
+
+
+def _add_optional_float(total: float | None, value: float | None) -> float | None:
+    if value is None:
+        return total
+    return value if total is None else total + value
+
+
+def _claude_usage(
+    attempts: Sequence[subprocess.CompletedProcess[str]], *, default_model: str
+) -> tuple[str, run_artifact.TokenUsage, float | None]:
+    model = default_model
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    cache_read_tokens: int | None = None
+    cost_usd: float | None = None
+    for attempt in attempts:
+        try:
+            envelope = json.loads(attempt.stdout)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(envelope, dict):
+            continue
+        observed_model = envelope.get("model")
+        if isinstance(observed_model, str) and observed_model:
+            model = observed_model
+        raw_usage = envelope.get("usage")
+        if isinstance(raw_usage, dict):
+            input_tokens = _add_optional_int(
+                input_tokens, _optional_int(raw_usage.get("input_tokens"))
+            )
+            output_tokens = _add_optional_int(
+                output_tokens, _optional_int(raw_usage.get("output_tokens"))
+            )
+            cache_read_tokens = _add_optional_int(
+                cache_read_tokens, _optional_int(raw_usage.get("cache_read_input_tokens"))
+            )
+        attempt_cost = _optional_float(envelope.get("total_cost_usd"))
+        if attempt_cost is None:
+            attempt_cost = _optional_float(envelope.get("cost_usd"))
+        cost_usd = _add_optional_float(cost_usd, attempt_cost)
+    return (
+        model,
+        run_artifact.TokenUsage(
+            input=input_tokens,
+            output=output_tokens,
+            cache_read=cache_read_tokens,
+        ),
+        round(cost_usd, 6) if cost_usd is not None else None,
+    )
+
+
+def _codex_usage(stdout: str) -> tuple[run_artifact.TokenUsage, float | None]:
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    cache_read_tokens: int | None = None
+    cost_usd: float | None = None
+    for line in stdout.splitlines():
+        raw = line.strip()
+        if not raw:
+            continue
+        try:
+            event = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict) or event.get("type") != "turn.completed":
+            continue
+        raw_usage = event.get("usage")
+        if isinstance(raw_usage, dict):
+            input_tokens = _add_optional_int(
+                input_tokens, _optional_int(raw_usage.get("input_tokens"))
+            )
+            output_tokens = _add_optional_int(
+                output_tokens, _optional_int(raw_usage.get("output_tokens"))
+            )
+            cached = _optional_int(raw_usage.get("cached_input_tokens"))
+            if cached is None:
+                cached = _optional_int(raw_usage.get("cache_read_input_tokens"))
+            cache_read_tokens = _add_optional_int(cache_read_tokens, cached)
+        turn_cost = _optional_float(event.get("total_cost_usd"))
+        if turn_cost is None:
+            turn_cost = _optional_float(event.get("cost_usd"))
+        cost_usd = _add_optional_float(cost_usd, turn_cost)
+    return (
+        run_artifact.TokenUsage(
+            input=input_tokens,
+            output=output_tokens,
+            cache_read=cache_read_tokens,
+        ),
+        round(cost_usd, 6) if cost_usd is not None else None,
+    )
+
+
 def _claude_answer(
     command: list[str], prompt: str, *, cwd: Path, env: dict[str, str], name: str
-) -> subprocess.CompletedProcess[str]:
+) -> tuple[subprocess.CompletedProcess[str], ...]:
     """Run the reviewer, and once more if it ended cleanly with no result and quota left."""
     completed = subprocess.run(
         command, input=prompt, text=True, capture_output=True, cwd=cwd, env=env, check=False
     )
     if completed.returncode != 0 or _claude_structured_output(completed.stdout) is not None:
-        return completed
+        return (completed,)
     if driver_quota.active_block("claude", state_dir=driver_quota.state_dir()) is not None:
-        return completed
+        return (completed,)
     click.echo(f"[{name}] reviewer stopped before a result; retrying once", err=True)
-    return subprocess.run(
+    retried = subprocess.run(
         command,
         input=prompt + _NO_RESULT_REMINDER,
         text=True,
@@ -4456,6 +4707,7 @@ def _claude_answer(
         env=env,
         check=False,
     )
+    return (completed, retried)
 
 
 def _inline_task_prompt(*, name: str, prompt_path: Path) -> str:

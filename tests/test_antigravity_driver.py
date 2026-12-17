@@ -26,6 +26,7 @@ def _fake_agy_script(
     expect_tree: bool = True,
     echo_model: str | None = None,
     token_file: str | None = None,
+    usage: dict[str, object] | None = None,
 ) -> str:
     return f"""#!{sys.executable}
 import json
@@ -41,6 +42,7 @@ AUTH_OK = {auth_ok!r}
 EXPECT_TREE = {expect_tree!r}
 ECHO_MODEL = {echo_model!r}
 TOKEN_FILE = {token_file!r}
+USAGE = {usage!r}
 
 args = sys.argv[1:]
 auto_update = os.environ.get("AGY_CLI_DISABLE_AUTO_UPDATE")
@@ -258,16 +260,14 @@ if MODE in ("denied_tool_recovers", "denied_tool_repeats_forever"):
             )
             raise SystemExit(0)
 
+result_payload = {{
+    "status": "SUCCESS",
+    "structured_output": {{"cannot_review": None, "findings": []}},
+}}
+if USAGE is not None:
+    result_payload["usage"] = USAGE
 print(
-    json.dumps(
-        {{
-            "event": "result",
-            "result": {{
-                "status": "SUCCESS",
-                "structured_output": {{"cannot_review": None, "findings": []}},
-            }},
-        }}
-    ),
+    json.dumps({{"event": "result", "result": result_payload}}),
     flush=True,
 )
 """
@@ -284,6 +284,7 @@ def _install_fake_agy(
     expect_tree: bool = True,
     echo_model: str | None = None,
     token_file: str | None = None,
+    usage: dict[str, object] | None = None,
 ) -> Path:
     bin_dir.mkdir(parents=True, exist_ok=True)
     agy_path = bin_dir / "agy"
@@ -297,6 +298,7 @@ def _install_fake_agy(
             expect_tree=expect_tree,
             echo_model=echo_model,
             token_file=token_file,
+            usage=usage,
         ),
         encoding="utf-8",
     )
@@ -387,6 +389,7 @@ def _setup_antigravity_env(
     echo_model: str | None = None,
     tmpdir: Path | None = None,
     platform: str = "darwin",
+    usage: dict[str, object] | None = None,
 ) -> tuple[GitSandbox, str, str, Path, Path]:
     repo = GitSandboxFactory(tmp_path / "sandboxes").create("reviewed")
     repo.write("AGENTS.md", "Test rule.\n")
@@ -422,6 +425,7 @@ def _setup_antigravity_env(
         expect_tree=expect_tree,
         echo_model=echo_model,
         token_file=token_file,
+        usage=usage,
     )
     _install_poison_path_agy(bin_dir)
     _install_fake_mise(
@@ -464,8 +468,18 @@ def test_antigravity_successful_run_produces_valid_approve_packet_with_model_and
         monkeypatch,
         echo_model="custom-gemini-model",
         platform=platform,
+        usage={
+            "input_tokens": 1200,
+            "output_tokens": 85,
+            "cache_read_tokens": 400,
+            "total_tokens": 1285,
+        },
     )
-    _write_ladder(tmp_path, 'preferred = ["antigravity:custom-gemini-model:medium"]')
+    _write_ladder(
+        tmp_path,
+        'preferred = ["antigravity:custom-gemini-model:medium"]',
+        'light_preferred = ["antigravity:light-model:low"]',
+    )
 
     result = CliRunner().invoke(
         cli.main,
@@ -523,6 +537,18 @@ def test_antigravity_successful_run_produces_valid_approve_packet_with_model_and
     assert run_record["review_driver"] == "antigravity"
     assert run_record["review_model"] == "custom-gemini-model"
     assert run_record["review_effort"] == "medium"
+
+    usage_file = json.loads((packet_dir / "usage.json").read_text())
+    assert run_record["usage"] == usage_file
+    assert usage_file
+    for name, entry in usage_file.items():
+        assert entry["driver"] == "antigravity"
+        assert entry["model"] == "custom-gemini-model"
+        assert entry["effort"] == ("low" if name.startswith("clarity--") else "medium")
+        assert entry["tokens"] == {"input": 1200, "output": 85, "cache_read": 400}
+        assert entry["cost_usd"] is None
+        assert entry["duration_s"] >= 0.0
+        assert entry["quota_block"] is False
 
     revalidated = local_validate.validate_packet(packet_dir)
     assert revalidated.valid is True
@@ -593,6 +619,9 @@ def test_antigravity_quota_error_exits_with_quota_code_and_records_block(
     assert block is not None
     manifest = json.loads((packet_dir / "manifest.json").read_text())
     assert manifest["review_driver"] == "manual"
+    run_record = json.loads((packet_dir / "review-run.json").read_text())
+    assert run_record["usage"]
+    assert all(entry["quota_block"] is True for entry in run_record["usage"].values())
 
 
 def test_antigravity_refuses_untested_version(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:

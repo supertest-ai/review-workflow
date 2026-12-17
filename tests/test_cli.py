@@ -597,6 +597,7 @@ def test_local_packet_clears_generated_files_between_runs(monkeypatch, tmp_path)
     assert first.exit_code == 0, first.output
     (output_dir / "results" / "security.json").write_text("stale result")
     (output_dir / "review-run.json").write_text('{"stale": true}')
+    (output_dir / "usage.json").write_text('{"stale": true}')
 
     second = CliRunner().invoke(
         cli.main,
@@ -618,6 +619,7 @@ def test_local_packet_clears_generated_files_between_runs(monkeypatch, tmp_path)
     assert not (output_dir / "results" / "security.json").exists()
     assert not (output_dir / "pr-payload.json").exists()
     assert not (output_dir / "review-run.json").exists()
+    assert not (output_dir / "usage.json").exists()
 
 
 def test_local_summarize_cli_writes_outputs(tmp_path) -> None:
@@ -963,8 +965,26 @@ def test_refinalizing_a_restored_declined_packet_keeps_its_digest(
     manifest.review_tree_sha = "orders-tree"
     write_manifest(manifest)
     reported = finding("src/orders.py", 37, "medium", "Orders use the wrong date.").model_dump()
+    run_artifact.record_usage(
+        packet,
+        {
+            "behavior": run_artifact.CallUsage(
+                driver="codex",
+                model="codex-model",
+                effort="high",
+                tokens=run_artifact.TokenUsage(input=400, output=60, cache_read=200),
+                cost_usd=None,
+                duration_s=1.5,
+                quota_block=False,
+            )
+        },
+    )
     runner = CliRunner()
     initial = _finalize_reported_finding(packet, reported)
+    assert "usage" not in initial["review_run"]
+    assert set(json.loads((packet / run_artifact.PACKET_ARTIFACT_NAME).read_text())["usage"]) == {
+        "behavior"
+    }
     declined = runner.invoke(
         cli.main,
         [
@@ -981,6 +1001,7 @@ def test_refinalizing_a_restored_declined_packet_keeps_its_digest(
     assert declined.exit_code == 0, declined.output
     approved = _finalize_reported_finding(packet, reported)
     assert approved["verdict"] == "approve"
+    assert "usage" not in approved["review_run"]
     cache_meta = Path(__file__).resolve().parents[1] / "scripts/ci-review-cache-meta.sh"
 
     def digest() -> str:
@@ -990,7 +1011,11 @@ def test_refinalizing_a_restored_declined_packet_keeps_its_digest(
 
     original = digest()
     restored = tmp_path / "restored"
-    shutil.copytree(packet, restored / packet, ignore=shutil.ignore_patterns("review-run.json"))
+    shutil.copytree(
+        packet,
+        restored / packet,
+        ignore=shutil.ignore_patterns("review-run.json", run_artifact.USAGE_ARTIFACT_NAME),
+    )
     monkeypatch.chdir(restored)
     timestamp = "2026-01-12T11:00:00Z"
     result = runner.invoke(cli.main, ["local", "finalize", "--packet-dir", str(packet)])
@@ -4339,10 +4364,30 @@ def test_a_reviewer_that_stops_before_a_result_is_run_once_more(monkeypatch, tmp
     ) -> subprocess.CompletedProcess[str]:
         prompts.append(input)
         stdout = json.dumps(
-            {"type": "result", "subtype": "success", "result": "Grep(pattern: status)"}
+            {
+                "type": "result",
+                "subtype": "success",
+                "result": "Grep(pattern: status)",
+                "total_cost_usd": 0.015,
+                "usage": {
+                    "input_tokens": 100,
+                    "output_tokens": 20,
+                    "cache_read_input_tokens": 300,
+                },
+            }
         )
         if len(prompts) == 2:
-            stdout = claude_print_output(NO_ISSUES)
+            stdout = json.dumps(
+                {
+                    **json.loads(claude_print_output(NO_ISSUES)),
+                    "total_cost_usd": 0.025,
+                    "usage": {
+                        "input_tokens": 150,
+                        "output_tokens": 45,
+                        "cache_read_input_tokens": 400,
+                    },
+                }
+            )
         return subprocess.CompletedProcess(command, 0, stdout=stdout, stderr="")
 
     monkeypatch.setattr(cli.subprocess, "run", fake_run)
@@ -4351,6 +4396,7 @@ def test_a_reviewer_that_stops_before_a_result_is_run_once_more(monkeypatch, tmp
         task,
         claude_bin="claude",
         claude_model="claude-model",
+        effort="medium",
         cwd=tmp_path,
         logs_dir=tmp_path,
     )
@@ -4359,6 +4405,13 @@ def test_a_reviewer_that_stops_before_a_result_is_run_once_more(monkeypatch, tmp
     assert len(prompts) == 2
     assert prompts[1].startswith(prompts[0]) and prompts[1] != prompts[0]
     assert json.loads(task.result_path.read_text()) == json.loads(NO_ISSUES)
+    assert outcome.usage.driver == "claude"
+    assert outcome.usage.model == "claude-model"
+    assert outcome.usage.effort == "medium"
+    assert outcome.usage.tokens == run_artifact.TokenUsage(input=250, output=65, cache_read=700)
+    assert outcome.usage.cost_usd == pytest.approx(0.04)
+    assert outcome.usage.duration_s >= 0.0
+    assert outcome.usage.quota_block is False
 
 
 def test_a_refusal_is_a_result_and_is_not_retried(monkeypatch, tmp_path) -> None:
@@ -5489,3 +5542,152 @@ def test_pr_convergence_routing_reads_branch_base_not_prior_pr_commit(
     assert manifest.mode == "escalated"
     assert manifest.review_intent == "implementation-convergence"
     assert decision.specialists == ["delta", "clarity"]
+
+
+def test_codex_review_task_parses_turn_completed_usage(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.delenv("HARNESS_AGENT_DRIVER", raising=False)
+    monkeypatch.delenv("HARNESS_MODEL_OPERATION_ID", raising=False)
+    packet_dir = tmp_path / "packet"
+    logs_dir = packet_dir / "codex-logs"
+    logs_dir.mkdir(parents=True)
+    prompt_path = packet_dir / "tests.md"
+    prompt_path.write_text("Review tests.")
+    result_path = packet_dir / "tests.json"
+
+    def fake_run(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        Path(command[command.index("--output-last-message") + 1]).write_text(NO_ISSUES)
+        stdout = "\n".join(
+            [
+                json.dumps({"type": "thread.started", "thread_id": "t1"}),
+                json.dumps(
+                    {
+                        "type": "turn.completed",
+                        "usage": {
+                            "input_tokens": 800,
+                            "cached_input_tokens": 600,
+                            "output_tokens": 50,
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "turn.completed",
+                        "usage": {
+                            "input_tokens": 900,
+                            "cached_input_tokens": 850,
+                            "output_tokens": 70,
+                        },
+                    }
+                ),
+            ]
+        )
+        return subprocess.CompletedProcess(command, 0, stdout=stdout, stderr="")
+
+    monkeypatch.setattr(cli.subprocess, "run", fake_run)
+    monkeypatch.setattr(cli, "_codex_executable_dir", lambda _bin: None)
+
+    outcome = cli._run_codex_review_task(
+        cli.ReviewTask(name="tests", prompt_path=prompt_path, result_path=result_path, schema="{}"),
+        codex_bin="codex",
+        codex_model="codex-model",
+        reasoning_effort="high",
+        cwd=tmp_path,
+        read_root=tmp_path,
+        logs_dir=logs_dir,
+    )
+
+    assert outcome.exit_code == 0
+    assert json.loads(result_path.read_text()) == json.loads(NO_ISSUES)
+    assert outcome.usage.driver == "codex"
+    assert outcome.usage.model == "codex-model"
+    assert outcome.usage.effort == "high"
+    assert outcome.usage.tokens == run_artifact.TokenUsage(input=1700, output=120, cache_read=1450)
+    assert outcome.usage.cost_usd is None
+    assert outcome.usage.duration_s >= 0.0
+    assert outcome.usage.quota_block is False
+
+
+def test_scripted_review_records_triage_and_specialist_usage_into_review_run(
+    monkeypatch, tmp_path: Path
+) -> None:
+    repo, base = _base_with_rules(tmp_path, monkeypatch)
+    repo.write("change.py", "changed = True\n")
+    head = repo.commit("change to review")
+
+    def fake_claude(
+        command: list[str], *, input: str, **_: object
+    ) -> subprocess.CompletedProcess[str]:
+        if "You are the triage reviewer" in input:
+            answer = triage_answer(
+                {
+                    "tests": TriageVerdict(True, "code changed"),
+                    "security": TriageVerdict(False, "no security boundary"),
+                    "architecture": TriageVerdict(False, "single file"),
+                    "behavior": TriageVerdict(False, "trivial"),
+                    "coherence": TriageVerdict(False, "no docs"),
+                    "compliance": TriageVerdict(False, "no personal data"),
+                    "economy": TriageVerdict(False, "no cost impact"),
+                }
+            )
+            payload = {
+                "type": "result",
+                "subtype": "success",
+                "total_cost_usd": 0.005,
+                "usage": {
+                    "input_tokens": 300,
+                    "output_tokens": 40,
+                    "cache_read_input_tokens": 100,
+                },
+                "structured_output": json.loads(answer),
+            }
+        else:
+            payload = {
+                "type": "result",
+                "subtype": "success",
+                "total_cost_usd": 0.02,
+                "usage": {
+                    "input_tokens": 1000,
+                    "output_tokens": 90,
+                    "cache_read_input_tokens": 500,
+                },
+                "structured_output": json.loads(NO_ISSUES),
+            }
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(payload), stderr="")
+
+    monkeypatch.setattr(cli, "run_gh", lambda *_, **__: pytest.fail("must not call gh"))
+    monkeypatch.setattr(cli.subprocess, "run", _git_passes(fake_claude))
+    ladder_file = tmp_path / "xdg-config" / "review-workflow" / "config.toml"
+    ladder_file.parent.mkdir(parents=True)
+    ladder_file.write_text('[models]\npreferred = ["claude:test-model:high"]\n')
+
+    packet_dir = tmp_path / "packet"
+    result = CliRunner().invoke(
+        cli.main,
+        [
+            "scripted",
+            "local-review",
+            "--repo",
+            "supertest-ai/supertest",
+            "--head",
+            head,
+            "--base",
+            base,
+            "--output-dir",
+            str(packet_dir),
+            "--driver",
+            "claude",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    usage_file = json.loads((packet_dir / "usage.json").read_text())
+    review_run = json.loads((packet_dir / "review-run.json").read_text())
+    local_summary_json = json.loads((packet_dir / "local-summary.json").read_text())
+    assert review_run["usage"] == usage_file
+    assert "usage" not in local_summary_json["review_run"]
+    assert "triage" in usage_file
+    assert "tests" in usage_file
+    assert usage_file["triage"]["tokens"] == {"input": 300, "output": 40, "cache_read": 100}
+    assert usage_file["triage"]["cost_usd"] == pytest.approx(0.005)
+    assert usage_file["tests"]["tokens"] == {"input": 1000, "output": 90, "cache_read": 500}
+    assert usage_file["tests"]["cost_usd"] == pytest.approx(0.02)

@@ -395,6 +395,7 @@ def _clear_generated_packet_paths(output_dir: Path, prompts_dir: Path, results_d
         "review-run.json",
         "review-context.json",
         "review-decision.json",
+        "usage.json",
     ):
         path = output_dir / filename
         if path.exists():

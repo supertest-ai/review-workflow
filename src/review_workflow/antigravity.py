@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import pwd
 import shutil
@@ -71,6 +72,10 @@ class AntigravityRunOutput:
     error: str | None
     response: str | None
     denied_actions: tuple[str, ...] = ()
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    cache_read_tokens: int | None = None
+    cost_usd: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -666,6 +671,18 @@ def parse_stream_output(stdout: str) -> AntigravityRunOutput:
     response_str = response if isinstance(response, str) and response else None
     structured = result_payload.get("structured_output") if status_str == "SUCCESS" else None
     denied_actions = _parse_denied_actions(result_payload.get("denied_actions"))
+    raw_usage = result_payload.get("usage")
+    usage = raw_usage if isinstance(raw_usage, dict) else {}
+    input_tokens = _optional_int(usage.get("input_tokens"))
+    output_tokens = _optional_int(usage.get("output_tokens"))
+    cache_read_tokens = _optional_int(usage.get("cache_read_tokens"))
+    if cache_read_tokens is None:
+        cache_read_tokens = _optional_int(usage.get("cache_read_input_tokens"))
+    cost_usd = _optional_float(result_payload.get("total_cost_usd"))
+    if cost_usd is None:
+        cost_usd = _optional_float(result_payload.get("cost_usd"))
+    if cost_usd is None:
+        cost_usd = _optional_float(usage.get("cost_usd"))
     return AntigravityRunOutput(
         model=model,
         structured_output=structured,
@@ -673,7 +690,24 @@ def parse_stream_output(stdout: str) -> AntigravityRunOutput:
         error=error_str,
         response=response_str,
         denied_actions=denied_actions,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        cache_read_tokens=cache_read_tokens,
+        cost_usd=cost_usd,
     )
+
+
+def _optional_int(value: object) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return None
+
+
+def _optional_float(value: object) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        parsed = float(value)
+        return parsed if math.isfinite(parsed) else None
+    return None
 
 
 def _current_user() -> str:

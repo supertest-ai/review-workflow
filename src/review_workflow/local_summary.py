@@ -80,7 +80,16 @@ def write_summary(
         saved_summary=saved_summary,
     )
     if json_output is not None:
-        json_output.write_text(summary.model_dump_json(indent=2, exclude_unset=True))
+        # local-summary.json travels in Moon's cache and enters the packet
+        # digest; omit spend telemetry so cache hits record no spend and
+        # re-finalizing a restored packet keeps its digest unchanged.
+        json_output.write_text(
+            summary.model_dump_json(
+                indent=2,
+                exclude_unset=True,
+                exclude={"review_run": {"usage"}},
+            )
+        )
     if markdown_output is not None:
         markdown_output.write_text(summary.markdown)
     return summary

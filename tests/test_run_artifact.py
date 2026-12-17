@@ -532,9 +532,133 @@ def test_the_run_report_counts_what_a_converging_pass_carried_in(
 
     if trigger is None:
         ledger_path = run_artifact.ledger_artifact_path(artifact, ledger_root)
-        payload = json.loads(ledger_path.read_text())
-        payload["convergence"].pop("escalation_trigger", None)
-        ledger_path.write_text(json.dumps(payload))
-        found = run_artifact.latest_artifact_for_target(branch="demo", ledger_root=ledger_root)
-        assert found is not None
-        assert found.run_id == artifact.run_id
+        base_payload = json.loads(ledger_path.read_text())
+        for prior_version in (5, 6):
+            payload = json.loads(json.dumps(base_payload))
+            payload["schema_version"] = prior_version
+            payload.pop("usage", None)
+            if prior_version == 5:
+                payload["convergence"].pop("escalation_trigger", None)
+            ledger_path.write_text(json.dumps(payload))
+            found = run_artifact.latest_artifact_for_target(branch="demo", ledger_root=ledger_root)
+            assert found is not None
+            assert found.run_id == artifact.run_id
+
+
+def test_usage_rides_into_review_run_without_changing_run_id(
+    tmp_path: Path,
+) -> None:
+    ledger = tmp_path / "runs"
+    fresh_packet = tmp_path / "fresh"
+    cached_packet = tmp_path / "cached"
+    fresh_packet.mkdir()
+    cached_packet.mkdir()
+
+    run_artifact.record_usage(
+        fresh_packet,
+        {
+            "triage": run_artifact.CallUsage(
+                driver="claude",
+                model="claude-sonnet",
+                effort="low",
+                tokens=run_artifact.TokenUsage(input=100, output=40, cache_read=250),
+                cost_usd=0.0125,
+                duration_s=1.25,
+                quota_block=False,
+            ),
+            "tests": run_artifact.CallUsage(
+                driver="claude",
+                model="claude-opus",
+                effort="high",
+                tokens=run_artifact.TokenUsage(input=500, output=120, cache_read=None),
+                cost_usd=0.045,
+                duration_s=4.5,
+                quota_block=False,
+            ),
+            "security": run_artifact.CallUsage(
+                driver="claude",
+                model="claude-opus",
+                effort="high",
+                tokens=run_artifact.TokenUsage(input=None, output=None, cache_read=None),
+                cost_usd=None,
+                duration_s=0.0,
+                quota_block=True,
+            ),
+        },
+    )
+
+    summary = _branch_report()
+    fresh_run = run_artifact.write_review_run(
+        packet_dir=fresh_packet,
+        summary=summary,
+        publication_level=run_artifact.LOCAL_PUBLICATION_LEVEL,
+        ledger_root=ledger,
+    )
+    cached_run = run_artifact.write_review_run(
+        packet_dir=cached_packet,
+        summary=summary,
+        publication_level=run_artifact.LOCAL_PUBLICATION_LEVEL,
+        ledger_root=tmp_path / "cached-runs",
+    )
+
+    assert fresh_run.run_id == cached_run.run_id
+    assert set(fresh_run.usage) == {"triage", "tests", "security"}
+    assert cached_run.usage == {}
+
+    fresh_json = json.loads((fresh_packet / run_artifact.PACKET_ARTIFACT_NAME).read_text())
+    cached_json = json.loads((cached_packet / run_artifact.PACKET_ARTIFACT_NAME).read_text())
+    assert "usage" in fresh_json
+    assert "usage" not in cached_json
+
+
+def test_refinalize_with_saved_summary_from_cache_records_no_spend_and_preserves_ledger_usage(
+    tmp_path: Path,
+) -> None:
+    shared_ledger = tmp_path / "shared-runs"
+    fresh_packet = tmp_path / "fresh"
+    fresh_packet.mkdir()
+    run_artifact.record_usage(
+        fresh_packet,
+        {
+            "tests": run_artifact.CallUsage(
+                driver="antigravity",
+                model="gemini-4-neon",
+                effort="high",
+                tokens=run_artifact.TokenUsage(input=900, output=100, cache_read=0),
+                cost_usd=None,
+                duration_s=2.5,
+                quota_block=False,
+            )
+        },
+    )
+    summary = _branch_report()
+    fresh_run = run_artifact.write_review_run(
+        packet_dir=fresh_packet,
+        summary=summary,
+        publication_level=run_artifact.LOCAL_PUBLICATION_LEVEL,
+        ledger_root=shared_ledger,
+    )
+    saved = summary.model_copy(update={"review_run": fresh_run})
+
+    # A cache hit restores local-summary.json (carrying saved.review_run) without usage.json.
+    restored_packet = tmp_path / "restored"
+    restored_packet.mkdir()
+    restored_run = run_artifact.write_review_run(
+        packet_dir=restored_packet,
+        summary=summary,
+        publication_level=run_artifact.GITHUB_PR_PUBLICATION_LEVEL,
+        published_to_github=True,
+        ledger_root=shared_ledger,
+        saved_summary=saved,
+    )
+
+    assert restored_run.run_id == fresh_run.run_id
+    assert restored_run.usage == {}
+    assert "usage" not in json.loads(
+        (restored_packet / run_artifact.PACKET_ARTIFACT_NAME).read_text()
+    )
+    ledger_json = json.loads(
+        run_artifact.ledger_artifact_path(restored_run, shared_ledger).read_text()
+    )
+    assert ledger_json["published_to_github"] is True
+    assert set(ledger_json["usage"]) == {"tests"}
