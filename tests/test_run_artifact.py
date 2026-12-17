@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 import pytest
-from conftest import recorded_finding, review_decision, validation_report
+from conftest import LEDGER_ROOT_FOR, recorded_finding, review_decision, validation_report
 from pytest_git_guard import GitSandboxFactory
 from review_workflow import run_artifact
 from review_workflow.local_packet import PriorFinding, PriorReviewContext, RejectedPrior
@@ -79,7 +79,7 @@ def test_ledger_artifact_path_sanitizes_pr_head_and_run_id(tmp_path: Path) -> No
         artifact, packet_dir=tmp_path / "packet", ledger_root=ledger
     )
 
-    path = Path(str(written.ledger_artifact_path))
+    path = run_artifact.ledger_artifact_path(written, ledger)
     assert path.resolve().is_relative_to(ledger.resolve())
     assert json.loads(path.read_text())["run_id"] == artifact.run_id
     selected = run_artifact.latest_artifact_for_target(branch="branch/id", ledger_root=ledger)
@@ -118,11 +118,10 @@ def test_latest_artifact_lookup_selects_newest_valid_candidate(tmp_path) -> None
             completed_at=completed_at,
             run_id=run_id,
         )
-    malformed_path = run_artifact.ledger_artifact_path(
-        pr_number=1673,
-        reviewed_oid="abc123",
-        run_id="malformed",
-        ledger_root=ledger_root,
+    malformed_path = (
+        run_artifact.reviewed_oid_dir(1673, "abc123", ledger_root)
+        / "malformed"
+        / run_artifact.PACKET_ARTIFACT_NAME
     )
     malformed_path.parent.mkdir(parents=True)
     malformed_path.write_text("{")
@@ -378,16 +377,44 @@ def _recorded_run(ledger_root: Path, head_sha: str) -> run_artifact.ReviewRun:
     )
 
 
+def test_a_run_recorded_in_one_worktree_is_the_baseline_in_another(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    repo = GitSandboxFactory(tmp_path / "git-sandboxes").create("shared-ledger")
+    repo.write("README.md", "base\n")
+    repo.commit("base")
+    other_worktree = tmp_path / "other-worktree"
+    repo.run("worktree", "add", "-b", "other", str(other_worktree))
+
+    recorded = _recorded_run(LEDGER_ROOT_FOR(other_worktree), "head1")
+    found = run_artifact.latest_artifact_for_target(
+        branch="demo", ledger_root=LEDGER_ROOT_FOR(repo.path)
+    )
+
+    assert found is not None
+    assert found.run_id == recorded.run_id
+
+
+def test_a_github_actions_job_keeps_its_ledger_in_the_runner_temp_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path / "runner-temp"))
+
+    assert LEDGER_ROOT_FOR(tmp_path / "checkout").is_relative_to(tmp_path / "runner-temp")
+
+
 def test_a_disposition_recorded_after_a_run_reaches_the_next_lookup(tmp_path: Path) -> None:
     """A finding is answered after its run finished, so the record cannot ride
     in the run itself. The next round reads the head through the ledger
-    lookups, which is where the answer has to surface."""
+    lookups, so the answer has to surface there."""
 
     ledger_root = tmp_path / "runs"
     recorded = _recorded_run(ledger_root, "head1")
 
     run_artifact.record_disposition(
-        ledger_artifact_path=Path(str(recorded.ledger_artifact_path)),
+        ledger_artifact_path=run_artifact.ledger_artifact_path(recorded, ledger_root),
         finding_id=_FINDING.id,
         reason="editing it selects the frontend production deploy lanes",
         finding=_FINDING,
@@ -402,7 +429,7 @@ def test_a_disposition_recorded_after_a_run_reaches_the_next_lookup(tmp_path: Pa
 def test_answering_the_same_finding_twice_keeps_the_later_reason(tmp_path: Path) -> None:
     ledger_root = tmp_path / "runs"
     recorded = _recorded_run(ledger_root, "head1")
-    ledger_artifact_path = Path(str(recorded.ledger_artifact_path))
+    ledger_artifact_path = run_artifact.ledger_artifact_path(recorded, ledger_root)
 
     for reason in ("first reason", "second reason"):
         run_artifact.record_disposition(
@@ -422,7 +449,7 @@ def test_the_run_report_carries_why_a_pass_could_not_converge(tmp_path: Path) ->
     packet_dir = tmp_path / "run"
     packet_dir.mkdir()
     decision = review_decision("first")
-    decision.no_baseline_reason = "anchor_orphaned"
+    decision.baseline_miss_cause = "anchor_orphaned"
     decision.rejected_prior = RejectedPrior(
         run_id="run1",
         head_sha="old123",
@@ -440,7 +467,7 @@ def test_the_run_report_carries_why_a_pass_could_not_converge(tmp_path: Path) ->
 
     convergence = artifact.convergence
     assert convergence is not None
-    assert convergence.no_baseline_reason == "anchor_orphaned"
+    assert convergence.baseline_miss_cause == "anchor_orphaned"
     assert convergence.rejected_prior == decision.rejected_prior
 
 
@@ -492,4 +519,4 @@ def test_the_run_report_counts_what_a_converging_pass_carried_in(tmp_path: Path)
     assert convergence.prior_head_sha == "old123"
     assert convergence.carried_finding_count == 2
     assert convergence.carried_declined_count == 1
-    assert convergence.no_baseline_reason is None
+    assert convergence.baseline_miss_cause is None

@@ -64,7 +64,7 @@ def render(summary: ValidationReport, artifact: ReviewRun) -> str:
         [
             "",
             "<sub>Compact local review record. Full local artifacts remain in the packet "
-            "directory and ignored `.reviews/review-workflow/runs/` ledger.</sub>",
+            "directory and in the clone's `review-workflow/runs/` ledger.</sub>",
         ]
     )
     return "\n".join(lines).rstrip() + "\n"
@@ -74,7 +74,7 @@ def artifact_hash_for_record(artifact: ReviewRun) -> str:
     hash_payload = artifact.model_dump(
         mode="json",
         exclude_unset=True,
-        exclude={"packet_artifact_path", "ledger_artifact_path"},
+        exclude={"packet_artifact_path"},
     )
     payload = json.dumps(hash_payload, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(payload.encode()).hexdigest()

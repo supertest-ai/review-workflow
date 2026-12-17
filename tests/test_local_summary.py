@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 from conftest import (
@@ -17,10 +17,13 @@ from conftest import (
     validation_report,
     write_manifest,
 )
-from review_workflow import classify, local_summary
+from review_workflow import classify, local_summary, run_artifact
 from review_workflow.follow_up import FollowUpAnswer, FollowUpDecision
 from review_workflow.local_summary import LocalSummary
 from review_workflow.local_validate import ResolvedDismissal
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def test_summarize_specialist_packet_reports_findings(tmp_path) -> None:
@@ -439,6 +442,7 @@ def test_write_summary_outputs_json_markdown_and_run_artifact(monkeypatch, tmp_p
     markdown_output = packet_dir / "local-summary.md"
 
     summary = local_summary.write_summary(
+        ledger_root=tmp_path / "runs",
         packet_dir=packet_dir,
         json_output=json_output,
         markdown_output=markdown_output,
@@ -462,7 +466,9 @@ def test_write_summary_outputs_json_markdown_and_run_artifact(monkeypatch, tmp_p
     assert review_run["pr_number"] == 1648
     assert review_run["head_sha"] == "abc123"
     assert review_run["counts"]["finding_count"] == 0
-    ledger_path = tmp_path / review_run["ledger_artifact_path"]
+    ledger_path = run_artifact.ledger_artifact_path(
+        run_artifact.ReviewRun.model_validate(review_run), tmp_path / "runs"
+    )
     assert ledger_path.exists()
     assert json.loads(ledger_path.read_text())["run_id"] == review_run["run_id"]
 
@@ -503,7 +509,7 @@ def test_write_summary_run_artifact_records_specialist_metrics(monkeypatch, tmp_
     )
     (results_dir / "security.json").write_text(NO_ISSUES)
 
-    summary = local_summary.write_summary(packet_dir=packet_dir)
+    summary = local_summary.write_summary(ledger_root=tmp_path / "runs", packet_dir=packet_dir)
 
     review_run = summary.review_run
 
@@ -539,6 +545,7 @@ def test_write_summary_run_artifact_records_dismissed_findings(monkeypatch, tmp_
     )
 
     summary = local_summary.write_summary(
+        ledger_root=tmp_path / "runs",
         packet_dir=packet_dir,
         dismissals=(ResolvedDismissal(id="tests:a.py:1:1", rationale="operator judgment says no"),),
     )
@@ -568,10 +575,12 @@ def test_post_summary_comments_on_pr(monkeypatch, tmp_path) -> None:
 
     monkeypatch.setattr(local_summary.github_pr.contract, "run_gh", fake_run_gh)
 
-    local_run = local_summary.write_summary(packet_dir=packet_dir).review_run
+    local_run = local_summary.write_summary(
+        ledger_root=tmp_path / "runs", packet_dir=packet_dir
+    ).review_run
     assert local_run is not None
     local_run_id = local_run.run_id
-    summary = local_summary.post_summary(packet_dir)
+    summary = local_summary.post_summary(packet_dir, ledger_root=tmp_path / "runs")
 
     assert summary.verdict == "approve"
     pr_comment_calls = [c for c in calls if len(c) >= 2 and c[0] == "pr" and c[1] == "comment"]
@@ -626,8 +635,8 @@ def test_post_summary_submits_request_changes_on_changes_requested(monkeypatch, 
         return ""
 
     monkeypatch.setattr(local_summary.github_pr.contract, "run_gh", fake_run_gh)
-    local_summary.write_summary(packet_dir=packet_dir)
-    summary = local_summary.post_summary(packet_dir)
+    local_summary.write_summary(ledger_root=tmp_path / "runs", packet_dir=packet_dir)
+    summary = local_summary.post_summary(packet_dir, ledger_root=tmp_path / "runs")
 
     assert summary.verdict == "changes-requested"
     assert summary.blocking_count == 1
@@ -690,8 +699,8 @@ def test_post_summary_follow_up_comment_verdict_matches_formal_review(
         return ""
 
     monkeypatch.setattr(local_summary.github_pr.contract, "run_gh", fake_run_gh)
-    local_summary.write_summary(packet_dir=packet_dir)
-    summary = local_summary.post_summary(packet_dir)
+    local_summary.write_summary(ledger_root=tmp_path / "runs", packet_dir=packet_dir)
+    summary = local_summary.post_summary(packet_dir, ledger_root=tmp_path / "runs")
 
     assert summary.verdict == "changes-requested"
 
@@ -753,8 +762,8 @@ def test_post_summary_follow_up_comment_approves_when_all_threads_resolved(
         return ""
 
     monkeypatch.setattr(local_summary.github_pr.contract, "run_gh", fake_run_gh)
-    local_summary.write_summary(packet_dir=packet_dir)
-    summary = local_summary.post_summary(packet_dir)
+    local_summary.write_summary(ledger_root=tmp_path / "runs", packet_dir=packet_dir)
+    summary = local_summary.post_summary(packet_dir, ledger_root=tmp_path / "runs")
 
     assert summary.verdict == "approve"
     comment_calls = [c for c in calls if len(c) >= 2 and c[:2] == ["pr", "comment"]]
@@ -801,8 +810,8 @@ def test_post_summary_follow_up_comment_lists_needs_full_review_threads(
         return ""
 
     monkeypatch.setattr(local_summary.github_pr.contract, "run_gh", fake_run_gh)
-    local_summary.write_summary(packet_dir=packet_dir)
-    summary = local_summary.post_summary(packet_dir)
+    local_summary.write_summary(ledger_root=tmp_path / "runs", packet_dir=packet_dir)
+    summary = local_summary.post_summary(packet_dir, ledger_root=tmp_path / "runs")
 
     assert summary.verdict == "changes-requested"
     comment_calls = [c for c in calls if len(c) >= 2 and c[:2] == ["pr", "comment"]]
@@ -817,7 +826,7 @@ def test_post_summary_persists_ledger_before_verdict_finalize(monkeypatch, tmp_p
     packet_dir = tmp_path / "packet"
     packet_dir.mkdir()
     write_manifest(packet_manifest(packet_dir, kind="none", mode="no_review"))
-    local_summary.write_summary(packet_dir=packet_dir)
+    local_summary.write_summary(ledger_root=tmp_path / "runs", packet_dir=packet_dir)
     observed = []
 
     def github(args: list[str], **_: object) -> str:
@@ -825,7 +834,10 @@ def test_post_summary_persists_ledger_before_verdict_finalize(monkeypatch, tmp_p
             return "[[]]"
         if any("statuses/abc123" in arg for arg in args):
             artifact = json.loads((packet_dir / "review-run.json").read_text())
-            ledger = json.loads(Path(artifact["ledger_artifact_path"]).read_text())
+            ledger_path = run_artifact.ledger_artifact_path(
+                run_artifact.ReviewRun.model_validate(artifact), tmp_path / "runs"
+            )
+            ledger = json.loads(ledger_path.read_text())
             observed.append((artifact["published_to_github"], ledger["published_to_github"]))
             raise subprocess.CalledProcessError(1, args, stderr="temporary GitHub failure")
         return ""
@@ -833,7 +845,7 @@ def test_post_summary_persists_ledger_before_verdict_finalize(monkeypatch, tmp_p
     monkeypatch.setattr(local_summary.github_pr.contract, "run_gh", github)
 
     with pytest.raises(subprocess.CalledProcessError):
-        local_summary.post_summary(packet_dir)
+        local_summary.post_summary(packet_dir, ledger_root=tmp_path / "runs")
     assert observed == [(True, True)]
 
 
@@ -861,8 +873,10 @@ def test_post_summary_pr_number_override_accepts_branch_only_packet(monkeypatch,
 
     monkeypatch.setattr(local_summary.github_pr.contract, "run_gh", fake_run_gh)
 
-    local_summary.write_summary(packet_dir=packet_dir)
-    summary = local_summary.post_summary(packet_dir, pr_number=4242, repo="example/repo")
+    local_summary.write_summary(ledger_root=tmp_path / "runs", packet_dir=packet_dir)
+    summary = local_summary.post_summary(
+        packet_dir, ledger_root=tmp_path / "runs", pr_number=4242, repo="example/repo"
+    )
 
     assert summary.pr_number == 4242
     assert summary.repo == "example/repo"
@@ -910,7 +924,7 @@ def test_post_summary_posts_local_findings_inline(monkeypatch, tmp_path) -> None
 
     monkeypatch.setattr(local_summary.github_pr.contract, "run_gh", fake_run_gh)
 
-    summary = local_summary.post_summary(packet_dir)
+    summary = local_summary.post_summary(packet_dir, ledger_root=tmp_path / "runs")
 
     assert summary.verdict == "changes-requested"
     inline_reviews = [
@@ -960,6 +974,7 @@ def test_post_summary_renders_dismissed_findings_without_inline_comments(
     monkeypatch.setattr(local_summary.github_pr.contract, "run_gh", fake_run_gh)
 
     local_summary.write_summary(
+        ledger_root=tmp_path / "runs",
         packet_dir=packet_dir,
         dismissals=(
             ResolvedDismissal(
@@ -968,7 +983,7 @@ def test_post_summary_renders_dismissed_findings_without_inline_comments(
             ),
         ),
     )
-    summary = local_summary.post_summary(packet_dir)
+    summary = local_summary.post_summary(packet_dir, ledger_root=tmp_path / "runs")
 
     assert summary.verdict == "approve"
     inline_calls = [
@@ -1027,14 +1042,18 @@ def test_post_summary_never_reuses_approval_over_incomplete_evidence(
     monkeypatch.setattr(local_summary.github_pr.contract, "run_gh", fake_run_gh)
 
     local_summary.write_summary(
-        packet_dir=packet_dir, json_output=packet_dir / "local-summary.json"
+        ledger_root=tmp_path / "runs",
+        packet_dir=packet_dir,
+        json_output=packet_dir / "local-summary.json",
     )
     if result is None:
         shutil.rmtree(results_dir)
     else:
         (results_dir / "coherence.json").write_text(result)
 
-    summary = local_summary.post_summary(packet_dir, from_cache=True, cache_hash="e173ccc7")
+    summary = local_summary.post_summary(
+        packet_dir, ledger_root=tmp_path / "runs", from_cache=True, cache_hash="e173ccc7"
+    )
 
     assert summary.verdict is None
     assert summary.valid is False
@@ -1087,10 +1106,13 @@ def test_post_summary_applies_dismissals_to_a_packet_that_kept_its_results(
     monkeypatch.setattr(local_summary.github_pr.contract, "run_gh", fake_run_gh)
 
     local_summary.write_summary(
-        packet_dir=packet_dir, json_output=packet_dir / "local-summary.json"
+        ledger_root=tmp_path / "runs",
+        packet_dir=packet_dir,
+        json_output=packet_dir / "local-summary.json",
     )
     summary = local_summary.post_summary(
         packet_dir,
+        ledger_root=tmp_path / "runs",
         dismissals=(
             ResolvedDismissal(
                 id="tests:packages/review-workflow/tests/test_cli.py:42:1",

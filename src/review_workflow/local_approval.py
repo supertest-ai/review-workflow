@@ -1,28 +1,16 @@
-"""Secure cross-worktree ledger approval checks for local reviews."""
+"""Approval checks against the clone's local review ledger."""
 
 from __future__ import annotations
 
-import subprocess
 from dataclasses import dataclass
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path  # noqa: TC003 — autodoc resolves _MatchedRun's annotations at runtime
 
 from pydantic import BaseModel, ValidationError
 
 from review_workflow import run_artifact
-from review_workflow.git_environment import clean_git_env
 
 APPROVED_STATUSES = frozenset({"complete", "no_review"})
-
-
-@dataclass(frozen=True)
-class WorktreeInfo:
-    """One worktree entry parsed from :code:`git worktree list --porcelain`."""
-
-    path: Path
-    is_bare: bool
-    is_detached: bool
-    is_prunable: bool
 
 
 class ApprovalCheckResult(BaseModel):
@@ -57,36 +45,23 @@ def check_local_approval(
     head_sha: str | None = None,
     pr_number: int | None = None,
 ) -> ApprovalCheckResult:
-    """Search eligible worktree ledgers for a valid untracked approving review run.
+    """Search the review ledger of *repo_root*'s clone for a valid approving run.
 
-    Rejects tracked, committed, or symlinked ledger files and skips detached
-    external checkouts so a committed file or test artifact from another PR can
-    never spoof approval.
+    Rejects a symlinked ledger file, so a link into other content cannot spoof
+    an approval.
     """
 
     oids = tuple(dict.fromkeys(oid for oid in (tree_sha, head_sha) if oid))
     if not oids:
         raise ValueError("At least one of tree_sha or head_sha is required.")
 
-    current_wt = repo_root.resolve()
-
-    matched: list[_MatchedRun] = []
-    rejected_untrusted = 0
-    for wt in _list_worktrees(repo_root):
-        if wt.is_bare or wt.is_prunable or not wt.path.is_dir():
-            continue
-        wt_resolved = wt.path.resolve()
-        if wt.is_detached and wt_resolved != current_wt:
-            continue
-        wt_matches, wt_rejected = _scan_worktree_ledger(
-            wt_resolved,
-            oids=oids,
-            base_sha=base_sha,
-            tree_sha=tree_sha,
-            head_sha=head_sha,
-        )
-        matched.extend(wt_matches)
-        rejected_untrusted += wt_rejected
+    matched, rejected_untrusted = _scan_ledger(
+        run_artifact.ledger_root_for(repo_root),
+        oids=oids,
+        base_sha=base_sha,
+        tree_sha=tree_sha,
+        head_sha=head_sha,
+    )
 
     matched.sort(key=lambda item: (item.completed_at, item.run.run_id), reverse=True)
     if matched:
@@ -131,7 +106,7 @@ def check_local_approval(
     target_label = (tree_sha or head_sha or "")[:12]
     pr_hint = f" --pr {pr_number}" if pr_number is not None else ""
     extra = (
-        f" (ignored {rejected_untrusted} tracked, committed, or symlinked ledger candidate(s))"
+        f" (ignored {rejected_untrusted} symlinked ledger candidate(s))"
         if rejected_untrusted
         else ""
     )
@@ -148,20 +123,17 @@ def check_local_approval(
     )
 
 
-def _scan_worktree_ledger(
-    worktree: Path,
+def _scan_ledger(
+    ledger_root: Path,
     *,
     oids: tuple[str, ...],
     base_sha: str,
     tree_sha: str | None,
     head_sha: str | None,
 ) -> tuple[list[_MatchedRun], int]:
-    ledger_root = worktree / run_artifact.DEFAULT_LEDGER_ROOT
-    if not _has_no_symlink_ancestors(worktree, ledger_root) or not ledger_root.is_dir():
+    if ledger_root.is_symlink() or not ledger_root.is_dir():
         return [], 1 if ledger_root.exists() or ledger_root.is_symlink() else 0
     resolved_ledger = ledger_root.resolve(strict=True)
-    if not resolved_ledger.is_relative_to(worktree):
-        return [], 1
 
     seen_paths: set[Path] = set()
     matches: list[_MatchedRun] = []
@@ -172,11 +144,7 @@ def _scan_worktree_ledger(
             if candidate in seen_paths:
                 continue
             seen_paths.add(candidate)
-            if not _is_safe_ledger_file(worktree, resolved_ledger, candidate):
-                rejected_untrusted += 1
-                continue
-            rel_posix = candidate.relative_to(worktree).as_posix()
-            if not _is_untracked_and_uncommitted(worktree, rel_posix):
+            if not _is_safe_ledger_file(ledger_root, resolved_ledger, candidate):
                 rejected_untrusted += 1
                 continue
             matched = _parse_matching_run(
@@ -253,86 +221,14 @@ def _has_no_symlink_ancestors(stop_root: Path, path: Path) -> bool:
         current = parent
 
 
-def _is_safe_ledger_file(worktree: Path, resolved_ledger: Path, candidate: Path) -> bool:
-    if not _has_no_symlink_ancestors(worktree, candidate):
+def _is_safe_ledger_file(ledger_root: Path, resolved_ledger: Path, candidate: Path) -> bool:
+    if not _has_no_symlink_ancestors(ledger_root, candidate):
         return False
     try:
         resolved = candidate.resolve(strict=True)
     except OSError:
         return False
     return resolved.is_file() and resolved.is_relative_to(resolved_ledger)
-
-
-def _is_untracked_and_uncommitted(worktree: Path, rel_posix: str) -> bool:
-    """Return True only when git confirms *rel_posix* is neither indexed nor in HEAD."""
-
-    ls_files = subprocess.run(
-        ["git", "-C", str(worktree), "ls-files", "--error-unmatch", "--", rel_posix],
-        capture_output=True,
-        text=True,
-        check=False,
-        env=clean_git_env(),
-    )
-    # Exit 1 means git ran cleanly and found no tracked index entry.
-    # Exit 0 means tracked; any other exit (e.g. 128) fails closed.
-    if ls_files.returncode != 1:
-        return False
-
-    in_head = subprocess.run(
-        ["git", "-C", str(worktree), "cat-file", "-e", f"HEAD:{rel_posix}"],
-        capture_output=True,
-        text=True,
-        check=False,
-        env=clean_git_env(),
-    )
-    return in_head.returncode != 0
-
-
-def _list_worktrees(repo_root: Path) -> list[WorktreeInfo]:
-    completed = subprocess.run(
-        ["git", "-C", str(repo_root), "worktree", "list", "--porcelain"],
-        capture_output=True,
-        text=True,
-        check=True,
-        env=clean_git_env(),
-    )
-    worktrees: list[WorktreeInfo] = []
-    current_path: Path | None = None
-    is_bare = False
-    is_detached = False
-    is_prunable = False
-
-    def flush() -> None:
-        nonlocal current_path, is_bare, is_detached, is_prunable
-        if current_path is not None:
-            worktrees.append(
-                WorktreeInfo(
-                    path=current_path,
-                    is_bare=is_bare,
-                    is_detached=is_detached,
-                    is_prunable=is_prunable,
-                )
-            )
-        current_path = None
-        is_bare = False
-        is_detached = False
-        is_prunable = False
-
-    for line in completed.stdout.splitlines():
-        if not line.strip():
-            flush()
-            continue
-        if line.startswith("worktree "):
-            flush()
-            current_path = Path(line.removeprefix("worktree "))
-        elif line == "bare":
-            is_bare = True
-        elif line == "detached":
-            is_detached = True
-        elif line == "prunable" or line.startswith("prunable "):
-            is_prunable = True
-    flush()
-    return worktrees
 
 
 def _parse_timestamp(value: str) -> datetime | None:

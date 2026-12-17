@@ -341,7 +341,7 @@ def test_branch_mode_local_run_converges_then_posts_and_passes_check_approval(
     uncommitted = CliRunner().invoke(cli.main, ["local", "post", "--pr", "99"])
     assert uncommitted.exit_code != 0
 
-    # Commit the approved staged tree once without adding untracked .review/ or .reviews/.
+    # Commit the approved staged tree once without adding the untracked .review/.
     repo.run("commit", "-m", "feat: validate value")
     committed_head = repo.run("rev-parse", "HEAD").stdout.strip()
 

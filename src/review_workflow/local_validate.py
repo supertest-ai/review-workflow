@@ -98,7 +98,7 @@ class ValidationReport(_PacketIdentity, _Outcome):
     review_run: ReviewRun | None = None
 
 
-def snapshot_declines(packet_dir: Path) -> ValidationReport | None:
+def snapshot_declines(packet_dir: Path, *, ledger_root: Path) -> ValidationReport | None:
     """Capture decline evidence so a restored packet can reproduce the verdict."""
     manifest_path = packet_dir / "manifest.json"
     try:
@@ -115,7 +115,7 @@ def snapshot_declines(packet_dir: Path) -> ValidationReport | None:
     snapshot_invalid = manifest.decline_snapshot_invalid
     target = manifest.target_id or manifest.pr_number
     if target is not None and manifest.review_tree_sha:
-        reviewed_dir = run_artifact.reviewed_oid_dir(target, manifest.review_tree_sha)
+        reviewed_dir = run_artifact.reviewed_oid_dir(target, manifest.review_tree_sha, ledger_root)
         try:
             if (reviewed_dir / run_artifact.DISPOSITIONS_NAME).exists():
                 same_tree = declined_prior_findings(run_artifact.load_dispositions(reviewed_dir))

@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import pytest
-from conftest import recorded_finding
+from conftest import recorded_finding, review_decision
 from pytest_git_guard import GitSandboxFactory
 from review_workflow import classify, planning
 from review_workflow.classify import ReviewChangedFile, ReviewCommit
@@ -213,7 +213,7 @@ def test_amended_head_plans_a_delta_review_end_to_end(tmp_path: Path, monkeypatc
     :code:`no_review` when every message looks like formatting. Only the resolver
     marking this anchor as out of history — and the planner forwarding that —
     stops a behavioural delta being waved through on it, and asserting that
-    here is what makes a break in either one fail.
+    here makes a break in either one fail.
     """
     git_sandbox_factory = GitSandboxFactory(tmp_path / "git-sandboxes")
     from review_workflow import cli
@@ -336,9 +336,9 @@ def test_a_proved_head_anchor_on_a_failed_artifact_still_reviews(
 
     Proving the head was already reviewed says nothing about whether the review
     passed, so the findings still stand and the change still has to be read.
-    Declining the anchor sends it to a full review, which is what a reviewer
-    can act on: admitting it would run targeted specialists over an empty diff
-    and show them nothing at all.
+    Declining the anchor sends it to a full review, which a reviewer can act
+    on. Admitting it would run targeted specialists over an empty diff and show
+    them nothing at all.
     """
     from review_workflow import classify
 
@@ -461,7 +461,7 @@ def test_the_next_round_keeps_open_and_answered_findings(
 
 
 def _tree_prior(*, tree: str, branch_base: str, completed_at: str) -> LedgerEntry:
-    """A recorded pass that read a tree, which is what a local branch pass records."""
+    """A recorded pass that read a tree, as a local branch pass records one."""
 
     return LedgerEntry(
         run_id="approved-run",
@@ -579,9 +579,36 @@ def test_a_rebase_with_no_matching_patches_loses_its_baseline(
         head=rebased_head,
         tree=rebased_tree,
     )
+    # A prior read against a base this one does not descend from fails a
+    # different check, and the cause it records has to say which.
+    repo.run("switch", "-c", "abandoned-base", old_base)
+    repo.write("abandoned.txt", "abandoned\n")
+    abandoned_base = repo.commit("an abandoned base")
+    repo.run("switch", "rebased")
+    diverged_plan, diverged = _plan_against_tree_prior(
+        prior=_tree_prior(
+            tree=reviewed_tree,
+            branch_base=abandoned_base,
+            completed_at="2026-10-13T08:00:00+00:00",
+        ),
+        base=new_base,
+        head=rebased_head,
+        tree=rebased_tree,
+    )
+
+    from review_workflow import cli
 
     assert plan is None
-    assert declined
+    assert diverged_plan is None
+    # Each cause reaches the operator as its own reason.
+    prior = _tree_prior(
+        tree=reviewed_tree, branch_base=old_base, completed_at="2026-10-13T08:00:00+00:00"
+    )
+    reasons = [
+        cli._record_no_baseline(review_decision("first"), [causes[0]], prior).reason
+        for causes in (declined, diverged)
+    ]
+    assert reasons[0] != reasons[1]
 
 
 def test_an_unchanged_base_converges_on_the_tree_that_was_reviewed(

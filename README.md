@@ -11,7 +11,7 @@ Run directly from GitHub with `uvx`:
 uvx --from git+https://github.com/supertest-ai/review-workflow.git review-workflow --help
 ```
 
-Converge locally in branch mode (omit `--pr`, keep `.review/` and `.reviews/` gitignored),
+Converge locally in branch mode (omit `--pr`, keep `.review/` gitignored),
 then push and publish once (verifies `HEAD^{tree} == review_tree_sha` without re-reviewing):
 
 ```bash

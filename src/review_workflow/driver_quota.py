@@ -34,6 +34,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel
 
+from review_workflow.git_environment import clean_git_env
+
 # Environment variable that relocates the state directory. Set it to review
 # against a driver you have deliberately marked, or to isolate a test run.
 STATE_DIR_ENV = "REVIEW_DRIVER_QUOTA_DIR"
@@ -154,19 +156,27 @@ def state_dir(*, git_common_dir: Path | None = None) -> Path:
     override = os.environ.get(STATE_DIR_ENV)
     if override:
         return Path(override)
-    resolved = git_common_dir if git_common_dir is not None else _git_common_dir()
+    resolved = git_common_dir if git_common_dir is not None else _git_common_dir(Path.cwd())
     if resolved is None:
         return Path(tempfile.gettempdir()) / "review-workflow-driver-quota"
     return resolved / "review-driver-quota"
 
 
-def _git_common_dir() -> Path | None:
+def _git_common_dir(repo_root: Path) -> Path | None:
     try:
         completed = subprocess.run(
-            ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            [
+                "git",
+                "-C",
+                str(repo_root),
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-common-dir",
+            ],
             capture_output=True,
             text=True,
             check=False,
+            env=clean_git_env(),
         )
     except OSError:
         return None

@@ -120,7 +120,7 @@ class ReviewDecisionRecord(BaseModel):
     files: list[ChangedFileRecord]
     commits_since_review: list[CommitRecord]
     follow_up_plan: FollowUpPlan | None = None
-    no_baseline_reason: str | None = None
+    baseline_miss_cause: str | None = None
     rejected_prior: RejectedPrior | None = None
     prior_review_context: PriorReviewContext | None = None
     triage: TriageAudit | None = None

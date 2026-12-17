@@ -5,11 +5,11 @@ description: Converge code changes locally with standalone review-workflow befor
 
 # Local Review Loop
 
-Converge on a feature branch before pushing. Keep `.review/` and `.reviews/` gitignored and the working tree free of unstaged tracked edits.
+Converge on a feature branch before pushing. Keep `.review/` gitignored and the working tree free of unstaged tracked edits.
 
 ## Loop
 
-1. **Run branch-mode review** (omit `--pr`; writes `.review/run` and the untracked ledger in `.reviews/review-workflow/runs/`):
+1. **Run branch-mode review** (omit `--pr`; writes `.review/run` and the ledger in `review-workflow/runs/` under the clone's git directory):
    ```bash
    review-workflow local run
    ```

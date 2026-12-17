@@ -30,9 +30,9 @@ from review_workflow.local_packet import DEFAULT_PACKET_DIR
 from review_workflow.renderers import github_pr
 from review_workflow.report import Finding, SpecialistResult
 
-# What a packet with no verdict is called in human-facing output. The verdict
+# The label a packet with no verdict carries in human-facing output. The verdict
 # markers only ever parse ``approve``/``changes-requested``, so this label is
-# inert to every consumer that reads a review outcome back off a comment — a
+# inert to every consumer that reads a review outcome back off a comment. A
 # broken packet counts as neither an approval nor a review.
 INCOMPLETE_VERDICT_LABEL = "review-incomplete"
 
@@ -64,6 +64,7 @@ def write_summary(
     json_output: Path | None = None,
     markdown_output: Path | None = None,
     dismissals: tuple[local_validate.Dismissal, ...] = (),
+    ledger_root: Path,
 ) -> LocalSummary:
     summary = summarize_packet(packet_dir, dismissals=dismissals)
     saved_summary = None
@@ -75,6 +76,7 @@ def write_summary(
         packet_dir=packet_dir,
         summary=summary,
         publication_level="level_0_local",
+        ledger_root=ledger_root,
         saved_summary=saved_summary,
     )
     if json_output is not None:
@@ -87,7 +89,7 @@ def write_summary(
 def post_summary(
     packet_dir: Path = DEFAULT_PACKET_DIR,
     *,
-    ledger_root: Path = run_artifact.DEFAULT_LEDGER_ROOT,
+    ledger_root: Path,
     dismissals: tuple[local_validate.Dismissal, ...] | None = None,
     pr_number: int | None = None,
     repo: str | None = None,
@@ -124,7 +126,7 @@ def _post_summary(
     summary: LocalSummary,
     *,
     packet_dir: Path,
-    ledger_root: Path = run_artifact.DEFAULT_LEDGER_ROOT,
+    ledger_root: Path,
     from_cache: bool = False,
     cache_hash: str | None = None,
 ) -> LocalSummary:

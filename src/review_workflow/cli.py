@@ -583,7 +583,9 @@ def _apply_local_convergence_context(
 
     if decision.mode != "first":
         return decision, None
-    prior = run_artifact.latest_artifact_for_pr(pr_number=pr_number, exclude_head=head_sha)
+    prior = run_artifact.latest_artifact_for_pr(
+        pr_number=pr_number, ledger_root=_ledger_root(), exclude_head=head_sha
+    )
     no_baseline: list[str] = []
     plan = planning.plan_local_review_from_artifact(
         artifact=prior,
@@ -631,15 +633,27 @@ def _apply_local_convergence_context(
     return _record_no_baseline(decision, no_baseline, prior), None
 
 
-# Keyed by the planner's reason. ``no_prior_review`` is absent: it is reported
-# only when there is no prior at all, which returns before the lookup.
+# Keyed by ``baseline_miss_cause``. ``no_prior_review`` is absent: it is
+# reported only when there is no prior at all, which returns before the lookup.
 _NO_BASELINE_PROSE = {
     "prior_names_no_head": "the last recorded review names no reviewed head",
     "prior_reviewed_this_head": "the last recorded review at {head} already covered this head",
     "anchor_orphaned": ("the review at {head} could not be matched to this branch's history"),
-    "base_moved_past_anchor": (
-        "the base moved past the review at {head}, so diffing from it would review "
-        "what the base brought in"
+    "rebase_prior_base_unknown": (
+        "the review at {head} recorded no branch base, so the base's move past it "
+        "cannot be told apart from the branch's work"
+    ),
+    "rebase_base_not_descendant": (
+        "this branch's base does not descend from the base the review at {head} read"
+    ),
+    "rebase_compare_failed": (
+        "git could not compare this branch's patches with the review at {head}"
+    ),
+    "rebase_file_lists_disagree": (
+        "git listed different changed files than the patches of the review at {head} name"
+    ),
+    "rebase_every_patch_changed": (
+        "the base moved past the review at {head}, and every file's patch changed since"
     ),
     "anchor_is_head_unproven": (
         "the review at {head} could not be proved to carry this head's content"
@@ -660,7 +674,7 @@ def _record_no_baseline(
         # own reason, and no baseline would have altered it.
         return decision
     reason = reasons[0]
-    decision.no_baseline_reason = reason
+    decision.baseline_miss_cause = reason
     if prior is None:
         return decision
     decision.rejected_prior = local_packet.RejectedPrior(
@@ -693,6 +707,7 @@ def _write_branch_local_packet(
         else run_artifact.latest_artifact_for_target(
             exclude_tree=reviewed_tree,
             branch=branch,
+            ledger_root=_ledger_root(),
         )
     )
     no_baseline: list[str] = []
@@ -869,10 +884,7 @@ def _resolve_local_anchor(
             return classify.ReviewAnchor(
                 sha=candidate, in_history=False, established_by_replay=False
             )
-        rebased = _rebased_review(prior_base, candidate, base_sha, reviewed_oid)
-        if rebased is None:
-            on_no_baseline("base_moved_past_anchor")
-        return rebased
+        return _rebased_review(prior_base, candidate, base_sha, reviewed_oid, on_no_baseline)
 
     anchor = classify.resolve_review_anchor(
         candidate,
@@ -880,33 +892,45 @@ def _resolve_local_anchor(
         allow_orphaned_anchor=True,
     )
     if prior_base and prior_base != base_sha and (anchor is None or anchor.established_by_replay):
-        return _rebased_review(prior_base, candidate, base_sha, reviewed_oid)
+        return _rebased_review(prior_base, candidate, base_sha, reviewed_oid, on_no_baseline)
     if anchor is not None and anchor.established_by_replay:
         # Older commit-only packets need a unique old branch base even when
         # replay succeeds, because replay does not attest to the new blobs.
         old_bases = _git_output(["merge-base", "--all", candidate, base_sha]).splitlines()
         if len(old_bases) != 1:
             return None
-        return _rebased_review(old_bases[0], candidate, base_sha, reviewed_oid)
+        return _rebased_review(old_bases[0], candidate, base_sha, reviewed_oid, on_no_baseline)
     if anchor is not None and anchor.in_history and _is_orphaned_base(base_sha, anchor.sha):
         # Main merged into the branch: the reviewed head is still in history.
-        rebased = _rebased_review(prior_base, candidate, base_sha, reviewed_oid)
-        if rebased is None:
-            on_no_baseline("base_moved_past_anchor")
-        return rebased
+        return _rebased_review(prior_base, candidate, base_sha, reviewed_oid, on_no_baseline)
     return anchor
 
 
 def _rebased_review(
-    old_base: str, old_tree: str, base: str, tree: str
+    old_base: str,
+    old_tree: str,
+    base: str,
+    tree: str,
+    on_no_baseline: planning.NoBaselineReporter,
 ) -> planning.RebasedReview | None:
     if not old_base:
+        on_no_baseline("rebase_prior_base_unknown")
         return None
     changed: list[ReviewChangedFile] = []
     patches: list[str] = []
     unchanged: set[str] = set()
     try:
         follow_up.run_git(["merge-base", "--is-ancestor", old_base, base])
+    except subprocess.CalledProcessError as error:
+        # Exit 1 is git's answer "not an ancestor"; above 1 it could not answer.
+        on_no_baseline(
+            "rebase_base_not_descendant" if error.returncode == 1 else "rebase_compare_failed"
+        )
+        return None
+    except (OSError, RuntimeError):
+        on_no_baseline("rebase_compare_failed")
+        return None
+    try:
         old_paths, paths = [
             set(
                 follow_up.run_git(
@@ -928,6 +952,7 @@ def _rebased_review(
         old_status = {file.filename: file.status for file in old_files}
         status = {file.filename: file.status for file in files}
         if status.keys() != paths or old_status.keys() != old_paths:
+            on_no_baseline("rebase_file_lists_disagree")
             return None
         shared_paths = old_paths & paths
         old_blobs = _reviewed_blobs(old_tree, shared_paths)
@@ -947,8 +972,10 @@ def _rebased_review(
                 changed.append(file)
                 patches.append(patch.decode())
     except (subprocess.CalledProcessError, OSError, RuntimeError, ValueError):
+        on_no_baseline("rebase_compare_failed")
         return None
     if not unchanged:
+        on_no_baseline("rebase_every_patch_changed")
         return None
     return planning.RebasedReview(
         base_sha=base, files=tuple(changed), diff="".join(patches), unchanged=frozenset(unchanged)
@@ -1515,6 +1542,7 @@ def local_summarize_command(
         packet_dir=packet_dir,
         json_output=json_output,
         markdown_output=markdown_output,
+        ledger_root=_ledger_root(),
     )
     if output_format == "json":
         click.echo(summary.model_dump_json(indent=2, exclude_unset=True))
@@ -1662,7 +1690,8 @@ def _finalize_local_review(
     validation_json = validation_json or packet_dir / "local-validation.json"
     json_output = json_output or packet_dir / "local-summary.json"
     markdown_output = markdown_output or packet_dir / "local-summary.md"
-    decline_failure = local_validate.snapshot_declines(packet_dir)
+    ledger_root = _ledger_root()
+    decline_failure = local_validate.snapshot_declines(packet_dir, ledger_root=ledger_root)
     if decline_failure is not None:
         json_output.unlink(missing_ok=True)
         markdown_output.unlink(missing_ok=True)
@@ -1685,6 +1714,7 @@ def _finalize_local_review(
             packet_dir=packet_dir,
             summary=report,
             publication_level=run_artifact.LOCAL_PUBLICATION_LEVEL,
+            ledger_root=ledger_root,
         )
         report.review_run = review_run
         _publish_review_run(review_run)
@@ -1695,6 +1725,7 @@ def _finalize_local_review(
         json_output=json_output,
         markdown_output=markdown_output,
         dismissals=dismissals,
+        ledger_root=ledger_root,
     )
     review_run = summary.review_run
     assert review_run is not None, "write_summary records the run it summarizes"
@@ -1721,6 +1752,10 @@ def _publish_review_run(
     uploader = _review_run_uploader()
     if uploader is not None:
         run_artifact.publish_review_run(artifact, uploader=uploader, prefix=prefix, name=name)
+
+
+def _ledger_root() -> Path:
+    return run_artifact.ledger_root_for(Path.cwd())
 
 
 def _review_run_uploader() -> Path | None:
@@ -1763,8 +1798,7 @@ def local_decline_command(*, packet_dir: Path, finding_id: str, reason: str) -> 
         )
     except (OSError, ValidationError):
         artifact = None
-    ledger_path = artifact.ledger_artifact_path if artifact is not None else None
-    if artifact is None or not ledger_path:
+    if artifact is None:
         _exit(
             EXIT_COMMAND_FAILED,
             detail=(
@@ -1784,7 +1818,7 @@ def local_decline_command(*, packet_dir: Path, finding_id: str, reason: str) -> 
         )
     try:
         recorded = run_artifact.record_disposition(
-            ledger_artifact_path=Path(ledger_path),
+            ledger_artifact_path=run_artifact.ledger_artifact_path(artifact, _ledger_root()),
             finding_id=finding_id,
             reason=reason.strip(),
             finding=finding,
@@ -1794,7 +1828,7 @@ def local_decline_command(*, packet_dir: Path, finding_id: str, reason: str) -> 
             EXIT_COMMAND_FAILED,
             detail=(
                 f"{missing} is gone, so nothing would read this answer back. "
-                "Re-run the review from the repository root."
+                "Re-run the review in this clone."
             ),
         )
     record = run_artifact.build_decline_record(
@@ -1920,6 +1954,7 @@ def local_post_command(
         try:
             summary = local_summary.post_summary(
                 packet_dir,
+                ledger_root=_ledger_root(),
                 pr_number=pr_number,
                 repo=resolved_repo,
                 head_sha=resolved_head,
@@ -2325,7 +2360,7 @@ def local_check_approval_command(
     base_ref: str | None,
     as_json: bool,
 ) -> None:
-    """Verify an approving untracked local review exists in the worktree ledger."""
+    """Verify an approving local review exists in the clone's review ledger."""
 
     try:
         repo_root = local_run.git_repo_root()
@@ -4622,7 +4657,7 @@ def render_github_pr(*, packet_dir: Path) -> None:
     """Render a local review packet to the GitHub PR surface."""
 
     try:
-        summary = local_summary.post_summary(packet_dir)
+        summary = local_summary.post_summary(packet_dir, ledger_root=_ledger_root())
     except ValueError as exc:
         raise click.ClickException(str(exc)) from exc
     click.echo(

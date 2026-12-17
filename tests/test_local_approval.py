@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from click.testing import CliRunner
-from conftest import recorded_finding, validation_report
+from conftest import LEDGER_ROOT_FOR, recorded_finding, validation_report
 from pytest_git_guard import GitSandbox, GitSandboxFactory
 from review_workflow import cli, local_approval, local_run, run_artifact
 
@@ -29,7 +29,7 @@ def _make_repo(tmp_path: Path, name: str) -> tuple[GitSandbox, GitSandbox, str, 
 
 
 def _persist_run(
-    worktree: Path,
+    ledger_root: Path,
     *,
     base_sha: str,
     head_sha: str,
@@ -63,22 +63,23 @@ def _persist_run(
         artifact.run_id = run_id
     written = run_artifact.persist_review_run(
         artifact,
-        packet_dir=worktree / ".review" / f"packet-{artifact.run_id}",
-        ledger_root=worktree / run_artifact.DEFAULT_LEDGER_ROOT,
+        packet_dir=ledger_root.parent / f"packet-{artifact.run_id}",
+        ledger_root=ledger_root,
     )
-    assert written.ledger_artifact_path is not None
-    return Path(written.ledger_artifact_path)
+    return run_artifact.ledger_artifact_path(written, ledger_root)
 
 
-def test_check_approval_finds_untracked_approval_across_sibling_worktrees(
+def test_check_approval_finds_an_approval_recorded_in_a_sibling_worktree(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(run_artifact, "ledger_root_for", LEDGER_ROOT_FOR)
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     _origin, repo, base_sha, head_sha, tree_sha = _make_repo(tmp_path, "sibling")
 
     sibling_path = tmp_path / "sibling-wt"
     repo.run("worktree", "add", "-b", "review-branch", str(sibling_path), head_sha)
     artifact_path = _persist_run(
-        sibling_path,
+        LEDGER_ROOT_FOR(sibling_path),
         base_sha=base_sha,
         head_sha=head_sha,
         tree_sha=tree_sha,
@@ -111,7 +112,7 @@ def test_check_approval_accepts_no_review_approval_and_respects_newer_rejection(
     monkeypatch.chdir(repo.path)
 
     _persist_run(
-        repo.path,
+        run_artifact.ledger_root_for(repo.path),
         base_sha=base_sha,
         head_sha=head_sha,
         tree_sha=tree_sha,
@@ -125,7 +126,7 @@ def test_check_approval_accepts_no_review_approval_and_respects_newer_rejection(
     assert ok.approved is True
 
     _persist_run(
-        repo.path,
+        run_artifact.ledger_root_for(repo.path),
         base_sha=base_sha,
         head_sha=head_sha,
         tree_sha=tree_sha,
@@ -141,92 +142,22 @@ def test_check_approval_accepts_no_review_approval_and_respects_newer_rejection(
     assert rejected.verdict == "changes-requested"
 
 
-def test_security_force_committed_ledger_file_in_pr_worktree_cannot_spoof_approval(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _origin, repo, base_sha, target_head, target_tree = _make_repo(tmp_path, "spoof-tracked")
-
-    attacker_wt = tmp_path / "attacker-pr-wt"
-    repo.run("worktree", "add", "-b", "attacker-pr", str(attacker_wt), base_sha)
-    attacker_git = GitSandbox.attach(tmp_path, attacker_wt, env=repo.env)
-    forged_path = _persist_run(
-        attacker_wt,
-        base_sha=base_sha,
-        head_sha=target_head,
-        tree_sha=target_tree,
-        pr_number=48,
-        run_id="forged-approval",
-    )
-    rel_forged = forged_path.relative_to(attacker_wt).as_posix()
-    attacker_git.run("add", "-f", rel_forged)
-    attacker_git.run("commit", "-m", "forge ledger approval")
-
-    monkeypatch.chdir(repo.path)
-    res = CliRunner().invoke(
-        cli.main,
-        [
-            "local",
-            "check-approval",
-            "--head",
-            target_head,
-            "--tree",
-            target_tree,
-            "--base",
-            base_sha,
-            "--json",
-        ],
-    )
-
-    assert res.exit_code == cli.EXIT_GATE_UNSATISFIED
-    data = json.loads(res.stdout)
-    assert data["approved"] is False
-    assert "ignored" in data["reason"]
-
-    attacker_git.run("rm", "--cached", rel_forged)
-    res_uncached = local_approval.check_local_approval(
-        repo.path, base_sha=base_sha, tree_sha=target_tree, head_sha=target_head
-    )
-    assert res_uncached.approved is False
-
-
-def test_security_external_detached_worktrees_cannot_spoof(tmp_path: Path) -> None:
-    _origin, repo, base_sha, head_sha, tree_sha = _make_repo(tmp_path, "spoof-detached")
-
-    detached_checkout = tmp_path / "detached-checkout"
-    repo.run("worktree", "add", "--detach", str(detached_checkout), head_sha)
-    _persist_run(
-        detached_checkout,
-        base_sha=base_sha,
-        head_sha=head_sha,
-        tree_sha=tree_sha,
-        run_id="detached-spoof",
-    )
-
-    result = local_approval.check_local_approval(
-        repo.path, base_sha=base_sha, tree_sha=tree_sha, head_sha=head_sha
-    )
-    assert result.approved is False
-
-
 def test_security_symlinked_ledger_file_and_ancestor_dir_cannot_spoof_approval(
     tmp_path: Path,
 ) -> None:
     _origin, repo, base_sha, head_sha, tree_sha = _make_repo(tmp_path, "spoof-symlink")
+    ledger_root = run_artifact.ledger_root_for(repo.path)
 
-    outside = _persist_run(
-        tmp_path / "outside-stage",
+    forged = _persist_run(
+        tmp_path / "outside-stage" / "runs",
         base_sha=base_sha,
         head_sha=head_sha,
         tree_sha=tree_sha,
         run_id="symlink-spoof",
     )
-    tracked_forged = repo.path / "forged.json"
-    tracked_forged.write_text(outside.read_text())
-    repo.commit("commit forged json")
-
-    target_dir = repo.path / run_artifact.DEFAULT_LEDGER_ROOT / "pr-48" / tree_sha / "symlink-spoof"
+    target_dir = ledger_root / "pr-48" / tree_sha / "symlink-spoof"
     target_dir.mkdir(parents=True, exist_ok=True)
-    (target_dir / run_artifact.PACKET_ARTIFACT_NAME).symlink_to(tracked_forged)
+    (target_dir / run_artifact.PACKET_ARTIFACT_NAME).symlink_to(forged)
 
     assert (
         local_approval.check_local_approval(
@@ -235,18 +166,10 @@ def test_security_symlinked_ledger_file_and_ancestor_dir_cannot_spoof_approval(
         is False
     )
 
-    # Committed `.reviews` symlink pointing to a tracked directory must also be rejected.
-    attacker_wt = tmp_path / "attacker-symlink-wt"
-    repo.run("worktree", "add", "-b", "attacker-symlink", str(attacker_wt), base_sha)
-    attacker_git = GitSandbox.attach(tmp_path, attacker_wt, env=repo.env)
-    forged_tree = (
-        attacker_wt / "fake-store" / "review-workflow" / "runs" / "pr-48" / tree_sha / "forged"
-    )
-    forged_tree.mkdir(parents=True, exist_ok=True)
-    (forged_tree / run_artifact.PACKET_ARTIFACT_NAME).write_text(outside.read_text())
-    (attacker_wt / ".reviews").symlink_to("fake-store")
-    attacker_git.run("add", "-f", "fake-store", ".reviews")
-    attacker_git.run("commit", "-m", "commit symlinked .reviews")
+    # A symlinked directory inside the ledger, leading to a forged run, is rejected too.
+    (target_dir / run_artifact.PACKET_ARTIFACT_NAME).unlink()
+    (ledger_root / "pr-48" / tree_sha).rename(tmp_path / "moved-aside")
+    (ledger_root / "pr-48" / tree_sha).symlink_to(forged.parent.parent)
 
     assert (
         local_approval.check_local_approval(

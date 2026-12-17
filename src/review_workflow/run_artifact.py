@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, ValidationError
 
+from review_workflow import driver_quota
 from review_workflow.classify import (  # noqa: TC001 — pydantic resolves field annotations at class creation
     ReviewIntent,
     ReviewMode,
@@ -36,9 +37,8 @@ if TYPE_CHECKING:
 # trends are cut by.
 # 4: ``convergence`` — whether a pass converged from what was reviewed, what it
 # carried in, and, when it did not, why the recorded prior was unusable.
-SCHEMA_VERSION = 4
-# Where the review ledger records every run, relative to the repository root.
-DEFAULT_LEDGER_ROOT = Path(".reviews/review-workflow/runs")
+# 5: ``convergence.baseline_miss_cause`` names a cause for every ``first`` pass.
+SCHEMA_VERSION = 5
 PACKET_ARTIFACT_NAME = "review-run.json"
 # Per reviewed tree or head — whatever a pass reviewed — beside its runs: what
 # the author answered about a finding once the run had recorded it.
@@ -105,7 +105,7 @@ class HeadCommit(BaseModel):
 
 
 class Convergence(BaseModel):
-    """How a pass related to the last reviewed head."""
+    """The relation of a pass to the last reviewed head."""
 
     mode: ReviewMode
     review_intent: ReviewIntent | None
@@ -114,7 +114,7 @@ class Convergence(BaseModel):
     prior_run_id: str | None
     carried_finding_count: int
     carried_declined_count: int
-    no_baseline_reason: str | None
+    baseline_miss_cause: str | None = None
     rejected_prior: RejectedPrior | None
 
 
@@ -156,7 +156,6 @@ class ReviewRun(BaseModel):
     convergence: Convergence | None = None
     head_commit: HeadCommit | None = None
     packet_artifact_path: str | None = None
-    ledger_artifact_path: str | None = None
 
 
 @dataclass(frozen=True)
@@ -182,8 +181,8 @@ class LedgerEntry:
         A local branch run reviews the tree the index described, which is the
         tree the commit it becomes records. A pull-request run reviews a pushed
         head. An entry written before a tree was the identity names only a
-        head, so that is what it answers with, and the caller's anchor check
-        decides whether it still describes this history.
+        head. It answers with that head, and the caller's anchor check tests the
+        head against this history.
         """
 
         return self.review_tree_sha or self.head_sha or ""
@@ -214,13 +213,35 @@ class LedgerEntry:
         return self.approved or self.failed
 
 
+def ledger_root_for(repo_root: Path) -> Path:
+    """The review ledger that every worktree of *repo_root*'s clone shares.
+
+    On GitHub Actions the ledger is under the runner's temporary directory,
+    which the runner empties for each job. A self-hosted runner keeps its git
+    directory between jobs, so a ledger there would hand one job another's runs.
+
+    :raises RuntimeError: git cannot name the clone's common directory, or
+        :code:`RUNNER_TEMP` is unset on GitHub Actions.
+    """
+
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        runner_temp = os.environ.get("RUNNER_TEMP")
+        if not runner_temp:
+            raise RuntimeError("RUNNER_TEMP is unset, so this job has no review ledger.")
+        return Path(runner_temp) / "review-workflow" / "runs"
+    common_dir = driver_quota._git_common_dir(repo_root)
+    if common_dir is None:
+        raise RuntimeError(f"git cannot name the common directory of {repo_root}.")
+    return common_dir / "review-workflow" / "runs"
+
+
 def write_review_run(
     *,
     packet_dir: Path,
     summary: ValidationReport,
     publication_level: str,
     published_to_github: bool = False,
-    ledger_root: Path = DEFAULT_LEDGER_ROOT,
+    ledger_root: Path,
     saved_summary: ValidationReport | None = None,
 ) -> ReviewRun:
     """Write the current local review run into the packet and durable ledger."""
@@ -362,7 +383,7 @@ def _triage(packet_dir: Path) -> TriageAudit | None:
 
 
 def _convergence(packet_dir: Path) -> Convergence | None:
-    """How this pass related to the last reviewed head.
+    """The relation of this pass to the last reviewed head.
 
     A pass with nothing reviewed before it and one whose recorded prior could
     not be used are both :code:`mode: first`, so the run report cannot otherwise
@@ -384,7 +405,7 @@ def _convergence(packet_dir: Path) -> Convergence | None:
         prior_run_id=prior.run_id if prior is not None else None,
         carried_finding_count=len(carried),
         carried_declined_count=sum(1 for item in carried if item.disposition == "declined"),
-        no_baseline_reason=decision.no_baseline_reason,
+        baseline_miss_cause=decision.baseline_miss_cause,
         rejected_prior=decision.rejected_prior,
     )
 
@@ -409,7 +430,7 @@ def persist_review_run(
     artifact: ReviewRun,
     *,
     packet_dir: Path,
-    ledger_root: Path = DEFAULT_LEDGER_ROOT,
+    ledger_root: Path,
 ) -> ReviewRun:
     """Persist a pre-built artifact to the packet and durable ledger.
 
@@ -419,14 +440,8 @@ def persist_review_run(
     """
 
     packet_path = packet_dir / PACKET_ARTIFACT_NAME
-    ledger_path = ledger_artifact_path(
-        pr_number=artifact.target_id or artifact.pr_number,
-        reviewed_oid=artifact.review_tree_sha or artifact.head_sha or "",
-        run_id=artifact.run_id,
-        ledger_root=ledger_root,
-    )
+    ledger_path = ledger_artifact_path(artifact, ledger_root)
     artifact.packet_artifact_path = str(packet_path)
-    artifact.ledger_artifact_path = str(ledger_path)
 
     try:
         previous = ReviewRun.model_validate_json(ledger_path.read_bytes())
@@ -438,11 +453,21 @@ def persist_review_run(
             artifact.completed_at = previous.completed_at
 
     payload = artifact.model_dump_json(indent=2, exclude_unset=True)
-    packet_path.parent.mkdir(parents=True, exist_ok=True)
-    packet_path.write_text(payload)
-    ledger_path.parent.mkdir(parents=True, exist_ok=True)
-    ledger_path.write_text(payload)
+    _write_atomically(packet_path, payload)
+    _write_atomically(ledger_path, payload)
     return artifact
+
+
+def _write_atomically(path: Path, text: str) -> None:
+    """Replace *path* whole, so a reader never sees a half-written file."""
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        mode="w", dir=path.parent, delete_on_close=False, encoding="utf-8"
+    ) as scratch:
+        scratch.write(text)
+        scratch.close()
+        os.replace(scratch.name, path)
 
 
 def build_review_run(
@@ -512,35 +537,29 @@ def _run_id(payload: dict[str, object]) -> str:
     return hashlib.sha256(encoded).hexdigest()[:16]
 
 
-def ledger_artifact_path(
-    *,
-    pr_number: object,
-    reviewed_oid: object,
-    run_id: str,
-    ledger_root: Path = DEFAULT_LEDGER_ROOT,
-) -> Path:
+def ledger_artifact_path(run: ReviewRun, ledger_root: Path) -> Path:
     """Where one run's record is filed, under what it reviewed.
 
-    What it reviewed, not the commit it sat on: the directory above the run
-    also holds the dispositions the author recorded against those findings, and
-    rounds that share a commit — which every round before the single commit
-    does — would otherwise share one another's answers.
+    The reviewed tree or head names the directory, not the commit the run sat
+    on. That directory also holds the dispositions the author recorded against
+    those findings. Rounds that share a commit, as every round before the single
+    commit does, would otherwise share one another's answers.
     """
 
-    run_part = _safe_path_part(run_id)
-    return reviewed_oid_dir(pr_number, reviewed_oid, ledger_root) / run_part / PACKET_ARTIFACT_NAME
+    reviewed_dir = reviewed_oid_dir(
+        run.target_id or run.pr_number, run.review_tree_sha or run.head_sha or "", ledger_root
+    )
+    return reviewed_dir / _safe_path_part(run.run_id) / PACKET_ARTIFACT_NAME
 
 
-def reviewed_oid_dir(
-    target: object, reviewed_oid: object, ledger_root: Path = DEFAULT_LEDGER_ROOT
-) -> Path:
+def reviewed_oid_dir(target: object, reviewed_oid: object, ledger_root: Path) -> Path:
     return ledger_root / f"pr-{_safe_path_part(target)}" / _safe_path_part(reviewed_oid)
 
 
 def latest_artifact_for_pr(
     *,
     pr_number: object,
-    ledger_root: Path = DEFAULT_LEDGER_ROOT,
+    ledger_root: Path,
     exclude_head: object | None = None,
 ) -> LedgerEntry | None:
     """Return the newest local review run for a PR that reached a verdict."""
@@ -554,7 +573,7 @@ def latest_artifact_for_pr(
 def latest_artifact_for_target(
     *,
     branch: str,
-    ledger_root: Path = DEFAULT_LEDGER_ROOT,
+    ledger_root: Path,
     exclude_tree: object | None = None,
 ) -> LedgerEntry | None:
     """Return the newest verdict-bearing run for a non-PR review target.
@@ -638,7 +657,7 @@ class Dispositions(BaseModel):
 
 
 def load_dispositions(reviewed_oid_dir: Path) -> list[DismissedFinding]:
-    """What the author answered about the findings on what was reviewed.
+    """The author's answers to the findings on the reviewed tree or head.
 
     These are not dismissals. :path:`/docs/architecture/code-review.rst` owns why.
     """
@@ -671,12 +690,7 @@ def record_disposition(
         DismissedFinding(id=finding_id, rationale=reason, recorded_at=_now_utc(), finding=finding)
     )
     payload = Dispositions(dispositions=dispositions).model_dump_json(indent=2, exclude_unset=True)
-    with tempfile.NamedTemporaryFile(
-        mode="w", dir=reviewed_oid_dir, delete_on_close=False, encoding="utf-8"
-    ) as scratch:
-        scratch.write(payload)
-        scratch.close()
-        os.replace(scratch.name, reviewed_oid_dir / DISPOSITIONS_NAME)
+    _write_atomically(reviewed_oid_dir / DISPOSITIONS_NAME, payload)
     return dispositions
 
 

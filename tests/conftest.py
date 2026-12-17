@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Literal
 
 import pytest
-from review_workflow import cli, driver_quota
+from review_workflow import cli, driver_quota, run_artifact
 from review_workflow.classify import ReviewDecision, ReviewIntent, ReviewMode
 from review_workflow.extract_result import (
     ConvergenceAnswer,
@@ -47,6 +47,15 @@ from review_workflow.triage import TriageAnswer, TriageEntry
 def _publish_no_review_runs(monkeypatch) -> None:
     """A test's review pass must never reach the real run-report bucket."""
     monkeypatch.setattr(cli, "_review_run_uploader", lambda: None)
+
+
+LEDGER_ROOT_FOR = run_artifact.ledger_root_for
+
+
+@pytest.fixture(autouse=True)
+def _ledger_per_test(monkeypatch, tmp_path_factory) -> None:
+    ledger_root = tmp_path_factory.mktemp("ledger") / "runs"
+    monkeypatch.setattr(run_artifact, "ledger_root_for", lambda repo_root: ledger_root)
 
 
 PINNED_DRIVER_BIN = cli._pinned_driver_bin

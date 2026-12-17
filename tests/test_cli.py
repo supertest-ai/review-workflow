@@ -326,6 +326,7 @@ def _record_prior_run(
             completed_at="2026-01-01T10:00:00Z",
         ),
         packet_dir=tmp_path / "prior-packet",
+        ledger_root=cli._ledger_root(),
     )
 
 
@@ -759,7 +760,7 @@ def test_local_finalize_records_complete_approval_run(monkeypatch, tmp_path) -> 
     artifact = json.loads((packet_dir / "review-run.json").read_text())
     assert artifact["head_sha"] == "abc123"
     assert artifact["verdict"] == "approve"
-    latest = run_artifact.latest_artifact_for_pr(pr_number=1648)
+    latest = run_artifact.latest_artifact_for_pr(pr_number=1648, ledger_root=cli._ledger_root())
     assert latest is not None
     assert latest.run_id == artifact["run_id"]
     parsed_review = classify._latest_local_review_for_head(
@@ -837,7 +838,7 @@ def test_local_finalize_records_complete_findings_run(monkeypatch, tmp_path) -> 
     artifact = json.loads((packet_dir / "review-run.json").read_text())
     assert artifact["head_sha"] == "abc123"
     assert artifact["verdict"] == "changes-requested"
-    latest = run_artifact.latest_artifact_for_pr(pr_number=1648)
+    latest = run_artifact.latest_artifact_for_pr(pr_number=1648, ledger_root=cli._ledger_root())
     assert latest is not None
     assert latest.run_id == artifact["run_id"]
     parsed_review = classify._latest_local_review_for_head(
@@ -943,7 +944,9 @@ def test_refinalizing_an_approval_keeps_its_bytes_and_review_order(
     assert newer["verdict"] == "changes-requested"
     assert repeated["review_run"]["completed_at"] == first["review_run"]["completed_at"]
     assert (approval / "local-summary.json").read_bytes() == summary_bytes
-    latest = run_artifact.latest_artifact_for_pr(pr_number=first["pr_number"])
+    latest = run_artifact.latest_artifact_for_pr(
+        pr_number=first["pr_number"], ledger_root=cli._ledger_root()
+    )
     assert latest is not None
     assert latest.run_id == newer["review_run"]["run_id"]
 
@@ -1050,7 +1053,9 @@ def test_failed_refinalize_invalidates_a_previously_approved_decline_snapshot(
     artifact = run_artifact.ReviewRun.model_validate_json(
         (packet_dir / "review-run.json").read_text()
     )
-    ledger = run_artifact.reviewed_oid_dir_for(Path(str(artifact.ledger_artifact_path)))
+    ledger = run_artifact.reviewed_oid_dir_for(
+        run_artifact.ledger_artifact_path(artifact, cli._ledger_root())
+    )
     dispositions = ledger / run_artifact.DISPOSITIONS_NAME
     original = dispositions.read_text()
     dispositions.write_text("{")
@@ -1195,8 +1200,10 @@ def test_local_finalize_applies_recorded_declines(
             manifest.review_tree_sha = "other-tree"
             write_manifest(manifest)
         if decline in {"malformed", "blank-reason"}:
-            artifact = packet_dir / "review-run.json"
-            ledger_path = Path(json.loads(artifact.read_text())["ledger_artifact_path"])
+            artifact = run_artifact.ReviewRun.model_validate_json(
+                (packet_dir / "review-run.json").read_text()
+            )
+            ledger_path = run_artifact.ledger_artifact_path(artifact, cli._ledger_root())
             disposition_path = ledger_path.parent.parent / "dispositions.json"
             dispositions = json.loads(disposition_path.read_text())
             dispositions["dispositions"][0]["rationale"] = " "
@@ -1568,7 +1575,8 @@ def test_local_finalize_records_incomplete_evidence_without_a_summary(
     assert artifact["verdict"] is None
     assert artifact["valid"] is False
     assert artifact["status"] == "incomplete"
-    assert Path(artifact["ledger_artifact_path"]).exists()
+    recorded = run_artifact.ReviewRun.model_validate(artifact)
+    assert run_artifact.ledger_artifact_path(recorded, cli._ledger_root()).exists()
 
 
 def test_local_post_cli_posts_summary(monkeypatch, tmp_path) -> None:
@@ -1833,7 +1841,6 @@ def test_explicit_sha_reviews_reuse_the_branch_ledger(monkeypatch, tmp_path) -> 
     repo, base = _base_with_rules(tmp_path, monkeypatch)
     repo.run("switch", "-c", "feature")
     repo.write("app.py", "value = 1\n")
-    repo.write(".gitignore", ".reviews/\n")
     first_head = repo.commit("feat: reviewed feature")
 
     def reviewer(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
@@ -3408,7 +3415,9 @@ def test_quota_handoff_recipe_can_complete_and_record_the_review(
     artifact = json.loads((packet_dir / "review-run.json").read_text())
     assert artifact["verdict"] == "approve"
     assert artifact["review_driver"] == "manual"
-    latest = run_artifact.latest_artifact_for_pr(pr_number=artifact["pr_number"])
+    latest = run_artifact.latest_artifact_for_pr(
+        pr_number=artifact["pr_number"], ledger_root=cli._ledger_root()
+    )
     assert latest is not None
     assert latest.run_id == artifact["run_id"]
 
@@ -4442,7 +4451,9 @@ def test_local_follow_up_judges_unpushed_head_without_recording_a_diff_review(
     prompt = prompt_record.read_text()
     assert "feature.txt still says reviewed" in prompt
     assert "+addressed" in prompt
-    assert run_artifact.latest_artifact_for_pr(pr_number=1545) is None
+    assert (
+        run_artifact.latest_artifact_for_pr(pr_number=1545, ledger_root=cli._ledger_root()) is None
+    )
 
 
 def test_local_follow_up_refuses_a_head_that_does_not_build_on_the_pr(
@@ -4578,9 +4589,11 @@ def _finalized_packet(tmp_path: Path) -> tuple[Path, Path]:
             summary, publication_level=run_artifact.LOCAL_PUBLICATION_LEVEL
         ),
         packet_dir=packet_dir,
-        ledger_root=tmp_path / "runs",
+        ledger_root=cli._ledger_root(),
     )
-    return packet_dir, run_artifact.reviewed_oid_dir_for(Path(str(recorded.ledger_artifact_path)))
+    return packet_dir, run_artifact.reviewed_oid_dir_for(
+        run_artifact.ledger_artifact_path(recorded, cli._ledger_root())
+    )
 
 
 def test_declining_a_finding_records_it_against_the_reviewed_head(tmp_path: Path) -> None:
@@ -4648,7 +4661,7 @@ def test_declines_publish_distinct_records_separate_from_the_review(
         (packet_dir / "review-run.json").read_text()
     )
     artifact.findings.append(_SECOND_DECLINED)
-    run_artifact.persist_review_run(artifact, packet_dir=packet_dir, ledger_root=tmp_path / "runs")
+    run_artifact.persist_review_run(artifact, packet_dir=packet_dir, ledger_root=cli._ledger_root())
     run_artifact.publish_review_run(artifact, uploader=uploader)
     reasons = {
         _DECLINED.id: "First supplied reason",
@@ -4818,7 +4831,9 @@ def test_rebase_cannot_carry_an_approval_past_a_rejection(
             completed_at=completed_at,
         )
         artifact.run_id = run_id
-        run_artifact.persist_review_run(artifact, packet_dir=tmp_path / run_id)
+        run_artifact.persist_review_run(
+            artifact, packet_dir=tmp_path / run_id, ledger_root=cli._ledger_root()
+        )
 
     repo.run("switch", "main")
     repo.run("commit", "--allow-empty", "-m", "advance main without changing its tree")
@@ -4920,6 +4935,7 @@ def test_rebase_packet_preserves_review_of_the_same_file_patches(
                 summary, publication_level=run_artifact.LOCAL_PUBLICATION_LEVEL
             ),
             packet_dir=tmp_path / "prior-packet",
+            ledger_root=cli._ledger_root(),
         )
 
     new_base = _rebase_fixture_branch(repo, change=update, tail=tail)
@@ -4988,7 +5004,7 @@ def test_a_rejected_prior_corrects_the_prose_that_says_none_was_found() -> None:
 
     assert "3e20b07dabcd" in decision.reason
     assert "no prior bot review found" not in decision.reason
-    assert decision.no_baseline_reason == "anchor_orphaned"
+    assert decision.baseline_miss_cause == "anchor_orphaned"
 
 
 def test_a_branch_with_no_changes_keeps_its_own_reason() -> None:
@@ -5026,7 +5042,7 @@ def test_a_written_packet_carries_why_its_baseline_was_rejected(monkeypatch, tmp
 
     decision = json.loads((output_dir / "review-decision.json").read_text())
     assert decision["mode"] == "first"
-    assert decision["no_baseline_reason"] == "anchor_orphaned"
+    assert decision["baseline_miss_cause"] == "anchor_orphaned"
     assert decision["rejected_prior"]["head_sha"] == orphan
 
 
@@ -5046,7 +5062,7 @@ def test_a_pull_request_refuses_a_reviewed_head_this_history_orphaned(
     )
 
     assert decision.mode == "first"
-    assert decision.no_baseline_reason == "anchor_orphaned"
+    assert decision.baseline_miss_cause == "anchor_orphaned"
     assert decision.rejected_prior is not None
     assert decision.rejected_prior.head_sha == orphan
 
@@ -5077,6 +5093,7 @@ def test_pr_convergence_packet_diffs_from_prior_reviewed_tree_and_includes_branc
             summary, publication_level=run_artifact.LOCAL_PUBLICATION_LEVEL
         ),
         packet_dir=tmp_path / "prior-packet",
+        ledger_root=cli._ledger_root(),
     )
 
     repo.run("rm", "tools/review.sh")
@@ -5269,7 +5286,6 @@ def test_pr_convergence_routing_reads_branch_base_not_prior_pr_commit(
     tmp_path: Path, monkeypatch: MonkeyPatch, base_has_config: bool
 ) -> None:
     repo = GitSandboxFactory(tmp_path / "git-sandboxes").create(f"pr-convergence-{base_has_config}")
-    repo.write(".gitignore", ".reviews/\n")
     repo.write("src/app.py", "VALUE = 1\n")
     if base_has_config:
         repo.write(".review-workflow.toml", _STRICT_BASE_ROUTING_TOML)
@@ -5294,6 +5310,7 @@ def test_pr_convergence_routing_reads_branch_base_not_prior_pr_commit(
             summary, publication_level=run_artifact.LOCAL_PUBLICATION_LEVEL
         ),
         packet_dir=tmp_path / "prior-packet",
+        ledger_root=cli._ledger_root(),
     )
 
     repo.write("src/app.py", "VALUE = 3\n")
