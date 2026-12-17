@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 from review_workflow import extract_result
 from review_workflow.git_environment import clean_git_env
+from review_workflow.git_refs import local_default_branch_ref
 from review_workflow.routing import CLARITY
 
 if TYPE_CHECKING:
@@ -339,14 +340,14 @@ def changed_paths(diff: str) -> tuple[str, ...]:
 
 
 def repository_rules(head_sha: object, diff: str = "") -> RepositoryRules:
-    """The rules where :code:`head_sha` forked from main, which every review finding answers to.
+    """The rules where :code:`head_sha` forked from the default branch, which every review finding answers to.
 
     Each AGENTS.md in a directory above a file :code:`diff` changes binds that file,
     as the root AGENTS.md says.
 
-    Read from main rather than the reviewed branch, so a PR cannot relax the
-    rules it is judged by. A packet's :code:`base_sha` is no substitute: on a
-    convergence or follow-up pass it is an earlier head of the same branch.
+    Read from the default branch rather than the reviewed branch, so a PR cannot
+    relax the rules it is judged by. A packet's :code:`base_sha` is no substitute:
+    on a convergence or follow-up pass it is an earlier head of the same branch.
     """
     if not head_sha:
         raise ValueError("a review needs its head commit to read the repository rules")
@@ -364,7 +365,13 @@ def repository_rules(head_sha: object, diff: str = "") -> RepositoryRules:
             if directory != "."
         }
     )
-    fork_point = git("merge-base", "origin/main", str(head_sha)).strip()
+    default_branch = local_default_branch_ref()
+    if default_branch is None:
+        raise ValueError(
+            "Could not resolve a remote default branch ref "
+            "(checked origin/main, origin/HEAD, origin/master)."
+        )
+    fork_point = git("merge-base", f"refs/remotes/{default_branch}", str(head_sha)).strip()
     present = set(
         git(
             "ls-tree",
@@ -390,12 +397,12 @@ def repository_rules(head_sha: object, diff: str = "") -> RepositoryRules:
 def rules_section(rules: RepositoryRules) -> str:
     if not rules.agents_md:
         return (
-            "REPOSITORY RULES: none. Main has no root AGENTS.md where this change forked, so "
-            "no finding cites a repository rule.\n"
+            "REPOSITORY RULES: none. The default branch has no root AGENTS.md where this "
+            "change forked, so no finding cites a repository rule.\n"
         )
     return (
-        "REPOSITORY RULES (the root AGENTS.md on main where this change forked). They "
-        "bind every finding and every test you ask for:\n"
+        "REPOSITORY RULES (the root AGENTS.md on the default branch where this change "
+        "forked). They bind every finding and every test you ask for:\n"
         f"{rules.agents_md}\n{scoped_rules_section(rules)}"
     )
 
@@ -405,9 +412,9 @@ def scoped_rules_section(rules: RepositoryRules) -> str:
         return ""
     files = "\n".join(f"--- {path}\n{text}" for path, text in rules.scoped_agents_md.items())
     return (
-        "SCOPED RULES (each AGENTS.md between the root and a changed file, on main where "
-        "this change forked). Each binds the files beneath its directory, as a repository "
-        f"rule does:\n{files}\n"
+        "SCOPED RULES (each AGENTS.md between the root and a changed file, on the default "
+        "branch where this change forked). Each binds the files beneath its directory, as a "
+        f"repository rule does:\n{files}\n"
     )
 
 

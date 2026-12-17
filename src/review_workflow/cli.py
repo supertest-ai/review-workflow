@@ -2134,7 +2134,7 @@ def _local_run_next_step_hint(
     "--base",
     "base_ref",
     default=None,
-    help="Base ref or commit SHA. Defaults to merge-base with the PR's base branch or origin/main.",
+    help="Base ref or commit SHA. Defaults to merge-base with the PR's base branch or the default branch.",
 )
 @click.option(
     "--head",

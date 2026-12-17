@@ -13,6 +13,7 @@ from pydantic import BaseModel
 
 from review_workflow.contract import run_gh
 from review_workflow.git_environment import clean_git_env
+from review_workflow.git_refs import local_default_branch_ref, origin_head_branch
 
 DriverChoice = Literal["claude", "codex", "antigravity"]
 _HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
@@ -151,30 +152,14 @@ def ensure_pr_head_commit(repo_root: Path, pr_number: int, head_sha: str) -> Non
 
 
 def default_base_ref(repo_root: Path) -> str:
-    """Default remote base ref (:code:`origin/main` when present, else :code:`origin/HEAD`)."""
+    """Default remote base ref from :code:`origin/main`, :code:`origin/HEAD`, or :code:`origin/master`."""
 
-    if _git_ref_exists(repo_root, "refs/remotes/origin/main"):
-        return "origin/main"
-    sym = subprocess.run(
-        [
-            "git",
-            "-C",
-            str(repo_root),
-            "symbolic-ref",
-            "--quiet",
-            "--short",
-            "refs/remotes/origin/HEAD",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-        env=clean_git_env(),
-    )
-    if sym.returncode == 0 and sym.stdout.strip():
-        ref = sym.stdout.strip()
-        if ref.startswith("origin/"):
-            return ensure_remote_branch(repo_root, ref.removeprefix("origin/"))
-        return ref
+    local_ref = local_default_branch_ref(repo_root)
+    if local_ref is not None:
+        return local_ref
+    origin_head = origin_head_branch(repo_root)
+    if origin_head is not None:
+        return ensure_remote_branch(repo_root, origin_head)
     return ensure_remote_branch(repo_root, "main")
 
 

@@ -2,39 +2,59 @@ from __future__ import annotations
 
 import tomllib
 from pathlib import Path
-from typing import TYPE_CHECKING
 
+import pytest
 from conftest import review_context
 from pytest_git_guard import GitSandbox
 from review_workflow import local_packet, prompt, triage
-
-if TYPE_CHECKING:
-    import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 CONTEXT = review_context()
 
 
-def _main_with(repo: GitSandbox, files: dict[str, str]) -> str:
+def _default_branch_with(
+    repo: GitSandbox,
+    files: dict[str, str],
+    *,
+    remote_branch: str = "main",
+    set_origin_head: bool = False,
+) -> str:
     for path, contents in files.items():
         repo.write(path, contents)
-    main = repo.commit("main")
-    repo.run("update-ref", "refs/remotes/origin/main", main)
-    return main
+    base = repo.commit(remote_branch)
+    full_ref = f"refs/remotes/origin/{remote_branch}"
+    repo.run("update-ref", full_ref, base)
+    if set_origin_head:
+        repo.run("symbolic-ref", "refs/remotes/origin/HEAD", full_ref)
+    return base
 
 
-def test_rules_and_prompt_text_come_from_main_where_the_change_forked(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("remote_branch", "set_origin_head"),
+    [
+        ("main", False),
+        ("master", True),
+        ("master", False),
+    ],
+)
+def test_rules_and_prompt_text_come_from_default_branch_where_the_change_forked(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    remote_branch: str,
+    set_origin_head: bool,
 ) -> None:
     repo = GitSandbox.create(tmp_path / "git-sandbox")
-    _main_with(
+    _default_branch_with(
         repo,
         {
-            "AGENTS.md": "Main's rules.\n",
-            ".review-workflow.toml": "[prompts.specialists]\ntests = 'Main tests text.'\n",
+            "AGENTS.md": "Default branch rules.\n",
+            ".review-workflow.toml": "[prompts.specialists]\ntests = 'Default tests text.'\n",
             "app/README.md": "A subdirectory to review from.\n",
         },
+        remote_branch=remote_branch,
+        set_origin_head=set_origin_head,
     )
+    repo.write("AGENTS.md", "Branch relaxes its rules.\n")
     repo.write(".review-workflow.toml", "[prompts.specialists]\ntests = 'Branch tests text.'\n")
     head = repo.commit("branch relaxes its prompts")
     monkeypatch.chdir(repo.path / "app")
@@ -42,16 +62,38 @@ def test_rules_and_prompt_text_come_from_main_where_the_change_forked(
     rules = prompt.repository_rules(head)
     rendered = prompt.specialist_prompt(CONTEXT, "tests", None, rules)
 
-    assert "Main's rules." in rendered
-    assert "Main tests text." in rendered
+    assert "Default branch rules." in rendered
+    assert "Default tests text." in rendered
+    assert "Branch relaxes its rules." not in rendered
     assert "Branch tests text." not in rendered
+
+
+def test_origin_head_resolves_custom_default_branch_and_falls_back_when_dangling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = GitSandbox.create(tmp_path / "git-sandbox")
+    _default_branch_with(repo, {"AGENTS.md": "Master rules.\n"}, remote_branch="master")
+    _default_branch_with(
+        repo,
+        {"AGENTS.md": "Trunk rules.\n"},
+        remote_branch="trunk",
+        set_origin_head=True,
+    )
+    repo.write("AGENTS.md", "Branch rules.\n")
+    head = repo.commit("branch change")
+    monkeypatch.chdir(repo.path)
+
+    assert prompt.repository_rules(head).agents_md == "Trunk rules.\n"
+
+    repo.run("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/deleted")
+    assert prompt.repository_rules(head).agents_md == "Master rules.\n"
 
 
 def test_a_changed_file_brings_the_agents_md_files_above_it_from_main(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo = GitSandbox.create(tmp_path / "git-sandbox")
-    _main_with(
+    _default_branch_with(
         repo,
         {
             "AGENTS.md": "Root rules.\n",
@@ -84,7 +126,7 @@ def test_a_main_without_agents_md_or_config_has_no_rules(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo = GitSandbox.create(tmp_path / "git-sandbox")
-    head = _main_with(repo, {"CLAUDE.md": "Not the rules file.\n"})
+    head = _default_branch_with(repo, {"CLAUDE.md": "Not the rules file.\n"})
     monkeypatch.chdir(repo.path)
 
     assert prompt.repository_rules(head) == prompt.RepositoryRules()

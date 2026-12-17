@@ -125,6 +125,24 @@ def test_local_resolve_outputs_json_and_shell(
     assert f"RESOLVED_TREE={tree_sha}" in shell_res.output
 
 
+def test_default_base_ref_uses_origin_head_and_falls_back_to_origin_master(
+    tmp_path: Path,
+) -> None:
+    repo = GitSandbox.create(tmp_path / "master-repo")
+    repo.write("README.md", "master\n")
+    master = repo.commit("master")
+    repo.run("update-ref", "refs/remotes/origin/master", master)
+    repo.write("README.md", "trunk\n")
+    trunk = repo.commit("trunk")
+    repo.run("update-ref", "refs/remotes/origin/trunk", trunk)
+    repo.run("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/trunk")
+
+    assert local_run.default_base_ref(repo.path) == "origin/trunk"
+
+    repo.run("symbolic-ref", "-d", "refs/remotes/origin/HEAD")
+    assert local_run.default_base_ref(repo.path) == "origin/master"
+
+
 def test_local_run_and_local_post_share_default_directory_and_reject_stale_tree(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
