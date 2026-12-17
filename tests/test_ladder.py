@@ -49,31 +49,46 @@ def test_a_malformed_user_file_fails_loudly(tmp_path: Path, body: str) -> None:
 
 
 @pytest.mark.parametrize(
-    ("rungs", "driver", "unusable", "expected", "notes"),
+    ("rungs", "driver", "unusable", "exclude", "expected", "notes"),
     [
-        ((CLAUDE, ANTIGRAVITY, CODEX), None, {}, CLAUDE, 0),
-        ((CLAUDE, ANTIGRAVITY, CODEX), None, {"claude": "out of quota"}, ANTIGRAVITY, 1),
+        ((CLAUDE, ANTIGRAVITY, CODEX), None, {}, (), CLAUDE, 0),
+        ((CLAUDE, ANTIGRAVITY, CODEX), None, {"claude": "out of quota"}, (), ANTIGRAVITY, 1),
         (
             (CLAUDE, ANTIGRAVITY, CODEX),
             None,
             {"claude": "out of quota", "antigravity": "CLI not installed"},
+            (),
             CODEX,
             2,
         ),
-        ((CLAUDE, ANTIGRAVITY, CODEX), "codex", {}, CODEX, 0),
-        ((CLAUDE, ANTIGRAVITY, CODEX), "codex", {"codex": "out of quota"}, None, 1),
-        ((CLAUDE, ANTIGRAVITY), "codex", {}, None, 1),
+        ((CLAUDE, ANTIGRAVITY, CODEX), "codex", {}, (), CODEX, 0),
+        ((CLAUDE, ANTIGRAVITY, CODEX), "codex", {"codex": "out of quota"}, (), None, 1),
+        ((CLAUDE, ANTIGRAVITY), "codex", {}, (), None, 1),
+        ((CLAUDE, ANTIGRAVITY, CODEX), None, {}, {CLAUDE}, ANTIGRAVITY, 0),
+        ((CLAUDE, ANTIGRAVITY), "claude", {}, {CLAUDE}, None, 0),
     ],
-    ids=["first", "quota-marked-first", "absent-cli", "filter", "filter-blocked", "filter-empty"],
+    ids=[
+        "first",
+        "quota-marked-first",
+        "absent-cli",
+        "filter",
+        "filter-blocked",
+        "filter-empty",
+        "exclude-skips-tried",
+        "exclude-exhausted-filter",
+    ],
 )
 def test_a_run_takes_the_first_usable_rung_its_filter_allows(
     rungs: tuple[Rung, ...],
     driver: str | None,
     unusable: dict[str, str],
+    exclude: set[Rung] | tuple[Rung, ...],
     expected: Rung | None,
     notes: int,
 ) -> None:
-    chosen, skipped = ladder.first_usable(rungs, driver=driver, unusable=unusable.get)
+    chosen, skipped = ladder.first_usable(
+        rungs, driver=driver, unusable=unusable.get, exclude=exclude
+    )
 
     assert chosen == expected
     assert len(skipped) == notes

@@ -64,7 +64,7 @@ from review_workflow.routing import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
     from pytest import MonkeyPatch
     from review_workflow.local_packet import PriorFinding
@@ -2884,13 +2884,28 @@ def test_a_reviewer_that_edits_the_reviewed_checkout_is_not_trusted(
         return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
 
     monkeypatch.setattr(cli.subprocess, "run", _git_passes(reviewer_edits_checkout))
-    common = {"manifest": manifest, "packet_dir": tmp_path, "sequential": True, "cwd": repo}
     rung = ladder.Rung(driver, "review-model")
 
     if driver == "codex":
-        result = cli._run_codex_reviewers(**common, codex_bin="codex", rung=rung, light=rung)
+        result = cli._run_codex_reviewers(
+            manifest=manifest,
+            packet_dir=tmp_path,
+            sequential=True,
+            cwd=repo,
+            codex_bin="codex",
+            rung=rung,
+            light=rung,
+        )
     else:
-        result = cli._run_claude_reviewers(**common, claude_bin="claude", rung=rung, light=rung)
+        result = cli._run_claude_reviewers(
+            manifest=manifest,
+            packet_dir=tmp_path,
+            sequential=True,
+            cwd=repo,
+            claude_bin="claude",
+            rung=rung,
+            light=rung,
+        )
 
     assert result == cli.EXIT_TRUST_VIOLATION
 
@@ -3376,16 +3391,413 @@ def test_a_run_passes_over_a_marked_driver_and_one_whose_cli_is_absent(
         ),
         light_preferred=(),
     )
-    bins = {"claude_bin": "claude", "codex_bin": "codex"}
-
-    chosen = cli._choose_rung(models, None, antigravity_bin=str(agy), **bins)
+    chosen = cli._choose_rung(
+        models, None, claude_bin="claude", codex_bin="codex", antigravity_bin=str(agy)
+    )
     assert chosen == (models.preferred[2], None)
     rung, block = cli._choose_rung(
-        models, None, antigravity_bin=str(tmp_path / "absent-agy"), **bins
+        models,
+        None,
+        claude_bin="claude",
+        codex_bin="codex",
+        antigravity_bin=str(tmp_path / "absent-agy"),
     )
     assert rung is None
     assert block is not None
     assert block.driver == "codex"
+
+
+def _write_ladder_config(
+    *,
+    preferred: Sequence[str],
+    light_preferred: Sequence[str] = (),
+) -> None:
+    path = Path(os.environ["XDG_CONFIG_HOME"]) / "review-workflow" / "config.toml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = ["[models]", f"preferred = {json.dumps(list(preferred))}"]
+    if light_preferred:
+        lines.append(f"light_preferred = {json.dumps(list(light_preferred))}")
+    path.write_text("\n".join(lines) + "\n")
+
+
+def _stub_failover_packet(
+    monkeypatch,
+    tmp_path: Path,
+    quota_seed,
+    *,
+    specialists: tuple[str, ...],
+    clarity_tasks: tuple[str, ...] = (),
+) -> None:
+    _stub_quota_review_environment(monkeypatch, tmp_path, quota_seed)
+    monkeypatch.delenv("HARNESS_AGENT_DRIVER", raising=False)
+    monkeypatch.delenv("REVIEW_DRIVER", raising=False)
+    base_writer = cast("Callable[..., local_packet.PacketManifest]", cli._write_local_packet)
+
+    def write_subset(**kwargs: object) -> local_packet.PacketManifest:
+        base_writer(**kwargs)
+        packet_dir = cast("Path", kwargs["output_dir"])
+        _rewrite_triage_packet_selection(
+            packet_dir,
+            mode="first",
+            review_intent="implementation-discovery",
+            specialists=specialists,
+        )
+        if clarity_tasks:
+            raw = json.loads((packet_dir / "manifest.json").read_text())
+            for name in clarity_tasks:
+                (packet_dir / "prompts" / f"{name}.md").write_text(f"clarity prompt for {name}\n")
+                raw["prompt_paths"].append(f"prompts/{name}.md")
+            (packet_dir / "manifest.json").write_text(json.dumps(raw))
+            for filename in ("review-context.json", "review-decision.json"):
+                path = packet_dir / filename
+                payload = json.loads(path.read_text())
+                target = payload["decision"] if filename == "review-context.json" else payload
+                if "clarity" not in target["specialists"]:
+                    target["specialists"].append("clarity")
+                path.write_text(json.dumps(payload))
+        return local_packet.PacketManifest.model_validate_json(
+            (packet_dir / "manifest.json").read_text()
+        )
+
+    monkeypatch.setattr(cli, "_write_local_packet", write_subset)
+
+
+def _driver_task_name(command: list[str], prompt: str) -> str:
+    if "--output-last-message" in command:
+        last_message = Path(command[command.index("--output-last-message") + 1])
+        return last_message.name.removesuffix(".last-message.md")
+    match = re.search(r"You are the ([^\s]+) reviewer", prompt)
+    assert match is not None, prompt[:200]
+    return match.group(1)
+
+
+@pytest.mark.parametrize("primary_case", ["advisory", "cannot-review"])
+def test_mid_run_specialist_failover_reruns_only_missing_tasks_and_restamps_manifest(
+    monkeypatch, tmp_path, codex_quota_stderr, quota_seed, primary_case: str
+) -> None:
+    _stub_failover_packet(
+        monkeypatch,
+        tmp_path,
+        quota_seed,
+        specialists=("behavior", "tests", "security"),
+        clarity_tasks=("clarity--1",),
+    )
+    _write_ladder_config(
+        preferred=["codex:codex-primary:xhigh", "claude:claude-fallback"],
+        light_preferred=["codex:codex-light:low", "claude:claude-light"],
+    )
+    primary_answer = (
+        specialist_answer(finding("README.md", 1, "low", "Advisory from primary."))
+        if primary_case == "advisory"
+        else specialist_answer(cannot_review="missing specification")
+    )
+    codex_usage_stdout = json.dumps(
+        {
+            "type": "turn.completed",
+            "usage": {"input_tokens": 500, "cached_input_tokens": 200, "output_tokens": 40},
+        }
+    )
+    codex_runs: list[tuple[str, str]] = []
+    claude_runs: list[tuple[str, str]] = []
+
+    def fake_driver(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if command[0] == "codex" and "exec" not in command:
+            return subprocess.CompletedProcess(command, 1, stdout="", stderr="")
+        prompt = cast("str", kwargs.get("input", ""))
+        task_name = _driver_task_name(command, prompt)
+        model = command[command.index("--model") + 1]
+        if command[0] == "codex":
+            codex_runs.append((task_name, model))
+            if task_name == "behavior":
+                last_message = Path(command[command.index("--output-last-message") + 1])
+                last_message.write_text(primary_answer)
+                return subprocess.CompletedProcess(command, 0, stdout=codex_usage_stdout, stderr="")
+            return subprocess.CompletedProcess(command, 1, stdout="", stderr=codex_quota_stderr)
+        claude_runs.append((task_name, model))
+        return subprocess.CompletedProcess(
+            command, 0, stdout=claude_print_output(NO_ISSUES), stderr=""
+        )
+
+    monkeypatch.setattr(cli.subprocess, "run", _git_passes(fake_driver))
+
+    packet_dir = tmp_path / "packet"
+    result = CliRunner().invoke(
+        cli.main,
+        [
+            "scripted",
+            "local-review",
+            "--repo",
+            "supertest-ai/supertest",
+            "--pr",
+            "1648",
+            "--output-dir",
+            str(packet_dir),
+            "--no-triage",
+            "--sequential",
+        ],
+    )
+
+    expected_exit = 0 if primary_case == "advisory" else cli.EXIT_EVIDENCE_INCOMPLETE
+    assert result.exit_code == expected_exit, result.output
+    assert codex_runs == [("behavior", "codex-primary"), ("tests", "codex-primary")]
+    assert claude_runs == [
+        ("tests", "claude-fallback"),
+        ("security", "claude-fallback"),
+        ("clarity--1", "claude-light"),
+    ]
+    manifest = json.loads((packet_dir / "manifest.json").read_text())
+    assert manifest["review_driver"] == "claude"
+    assert manifest["review_model"] == "claude-fallback"
+    assert "review_effort" not in manifest
+    validation = json.loads((packet_dir / "local-validation.json").read_text())
+    assert validation["review_driver"] == "claude"
+    assert validation["review_model"] == "claude-fallback"
+    usage = run_artifact.load_usage(packet_dir)
+    assert set(usage) == {"behavior", "tests", "security", "clarity--1"}
+    assert (usage["behavior"].driver, usage["behavior"].model, usage["behavior"].effort) == (
+        "codex",
+        "codex-primary",
+        "xhigh",
+    )
+    assert usage["behavior"].quota_block is False
+    assert usage["behavior"].tokens == run_artifact.TokenUsage(input=500, output=40, cache_read=200)
+    assert (usage["tests"].driver, usage["tests"].model, usage["tests"].quota_block) == (
+        "claude",
+        "claude-fallback",
+        False,
+    )
+    assert (usage["security"].driver, usage["security"].model, usage["security"].quota_block) == (
+        "claude",
+        "claude-fallback",
+        False,
+    )
+    assert (
+        usage["clarity--1"].driver,
+        usage["clarity--1"].model,
+        usage["clarity--1"].quota_block,
+    ) == ("claude", "claude-light", False)
+    if primary_case == "advisory":
+        assert validation["verdict"] == "approve"
+        assert any(item["issue"] == "Advisory from primary." for item in validation["findings"])
+        assert json.loads((packet_dir / "review-run.json").read_text())["usage"] == json.loads(
+            (packet_dir / "usage.json").read_text()
+        )
+    else:
+        assert any(err["code"] == "specialist.result.cannot_review" for err in validation["errors"])
+
+
+@pytest.mark.usefixtures("stub_repository_rules")
+def test_mid_run_triage_failover_advances_rung_and_updates_clarity_light_rung(
+    monkeypatch, tmp_path, codex_quota_stderr, quota_seed
+) -> None:
+    _stub_failover_packet(
+        monkeypatch,
+        tmp_path,
+        quota_seed,
+        specialists=("behavior", "tests"),
+        clarity_tasks=("clarity--1",),
+    )
+    _write_ladder_config(
+        preferred=["codex:codex-primary:xhigh", "claude:claude-fallback"],
+        light_preferred=["codex:codex-light:low", "claude:claude-light"],
+    )
+    codex_tasks: list[str] = []
+    claude_runs: list[tuple[str, str]] = []
+
+    def fake_driver(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if command[0] == "codex" and "exec" not in command:
+            return subprocess.CompletedProcess(command, 1, stdout="", stderr="")
+        prompt = cast("str", kwargs.get("input", ""))
+        task_name = _driver_task_name(command, prompt)
+        model = command[command.index("--model") + 1]
+        if command[0] == "codex":
+            codex_tasks.append(task_name)
+            return subprocess.CompletedProcess(command, 1, stdout="", stderr=codex_quota_stderr)
+        claude_runs.append((task_name, model))
+        if task_name == "triage":
+            answer = triage_answer(
+                {
+                    "behavior": TriageVerdict(engage=False, reason="not implicated"),
+                    "tests": TriageVerdict(engage=True, reason="tests touched"),
+                }
+            )
+            return subprocess.CompletedProcess(
+                command, 0, stdout=claude_print_output(answer), stderr=""
+            )
+        return subprocess.CompletedProcess(
+            command, 0, stdout=claude_print_output(NO_ISSUES), stderr=""
+        )
+
+    monkeypatch.setattr(cli.subprocess, "run", _git_passes(fake_driver))
+
+    packet_dir = tmp_path / "packet"
+    result = CliRunner().invoke(
+        cli.main,
+        [
+            "scripted",
+            "local-review",
+            "--repo",
+            "supertest-ai/supertest",
+            "--pr",
+            "1648",
+            "--output-dir",
+            str(packet_dir),
+            "--sequential",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert codex_tasks == ["triage"]
+    assert claude_runs == [
+        ("triage", "claude-fallback"),
+        ("tests", "claude-fallback"),
+        ("clarity--1", "claude-light"),
+    ]
+    assert json.loads((packet_dir / "review-triage.json").read_text())["driver"] == "claude"
+    manifest = json.loads((packet_dir / "manifest.json").read_text())
+    assert manifest["review_driver"] == "claude"
+    assert manifest["review_model"] == "claude-fallback"
+    assert "review_effort" not in manifest
+    usage = run_artifact.load_usage(packet_dir)
+    assert set(usage) == {"triage", "tests", "clarity--1"}
+    assert (usage["triage"].driver, usage["triage"].model, usage["triage"].quota_block) == (
+        "claude",
+        "claude-fallback",
+        False,
+    )
+    assert (usage["tests"].driver, usage["tests"].model, usage["tests"].quota_block) == (
+        "claude",
+        "claude-fallback",
+        False,
+    )
+    assert (
+        usage["clarity--1"].driver,
+        usage["clarity--1"].model,
+        usage["clarity--1"].quota_block,
+    ) == ("claude", "claude-light", False)
+    assert json.loads((packet_dir / "review-run.json").read_text())["usage"] == json.loads(
+        (packet_dir / "usage.json").read_text()
+    )
+
+
+@pytest.mark.usefixtures("stub_repository_rules")
+@pytest.mark.parametrize(
+    "case", ["crash", "invalid-json", "trust-violation", "triage-trust-violation"]
+)
+def test_non_quota_failures_and_trust_violations_never_fail_over(
+    monkeypatch, tmp_path, codex_quota_stderr, quota_seed, case: str
+) -> None:
+    _stub_failover_packet(monkeypatch, tmp_path, quota_seed, specialists=("behavior", "tests"))
+    _write_ladder_config(preferred=["codex:codex-primary:xhigh", "claude:claude-fallback"])
+    claude_runs: list[list[str]] = []
+
+    def fake_driver(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if command[0] == "codex" and "exec" not in command:
+            return subprocess.CompletedProcess(command, 1, stdout="", stderr="")
+        if command[0] == "claude":
+            claude_runs.append(command)
+            return subprocess.CompletedProcess(
+                command, 0, stdout=claude_print_output(NO_ISSUES), stderr=""
+            )
+        if case == "crash":
+            return subprocess.CompletedProcess(command, 1, stdout="", stderr="boom: tool crashed")
+        if case == "invalid-json":
+            last_message = Path(command[command.index("--output-last-message") + 1])
+            last_message.write_text('{"unexpected": true}')
+            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+        Path("README.md").write_text("Unreviewed source mutation.")
+        return subprocess.CompletedProcess(command, 1, stdout="", stderr=codex_quota_stderr)
+
+    monkeypatch.setattr(cli.subprocess, "run", _git_passes(fake_driver))
+
+    packet_dir = tmp_path / "packet"
+    argv = [
+        "scripted",
+        "local-review",
+        "--repo",
+        "supertest-ai/supertest",
+        "--pr",
+        "1648",
+        "--output-dir",
+        str(packet_dir),
+        "--sequential",
+    ]
+    if case != "triage-trust-violation":
+        argv.append("--no-triage")
+    result = CliRunner().invoke(cli.main, argv)
+
+    assert result.exit_code != 0, result.output
+    assert claude_runs == []
+    if case in {"trust-violation", "triage-trust-violation"}:
+        assert result.exit_code == cli.EXIT_TRUST_VIOLATION
+        assert "local finalize" not in result.output
+
+
+@pytest.mark.parametrize("case", ["driver-filter", "harness", "exhausted"])
+def test_driver_filter_harness_and_exhausted_ladder_hand_off_instead_of_repeating_rungs(
+    monkeypatch, tmp_path, codex_quota_stderr, quota_seed, case: str
+) -> None:
+    _stub_failover_packet(monkeypatch, tmp_path, quota_seed, specialists=("behavior", "tests"))
+    preferred = (
+        ["codex:codex-primary", "antigravity:gemini-model", "claude:claude-fallback"]
+        if case == "exhausted"
+        else ["codex:codex-primary", "claude:claude-fallback"]
+    )
+    _write_ladder_config(preferred=preferred)
+    if case == "harness":
+        monkeypatch.setenv("HARNESS_AGENT_DRIVER", "/fake/harness-driver")
+        monkeypatch.setenv("HARNESS_MODEL_OPERATION_ID", "op-1")
+        monkeypatch.setenv("HARNESS_MODEL_AUTHORITY_SHA256", "a" * 64)
+        monkeypatch.setenv("HARNESS_MODEL_USAGE_MANIFEST", str(tmp_path / "usage.json"))
+        monkeypatch.setenv("HARNESS_MODEL_MAX_SESSIONS", "4")
+        monkeypatch.setenv("HARNESS_MODEL_MAX_TOTAL_TOKENS", "100000")
+        monkeypatch.setenv("HARNESS_CODEX_MODEL", "harness-model")
+    else:
+        monkeypatch.delenv("HARNESS_AGENT_DRIVER", raising=False)
+
+    launched_drivers: list[str] = []
+
+    def fake_driver(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if command[0] == "codex" and "exec" not in command:
+            return subprocess.CompletedProcess(command, 1, stdout="", stderr="")
+        driver = "claude" if command[0] == "claude" else "codex"
+        launched_drivers.append(driver)
+        if driver == "claude":
+            return subprocess.CompletedProcess(
+                command, 1, stdout="", stderr="Claude usage limit reached."
+            )
+        return subprocess.CompletedProcess(command, 1, stdout="", stderr=codex_quota_stderr)
+
+    monkeypatch.setattr(cli.subprocess, "run", _git_passes(fake_driver))
+
+    packet_dir = tmp_path / "packet"
+    argv = [
+        "scripted",
+        "local-review",
+        "--repo",
+        "supertest-ai/supertest",
+        "--pr",
+        "1648",
+        "--output-dir",
+        str(packet_dir),
+        "--no-triage",
+        "--sequential",
+        "--antigravity-bin",
+        str(tmp_path / "absent-agy"),
+    ]
+    if case == "driver-filter":
+        argv += ["--driver", "codex"]
+
+    result = CliRunner().invoke(cli.main, argv)
+
+    assert result.exit_code == cli.EXIT_DRIVER_QUOTA_EXHAUSTED, result.output
+    assert "local finalize" in result.output
+    assert json.loads((packet_dir / "manifest.json").read_text())["review_driver"] == "manual"
+    if case == "exhausted":
+        assert launched_drivers == ["codex", "claude"]
+        assert "Skipping antigravity:gemini-model" in result.output
+    else:
+        assert launched_drivers == ["codex"]
 
 
 def test_the_handoff_quotes_the_packets_own_contract_not_a_second_copy(
@@ -4590,6 +5002,8 @@ def test_local_follow_up_judges_unpushed_head_without_recording_a_diff_review(
     monkeypatch: MonkeyPatch, tmp_path: Path
 ) -> None:
     _follow_up_pr_checkout(monkeypatch, tmp_path)
+    monkeypatch.delenv("HARNESS_AGENT_DRIVER", raising=False)
+    monkeypatch.delenv("REVIEW_DRIVER", raising=False)
     monkeypatch.setattr(
         follow_up,
         "_fetch_threads",
@@ -4649,6 +5063,89 @@ def test_local_follow_up_refuses_a_head_that_does_not_build_on_the_pr(
 
     assert result.exit_code != 0
     assert not (tmp_path / "packet").exists()
+
+
+@pytest.mark.parametrize("exhausted", [False, True], ids=["failover", "exhausted"])
+@pytest.mark.usefixtures("stub_repository_rules")
+def test_local_follow_up_quota_failover_and_exhaustion(
+    monkeypatch: MonkeyPatch, tmp_path: Path, codex_quota_stderr: str, exhausted: bool
+) -> None:
+    _follow_up_pr_checkout(monkeypatch, tmp_path)
+    monkeypatch.delenv("HARNESS_AGENT_DRIVER", raising=False)
+    monkeypatch.delenv("REVIEW_DRIVER", raising=False)
+    monkeypatch.setattr(
+        follow_up,
+        "_fetch_threads",
+        lambda owner, name, pr_number: [
+            {
+                "id": "PRRT_1",
+                "isResolved": False,
+                "path": "feature.txt",
+                "line": 1,
+                "comments": {
+                    "nodes": [
+                        {
+                            "author": {"login": "github-actions[bot]"},
+                            "body": "feature.txt still says reviewed",
+                            "url": "https://example.test/comment-1",
+                            "path": "feature.txt",
+                            "line": 1,
+                        }
+                    ]
+                },
+            }
+        ],
+    )
+    _write_ladder_config(preferred=["codex:codex-primary:xhigh", "claude:claude-fallback"])
+    answer = json.dumps(
+        {
+            "verdict": "approve",
+            "overall_assessment": "fixed",
+            "resolved_item_ids": ["T1"],
+            "unresolved": [],
+            "needs_full_review": [],
+        }
+    )
+
+    def fake_driver(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if command[0] == "codex" and "exec" not in command:
+            return subprocess.CompletedProcess(command, 1, stdout="", stderr="")
+        if command[0] == "codex":
+            return subprocess.CompletedProcess(command, 1, stdout="", stderr=codex_quota_stderr)
+        if exhausted:
+            return subprocess.CompletedProcess(
+                command, 1, stdout="", stderr="Claude usage limit reached."
+            )
+        return subprocess.CompletedProcess(
+            command, 0, stdout=claude_print_output(answer), stderr=""
+        )
+
+    monkeypatch.setattr(cli.subprocess, "run", _git_passes(fake_driver))
+
+    packet_dir = tmp_path / "packet"
+    result = CliRunner().invoke(
+        cli.main,
+        [
+            "scripted",
+            "local-follow-up",
+            "--repo",
+            "supertest-ai/supertest",
+            "--pr",
+            "1545",
+            "--output-dir",
+            str(packet_dir),
+        ],
+    )
+
+    if exhausted:
+        assert result.exit_code == cli.EXIT_DRIVER_QUOTA_EXHAUSTED, result.output
+        assert "local finalize" not in result.output
+    else:
+        assert result.exit_code == 0, result.output
+        manifest = json.loads((packet_dir / "manifest.json").read_text())
+        assert manifest["review_driver"] == "claude"
+        assert manifest["review_model"] == "claude-fallback"
+        assert "review_effort" not in manifest
 
 
 def test_a_review_pass_in_ci_is_not_published(monkeypatch, tmp_path) -> None:

@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Collection, Sequence
 
 DRIVERS = ("claude", "codex", "antigravity")
 
@@ -111,16 +111,20 @@ def first_usable(
     *,
     driver: str | None,
     unusable: Callable[[str], str | None],
+    exclude: Collection[Rung] = (),
 ) -> tuple[Rung | None, list[str]]:
     """The first rung on the given driver (any driver when None) that can run here.
 
     The unusable callback returns the reason a driver cannot run here, or None
-    when it can. The second value holds one note per rung skipped.
+    when it can. Rungs in :code:`exclude` are skipped without adding a note.
+    The second value holds one note per skipped candidate rung.
     """
 
     notes: list[str] = []
     for rung in rungs:
         if driver is not None and rung.driver != driver:
+            continue
+        if rung in exclude:
             continue
         reason = unusable(rung.driver)
         if reason is None:

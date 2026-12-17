@@ -268,12 +268,10 @@ def active_block(
 def describe(block: QuotaBlock) -> str:
     """The operator-facing account of a blocked driver: who, until when, and how we know.
 
-    Deliberately says nothing about what to do next. The answer is to review
-    the packet in the session that is already running, and only the caller
-    holding that packet can spell it out — see
-    :func:`~review_workflow.cli._hand_off_to_in_session_review`. It also never
-    points at the other shell-out driver: routing around a bill by billing per
-    call is not a fallback.
+    Deliberately omits recovery instructions. The CLI advances through
+    remaining usable rungs on :mod:`review_workflow.ladder`, and hands the
+    packet to :func:`~review_workflow.cli._hand_off_to_in_session_review`
+    once no usable rung remains.
     """
 
     when = block.reset_at.strftime("%Y-%m-%d %H:%M %Z").strip()

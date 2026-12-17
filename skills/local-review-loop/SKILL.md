@@ -18,7 +18,7 @@ Converge on a feature branch before pushing. Keep `.review/` gitignored and the 
 
 2. **Branch on exit code:**
    - **Exit `0`:** review ran (`approve` and `changes-requested` both exit `0`). Read `.review/run/local-summary.md`.
-   - **Exit `15` (quota exhausted):** do not rerun or switch to a paid fallback. Follow the printed `--driver manual` recipe: read each listed prompt, write its JSON result in-session, then run `review-workflow local finalize --packet-dir .review/run`.
+   - **Exit `15` (quota exhausted):** the CLI already exhausted every usable rung on the model ladder; do not rerun. Follow the printed `--driver manual` recipe: read each listed prompt, write its JSON result in-session, then run `review-workflow local finalize --packet-dir .review/run`.
    - **Other non-zero (`11`/`12`/`13`):** read `.review/run/local-validation.json`, fix the tooling issue, and rerun once. Escalate after two failures on the same reviewer; never hand-edit artifacts.
 
 3. **Branch on verdict:**

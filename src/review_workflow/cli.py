@@ -28,7 +28,7 @@ import click
 from pydantic import ValidationError
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Collection, Iterator, Sequence
 
 from review_workflow import (
     antigravity,
@@ -1218,6 +1218,7 @@ def _choose_rung(
     claude_bin: str,
     codex_bin: str,
     antigravity_bin: str,
+    exclude: Collection[ladder.Rung] = (),
 ) -> tuple[ladder.Rung | None, driver_quota.QuotaBlock | None]:
     """The run's rung, else :data:`None` and the first quota mark that ruled a rung out.
 
@@ -1226,6 +1227,9 @@ def _choose_rung(
     """
 
     harness = bool(os.environ.get("HARNESS_AGENT_DRIVER"))
+    if harness and exclude:
+        # The harness names the Codex model it runs, so ladder failover does not apply.
+        return None, None
     blocks: list[driver_quota.QuotaBlock] = []
 
     def unusable(name: str) -> str | None:
@@ -1239,7 +1243,10 @@ def _choose_rung(
 
     # The harness reviews in Codex's place, with the model it names.
     rung, notes = ladder.first_usable(
-        models.preferred, driver=driver or ("codex" if harness else None), unusable=unusable
+        models.preferred,
+        driver=driver or ("codex" if harness else None),
+        unusable=unusable,
+        exclude=exclude,
     )
     for note in notes:
         click.echo(note, err=True)
@@ -1249,6 +1256,29 @@ def _choose_rung(
             effort=os.environ.get("HARNESS_CODEX_EFFORT") or rung.effort,
         )
     return rung, (blocks[0] if rung is None and blocks else None)
+
+
+def _stamp_manifest_rung(
+    manifest: local_packet.PacketManifest,
+    packet_dir: Path,
+    rung: ladder.Rung | None,
+) -> None:
+    """Record :code:`rung`'s driver, model and effort on :code:`manifest` and persist it."""
+
+    if rung is None:
+        manifest.review_model = None
+        manifest.review_effort = None
+        manifest.model_fields_set.discard("review_model")
+        manifest.model_fields_set.discard("review_effort")
+    else:
+        manifest.review_driver = rung.driver
+        manifest.review_model = rung.model
+        manifest.review_effort = rung.effort
+        if rung.effort is None:
+            manifest.model_fields_set.discard("review_effort")
+    (packet_dir / "manifest.json").write_text(
+        manifest.model_dump_json(indent=2, exclude_unset=True)
+    )
 
 
 def _acquire_local_packet(
@@ -1363,18 +1393,12 @@ def _hand_off_to_in_session_review(
         _echo_driver_quota_block(block)
     click.echo("", err=True)
     if manifest.review_origin != "ci":
-        # The driver stamped two lines earlier never reviewed this packet, and
+        # The driver stamped earlier never finished this packet, and
         # the attribution rides into local-validation.json, the run ledger, and
-        # the summary's "Final pass" line. Whoever picks the packet up
-        # reviewed it.
+        # the summary's "Final pass" line. The manual reviewer completing the
+        # packet owns the review.
         manifest.review_driver = "manual"
-        manifest.review_model = None
-        manifest.review_effort = None
-        manifest.model_fields_set.discard("review_model")
-        manifest.model_fields_set.discard("review_effort")
-        (packet_dir / "manifest.json").write_text(
-            manifest.model_dump_json(indent=2, exclude_unset=True)
-        )
+        _stamp_manifest_rung(manifest, packet_dir, None)
     if manifest.review_origin == "ci":
         click.echo(
             "This lane has no verdict: an in-session review is not available here, and "
@@ -2611,6 +2635,7 @@ def _execute_scripted_local_review(
         codex_bin=codex_bin,
         antigravity_bin=antigravity_bin,
     )
+    tried_rungs: set[ladder.Rung] = {rung} if rung is not None else set()
     resolved_repo = _resolve_repo(repo)
     reviewed_tree = _reviewed_tree(tree_sha_arg)
     resolved_pr = pr_number
@@ -2749,38 +2774,32 @@ def _execute_scripted_local_review(
             codex_bin=codex_bin,
             antigravity_bin=antigravity_bin,
         )
-    if triage_enabled and rung is not None:
-        manifest = _run_triage_step(
-            manifest=manifest,
-            rung=rung,
-            claude_bin=claude_bin,
-            codex_bin=codex_bin,
-            antigravity_bin=antigravity_bin,
-            cwd=Path.cwd(),
+    if triage_enabled and rung is not None and manifest.kind == "specialist":
+        manifest, rung, quota_block, claude_bin, codex_bin, antigravity_bin = (
+            _run_triage_with_failover(
+                models=models,
+                review_driver=review_driver,
+                rung=rung,
+                tried_rungs=tried_rungs,
+                manifest=manifest,
+                packet_dir=packet_dir,
+                claude_bin=claude_bin,
+                codex_bin=codex_bin,
+                antigravity_bin=antigravity_bin,
+                cwd=Path.cwd(),
+            )
         )
-        # Triage runs one subprocess on the same driver and falls back on
-        # failure. Check for a quota block recorded during triage before
-        # fanning out.
-        quota_block = driver_quota.active_block(rung.driver, state_dir=driver_quota.state_dir())
-    # Stamp producer provenance into the cached packet so a later CI cache hit
-    # can explain where the review actually ran. Both fields are deliberately
-    # cache-neutral metadata: the driver and execution environment do not
-    # change coverage, but the restored packet should still tell their story.
-    # Triage coverage is an LLM decision made with this driver, and the driver
-    # is intentionally out of the moon cache key (cross-driver reuse), so a
-    # cache hit can serve a packet whose coverage another driver chose.
-    # We don't make coverage deterministic — review is inherently so — we just
-    # record which driver produced the packet, here and in the triage audit.
-    # This runs AFTER triage so triage's own manifest.json rewrite can never
-    # drop the attribution — this is the last write to manifest.json.
-    if rung is not None:
-        manifest.review_driver = rung.driver
-        manifest.review_model = rung.model
-        manifest.review_effort = rung.effort
+    elif triage_enabled and rung is not None:
+        click.echo("triage skipped: packet kind is not specialist.")
+    # Stamp cache-neutral producer provenance into the packet so a later CI
+    # cache hit can report the producing driver and execution environment.
+    # Coverage stays nondeterministic because triage is a model call and the
+    # driver is out of the Moon cache key, so the manifest and triage audit
+    # record the producing driver. This runs after triage so triage's
+    # manifest rewrite cannot drop the attribution, and mid-run failover
+    # restamps on each rung switch.
     manifest.review_origin = "ci" if os.environ.get("GITHUB_ACTIONS") == "true" else "local"
-    (packet_dir / "manifest.json").write_text(
-        manifest.model_dump_json(indent=2, exclude_unset=True)
-    )
+    _stamp_manifest_rung(manifest, packet_dir, rung)
     # A `none` packet has no reviewers to run, so the driver's quota is
     # irrelevant to it: it validates to approve on its own. Refusing the one
     # case that provably needs no driver would be the wrong place to stop.
@@ -2789,12 +2808,14 @@ def _execute_scripted_local_review(
         # the full routed specialist set — broader coverage than a triaged
         # run, which is the safe direction to fail in.
         _hand_off_to_in_session_review(block=quota_block, manifest=manifest, packet_dir=packet_dir)
-    review_exit = (
-        0
-        if rung is None
-        else _run_scripted_reviewers(
+    if rung is None:
+        review_exit = 0
+    else:
+        review_exit, rung = _run_reviewers_with_failover(
+            models=models,
+            review_driver=review_driver,
             rung=rung,
-            light=models.light_rung(rung),
+            tried_rungs=tried_rungs,
             manifest=manifest,
             packet_dir=packet_dir,
             claude_bin=claude_bin,
@@ -2803,7 +2824,6 @@ def _execute_scripted_local_review(
             sequential=sequential,
             cwd=Path.cwd(),
         )
-    )
     result, validation_json = _finalize_and_echo_scripted_review(
         packet_dir=packet_dir,
         json_output=json_output,
@@ -2960,6 +2980,7 @@ def _execute_local_follow_up(
         codex_bin=codex_bin,
         antigravity_bin=antigravity_bin,
     )
+    tried_rungs: set[ladder.Rung] = {rung} if rung is not None else set()
     if rung is None:
         # Not the in-session handoff: its recipe ends in `local finalize`,
         # which writes the ledger this pass must stay out of.
@@ -2969,15 +2990,12 @@ def _execute_local_follow_up(
     claude_bin, codex_bin, antigravity_bin = _prepare_driver_bins(
         rung.driver, claude_bin=claude_bin, codex_bin=codex_bin, antigravity_bin=antigravity_bin
     )
-    manifest.review_driver = rung.driver
-    manifest.review_model = rung.model
-    manifest.review_effort = rung.effort
-    (packet_dir / "manifest.json").write_text(
-        manifest.model_dump_json(indent=2, exclude_unset=True)
-    )
-    review_exit = _run_scripted_reviewers(
+    _stamp_manifest_rung(manifest, packet_dir, rung)
+    review_exit, rung = _run_reviewers_with_failover(
+        models=models,
+        review_driver=review_driver,
         rung=rung,
-        light=models.light_rung(rung),
+        tried_rungs=tried_rungs,
         manifest=manifest,
         packet_dir=packet_dir,
         claude_bin=claude_bin,
@@ -2991,6 +3009,14 @@ def _execute_local_follow_up(
         summary.model_dump_json(indent=2, exclude_unset=True)
     )
     if review_exit or local_validate.evidence_incomplete(summary):
+        if review_exit != EXIT_TRUST_VIOLATION:
+            block = driver_quota.active_block(rung.driver, state_dir=driver_quota.state_dir())
+            if block is not None:
+                _echo_driver_quota_block(block)
+                _exit(
+                    EXIT_DRIVER_QUOTA_EXHAUSTED,
+                    detail=_validation_pointer(packet_dir / "local-validation.json"),
+                )
         _exit(
             review_exit or EXIT_EVIDENCE_INCOMPLETE,
             detail=_validation_pointer(packet_dir / "local-validation.json"),
@@ -3309,6 +3335,158 @@ def _run_command_specialists(
     return EXIT_SUBPROCESS_FAILURE if failed else 0
 
 
+def _task_has_valid_result(task: ReviewTask, manifest: local_packet.PacketManifest) -> bool:
+    """True when :code:`task.result_path` holds a schema-valid answer, including :code:`cannot_review`."""
+
+    if not task.result_path.is_file():
+        return False
+    try:
+        text = task.result_path.read_text()
+        if manifest.kind == "specialist":
+            extract_result.specialist_answer_model(manifest.review_intent).model_validate_json(text)
+        elif manifest.kind == "follow_up":
+            follow_up.FollowUpAnswer.model_validate_json(text)
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def _run_triage_with_failover(
+    *,
+    models: ladder.Ladder,
+    review_driver: str | None,
+    rung: ladder.Rung,
+    tried_rungs: set[ladder.Rung],
+    manifest: local_packet.PacketManifest,
+    packet_dir: Path,
+    claude_bin: str,
+    codex_bin: str,
+    antigravity_bin: str,
+    cwd: Path,
+) -> tuple[
+    local_packet.PacketManifest,
+    ladder.Rung | None,
+    driver_quota.QuotaBlock | None,
+    str,
+    str,
+    str,
+]:
+    """Run triage, advancing to the next usable rung when the active driver hits quota."""
+
+    active: ladder.Rung | None = rung
+    while active is not None:
+        tracked_before = _tracked_worktree_state(cwd)
+        manifest = _run_triage_step(
+            manifest=manifest,
+            rung=active,
+            claude_bin=claude_bin,
+            codex_bin=codex_bin,
+            antigravity_bin=antigravity_bin,
+            cwd=cwd,
+        )
+        quota_block = driver_quota.active_block(active.driver, state_dir=driver_quota.state_dir())
+        if _tracked_worktree_state(cwd) != tracked_before:
+            if quota_block is not None:
+                _exit(EXIT_TRUST_VIOLATION)
+            return manifest, active, None, claude_bin, codex_bin, antigravity_bin
+        if quota_block is None:
+            return manifest, active, None, claude_bin, codex_bin, antigravity_bin
+        next_rung, _ = _choose_rung(
+            models,
+            review_driver,
+            claude_bin=claude_bin,
+            codex_bin=codex_bin,
+            antigravity_bin=antigravity_bin,
+            exclude=tried_rungs,
+        )
+        if next_rung is None:
+            return manifest, None, quota_block, claude_bin, codex_bin, antigravity_bin
+        click.echo(
+            f"Failing over from {active} to {next_rung} after {active.driver} hit provider quota.",
+            err=True,
+        )
+        active = next_rung
+        tried_rungs.add(active)
+        claude_bin, codex_bin, antigravity_bin = _prepare_driver_bins(
+            active.driver,
+            claude_bin=claude_bin,
+            codex_bin=codex_bin,
+            antigravity_bin=antigravity_bin,
+        )
+        if (packet_dir / "review-triage.json").exists():
+            return manifest, active, None, claude_bin, codex_bin, antigravity_bin
+    return manifest, None, None, claude_bin, codex_bin, antigravity_bin
+
+
+def _run_reviewers_with_failover(
+    *,
+    models: ladder.Ladder,
+    review_driver: str | None,
+    rung: ladder.Rung,
+    tried_rungs: set[ladder.Rung],
+    manifest: local_packet.PacketManifest,
+    packet_dir: Path,
+    claude_bin: str,
+    codex_bin: str,
+    antigravity_bin: str,
+    sequential: bool,
+    cwd: Path,
+) -> tuple[int, ladder.Rung]:
+    """Run reviewers, advancing across the ladder on quota marks to finish only missing tasks."""
+
+    all_tasks = _scripted_review_tasks(manifest, packet_dir)
+    pending: list[ReviewTask] | None = None
+    active = rung
+    while True:
+        review_exit = _run_scripted_reviewers(
+            rung=active,
+            light=models.light_rung(active),
+            manifest=manifest,
+            packet_dir=packet_dir,
+            claude_bin=claude_bin,
+            codex_bin=codex_bin,
+            antigravity_bin=antigravity_bin,
+            sequential=sequential,
+            cwd=cwd,
+            tasks=pending,
+        )
+        if review_exit == EXIT_TRUST_VIOLATION:
+            return review_exit, active
+        if driver_quota.active_block(active.driver, state_dir=driver_quota.state_dir()) is None:
+            return review_exit, active
+        remaining = [task for task in all_tasks if not _task_has_valid_result(task, manifest)]
+        if not remaining:
+            return review_exit, active
+        next_rung, _ = _choose_rung(
+            models,
+            review_driver,
+            claude_bin=claude_bin,
+            codex_bin=codex_bin,
+            antigravity_bin=antigravity_bin,
+            exclude=tried_rungs,
+        )
+        if next_rung is None:
+            return review_exit, active
+        click.echo(
+            f"Failing over from {active} to {next_rung} for {len(remaining)} remaining task(s) "
+            f"after {active.driver} hit provider quota.",
+            err=True,
+        )
+        active = next_rung
+        tried_rungs.add(active)
+        claude_bin, codex_bin, antigravity_bin = _prepare_driver_bins(
+            active.driver,
+            claude_bin=claude_bin,
+            codex_bin=codex_bin,
+            antigravity_bin=antigravity_bin,
+        )
+        if any(specialist_of(task.name) != CLARITY for task in remaining):
+            _stamp_manifest_rung(manifest, packet_dir, active)
+        for task in remaining:
+            task.result_path.unlink(missing_ok=True)
+        pending = remaining
+
+
 def _run_scripted_reviewers(
     *,
     rung: ladder.Rung,
@@ -3320,6 +3498,7 @@ def _run_scripted_reviewers(
     antigravity_bin: str,
     sequential: bool,
     cwd: Path,
+    tasks: Sequence[ReviewTask] | None = None,
 ) -> int:
     """Run the packet's reviewers on :code:`rung`, and clarity on :code:`light`."""
 
@@ -3332,6 +3511,7 @@ def _run_scripted_reviewers(
             light=light,
             sequential=sequential,
             cwd=cwd,
+            tasks=tasks,
         )
     if rung.driver == "antigravity":
         review_exit, observed_model = _run_antigravity_reviewers(
@@ -3343,8 +3523,9 @@ def _run_scripted_reviewers(
             sequential=sequential,
             cwd=cwd,
             preflighted=True,
+            tasks=tasks,
         )
-        if observed_model and manifest.kind != "none":
+        if observed_model and manifest.kind != "none" and manifest.review_driver == "antigravity":
             manifest.review_model = observed_model
             (packet_dir / "manifest.json").write_text(
                 manifest.model_dump_json(indent=2, exclude_unset=True)
@@ -3358,6 +3539,7 @@ def _run_scripted_reviewers(
         light=light,
         sequential=sequential,
         cwd=cwd,
+        tasks=tasks,
     )
 
 
@@ -3370,14 +3552,17 @@ def _run_codex_reviewers(
     light: ladder.Rung,
     sequential: bool,
     cwd: Path,
+    tasks: Sequence[ReviewTask] | None = None,
 ) -> int:
     kind = manifest.kind
-    tasks = _scripted_review_tasks(manifest, packet_dir)
+    resolved_tasks = (
+        list(tasks) if tasks is not None else _scripted_review_tasks(manifest, packet_dir)
+    )
     if os.environ.get("HARNESS_AGENT_DRIVER"):
         # The harness runs only the Codex model it declares. Skipping clarity loses its
         # model-judged findings; the wh-clauses repo policy still gates the patterned ones.
-        tasks = [task for task in tasks if specialist_of(task.name) != CLARITY]
-    if not tasks:
+        resolved_tasks = [task for task in resolved_tasks if specialist_of(task.name) != CLARITY]
+    if not resolved_tasks:
         click.echo("No Codex reviewer needed for this review.")
         return 0
     packet_dir = Path(manifest.output_dir)
@@ -3385,7 +3570,7 @@ def _run_codex_reviewers(
     logs_dir.mkdir(parents=True, exist_ok=True)
     tracked_state_before = _tracked_worktree_state(cwd)
     click.echo(
-        f"Running {len(tasks)} Codex reviewer(s)"
+        f"Running {len(resolved_tasks)} Codex reviewer(s)"
         f"{' sequentially' if sequential else ' in parallel'} for {kind} review."
     )
     with _reviewer_read_root(manifest, repo=cwd) as read_root:
@@ -3403,12 +3588,12 @@ def _run_codex_reviewers(
             )
 
         if sequential:
-            results = [run(task) for task in tasks]
+            results = [run(task) for task in resolved_tasks]
         else:
             with concurrent.futures.ThreadPoolExecutor(
-                max_workers=min(len(tasks), MAX_PARALLEL_REVIEWERS)
+                max_workers=min(len(resolved_tasks), MAX_PARALLEL_REVIEWERS)
             ) as executor:
-                results = list(executor.map(run, tasks))
+                results = list(executor.map(run, resolved_tasks))
     _record_outcomes_usage(packet_dir, results)
     failed = [
         result
@@ -3432,10 +3617,13 @@ def _run_claude_reviewers(
     light: ladder.Rung,
     sequential: bool,
     cwd: Path,
+    tasks: Sequence[ReviewTask] | None = None,
 ) -> int:
     kind = manifest.kind
-    tasks = _scripted_review_tasks(manifest, packet_dir)
-    if not tasks:
+    resolved_tasks = (
+        list(tasks) if tasks is not None else _scripted_review_tasks(manifest, packet_dir)
+    )
+    if not resolved_tasks:
         click.echo("No Claude reviewer needed for this review.")
         return 0
     packet_dir = Path(manifest.output_dir)
@@ -3443,7 +3631,7 @@ def _run_claude_reviewers(
     logs_dir.mkdir(parents=True, exist_ok=True)
     tracked_state_before = _tracked_worktree_state(cwd)
     click.echo(
-        f"Running {len(tasks)} Claude reviewer(s)"
+        f"Running {len(resolved_tasks)} Claude reviewer(s)"
         f"{' sequentially' if sequential else ' in parallel'} for {kind} review."
     )
     with _reviewer_read_root(manifest, repo=cwd) as tree:
@@ -3462,12 +3650,12 @@ def _run_claude_reviewers(
             )
 
         if sequential:
-            results = [run(task) for task in tasks]
+            results = [run(task) for task in resolved_tasks]
         else:
             with concurrent.futures.ThreadPoolExecutor(
-                max_workers=min(len(tasks), MAX_PARALLEL_REVIEWERS)
+                max_workers=min(len(resolved_tasks), MAX_PARALLEL_REVIEWERS)
             ) as executor:
-                results = list(executor.map(run, tasks))
+                results = list(executor.map(run, resolved_tasks))
     _record_outcomes_usage(packet_dir, results)
     failed = [
         result
@@ -3504,10 +3692,13 @@ def _run_antigravity_reviewers(
     sequential: bool,
     cwd: Path,
     preflighted: bool = False,
+    tasks: Sequence[ReviewTask] | None = None,
 ) -> tuple[int, str | None]:
     kind = manifest.kind
-    tasks = _scripted_review_tasks(manifest, packet_dir)
-    if not tasks:
+    resolved_tasks = (
+        list(tasks) if tasks is not None else _scripted_review_tasks(manifest, packet_dir)
+    )
+    if not resolved_tasks:
         click.echo("No Antigravity reviewer needed for this review.")
         return 0, None
     if not preflighted:
@@ -3517,7 +3708,7 @@ def _run_antigravity_reviewers(
     logs_dir.mkdir(parents=True, exist_ok=True)
     tracked_state_before = _tracked_worktree_state(cwd)
     click.echo(
-        f"Running {len(tasks)} Antigravity reviewer(s)"
+        f"Running {len(resolved_tasks)} Antigravity reviewer(s)"
         f"{' sequentially' if sequential else ' in parallel'} for {kind} review."
     )
     has_tree = kind == "specialist"
@@ -3551,12 +3742,12 @@ def _run_antigravity_reviewers(
                 )
 
             if sequential:
-                pairs = [run(task) for task in tasks]
+                pairs = [run(task) for task in resolved_tasks]
             else:
                 with concurrent.futures.ThreadPoolExecutor(
-                    max_workers=min(len(tasks), MAX_PARALLEL_REVIEWERS)
+                    max_workers=min(len(resolved_tasks), MAX_PARALLEL_REVIEWERS)
                 ) as executor:
-                    pairs = list(executor.map(run, tasks))
+                    pairs = list(executor.map(run, resolved_tasks))
     except antigravity.AntigravityPreflightError as exc:
         raise click.ClickException(str(exc)) from exc
 
