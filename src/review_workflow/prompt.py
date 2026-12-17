@@ -230,7 +230,7 @@ Return no findings when the diff is a self-contained addition that renames nothi
 
 Flag only real divergences from the documented system, not subjective taste. Consult the design docs only to confirm a specific suspicion.
 If the repository documents no design system for the changed files, or the diff only changes logic or tests with no styling or markup, return no findings.""",
-    "clarity": """Judge whether the changed prose and names in one file can be understood. Prose is a comment, a docstring, or the text of a document. Read them as a competent engineer new to this codebase would: with this file and its code in front of you, and nothing else. You may follow an explicit reference out of the file, such as an imported name or a `:class:` or `:func:` target, because a reader would. A term counts as defined when a name the file imports carries it, or the docstring of the file's package defines it. Judge a name where it is defined, not where it is used. You know nothing about the pull request, its history or the rest of the repository.
+    "clarity": """Judge whether the changed prose and names in each listed file can be understood. Prose is a comment, a docstring, or the text of a document. Read each file on its own as a competent engineer new to this codebase would: with that file and its code in front of you, and nothing else. You may follow an explicit reference out of the file, such as an imported name or a `:class:` or `:func:` target, because a reader would. A term counts as defined when a name the file imports carries it, or the docstring of the file's package defines it. Judge a name where it is defined, not where it is used. You know nothing about the pull request, its history or the rest of the repository.
 
 Judge only the prose passages that contain a changed line, and the names a changed line defines: functions, classes, methods, parameters, variables, constants, fields and keys. Read the rest of the file as context. A changed line that holds neither is not yours to judge, so a change to code alone has no findings.
 
@@ -258,7 +258,7 @@ Do not flag a name that is plain and accurate, or a name the code takes from an 
 
 Do not flag domain terms an engineer knows (IAM, Pub/Sub, SDP), terse comments that are clear, text that is long but clear, spelling, grammar or other style. Outside the shapes above, flag the worst cases, not everything imperfect. No findings is a fine answer.
 
-For each finding, anchor `line` on the passage's or definition's line and set `severity` to low. Give a `title` naming what makes it hard. In `issue`, quote the passage or name and say in one sentence what makes it hard. Flag only: do not suggest a rewrite or another name.""",
+For each finding, set `file` to the exact listed path, anchor `line` on the passage's or definition's line, and set `severity` to low. Give a `title` naming what makes it hard. In `issue`, quote the passage or name and say in one sentence what makes it hard. Flag only: do not suggest a rewrite or another name.""",
     "delta": """Focus exclusively on defects that this delta newly introduces since the previous review, across all review concerns:
 - Behavior regressions, logic errors, or edge-case crashes added by the changed lines.
 - Security exposures, personal-data rule breaks, or schema and contract mismatches added by the changed lines.
@@ -489,22 +489,27 @@ When you cannot carry out these instructions — two of them contradict each oth
 """
 
 
-def clarity_prompt(context: ReviewContext, target: Target, rules: RepositoryRules) -> str:
-    """The clarity prompt for one file, which carries nothing about the change beyond its lines."""
+def clarity_prompt(
+    context: ReviewContext, targets: Sequence[Target], rules: RepositoryRules
+) -> str:
+    """The clarity prompt for one batch of files."""
     review_intent = context.review_intent
     convergence = (
         "Set `convergence` to new, and `prior_finding_id` and `rebuttal` to null.\n\n"
         if review_intent == "implementation-convergence"
         else ""
     )
-    return f"""FILE: {target.path}
-CHANGED LINES: {_line_ranges(target.lines)}
+    files = "\n".join(
+        f"- {target.path} (changed lines: {_line_ranges(target.lines)})" for target in targets
+    )
+    return f"""FILES:
+{files}
 
-The file is in your working directory, at the reviewed version.
+Each file is in your working directory, at the reviewed version.
 
 ---
 
-You are the clarity reviewer for this one file in a parallel review pipeline.
+You are the clarity reviewer for these files in a parallel review pipeline.
 
 {rules.instructions(CLARITY)}
 
@@ -512,7 +517,7 @@ Answer with one JSON object matching this JSON Schema:
 
 {json.dumps(extract_result.specialist_answer_model(review_intent).model_json_schema())}
 
-An empty `findings` list is a pass. Leave `tier` null, and leave `rule` null except where the instructions above say to set it. {convergence}When you cannot carry out these instructions, such as when the file is not readable, set `cannot_review` to the instruction you could not follow, and why. Leave it null otherwise.
+An empty `findings` list is a pass. Set `file` on each finding to the exact path listed above. Leave `tier` null, and leave `rule` null except where the instructions above say to set it. {convergence}When you cannot carry out these instructions, such as when a listed file is not readable, set `cannot_review` to the instruction you could not follow, and why. Leave it null otherwise.
 """
 
 

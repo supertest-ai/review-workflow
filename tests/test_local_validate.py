@@ -353,7 +353,7 @@ def test_a_missing_clarity_result_is_reported_but_leaves_the_review_complete(tmp
         packet_manifest(
             packet_dir,
             str(prompts_dir / "tests.md"),
-            str(prompts_dir / "clarity--money-py.md"),
+            str(prompts_dir / "clarity--1.md"),
             kind="specialist",
             mode="first",
             results_dir=str(results_dir),
@@ -365,6 +365,52 @@ def test_a_missing_clarity_result_is_reported_but_leaves_the_review_complete(tmp
     assert report.status == "complete"
     assert report.verdict == "approve"
     assert report.warnings
+
+
+def test_batched_clarity_results_stay_distinct_while_findings_record_clarity(tmp_path) -> None:
+    packet_dir = tmp_path / "packet"
+    prompts_dir = packet_dir / "prompts"
+    results_dir = packet_dir / "results"
+    prompts_dir.mkdir(parents=True)
+    results_dir.mkdir()
+    (results_dir / "clarity--1.json").write_text(
+        specialist_answer(finding("a.py", 4, "low", "Coined term.", rule="A wh-clause"))
+    )
+    (results_dir / "clarity--2.json").write_text(
+        specialist_answer(finding("b.py", 9, "low", "Unclear pronoun.", rule="A wh-clause"))
+    )
+    write_manifest(
+        packet_manifest(
+            packet_dir,
+            str(prompts_dir / "clarity--1.md"),
+            str(prompts_dir / "clarity--2.md"),
+            kind="specialist",
+            mode="first",
+            results_dir=str(results_dir),
+        )
+    )
+
+    report = local_validate.validate_packet(packet_dir)
+
+    assert report.status == "complete"
+    assert report.verdict == "changes-requested"
+    assert report.specialist_results is not None
+    assert sorted(report.specialist_results) == ["clarity--1", "clarity--2"]
+    assert [(item.specialist, item.id) for item in report.findings] == [
+        ("clarity", "clarity:a.py:4:1"),
+        ("clarity", "clarity:b.py:9:1"),
+    ]
+    summary = local_summary.summarize_packet(
+        packet_dir,
+        dismissals=(
+            local_validate.ResolvedDismissal(
+                id="clarity:a.py:4:1", rationale="term is defined in package docstring"
+            ),
+        ),
+    )
+    assert sorted(local_summary._specialist_results(summary)) == ["clarity--1", "clarity--2"]
+    assert [item.id for item in summary.findings] == ["clarity:b.py:9:1"]
+    assert "| clarity | `b.py:9`" in summary.markdown
 
 
 @pytest.fixture(scope="module")
@@ -606,7 +652,7 @@ def test_convergence_packet_requires_valid_result_from_every_blocking_owner(
         specialists=() if case == "none_packet" else ("delta", "runtime"),
     )
     findings = (
-        [_prior_blocking("clarity--app-py"), _prior_blocking("system-map")]
+        [_prior_blocking("clarity"), _prior_blocking("system-map")]
         if case == "non_owner_blockers"
         else [
             _prior_blocking(

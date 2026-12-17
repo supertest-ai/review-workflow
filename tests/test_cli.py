@@ -40,6 +40,7 @@ from conftest import (
 )
 from pytest_git_guard import GitSandbox, GitSandboxFactory
 from review_workflow import (
+    clarity,
     classify,
     cli,
     diff_findings,
@@ -2876,12 +2877,12 @@ def _clarity_and_tests_packet(tmp_path: Path) -> tuple[Path, local_packet.Packet
     results_dir = packet_dir / "results"
     prompts_dir.mkdir(parents=True)
     results_dir.mkdir()
-    for name in ("tests", "clarity--money-py"):
+    for name in ("tests", "clarity--1"):
         (prompts_dir / f"{name}.md").write_text(f"Review {name}.")
     manifest = packet_manifest(
         packet_dir,
         str(prompts_dir / "tests.md"),
-        str(prompts_dir / "clarity--money-py.md"),
+        str(prompts_dir / "clarity--1.md"),
         head_sha=head,
         results_dir=str(results_dir),
     )
@@ -3591,7 +3592,7 @@ def test_specialists_are_judged_by_the_base_commits_rules_not_the_reviewed_heads
         assert "Tests may pin any literal." not in rendered
 
 
-def test_clarity_reviews_each_changed_file_on_its_own_whatever_triage_says(
+def test_clarity_batches_changed_files_by_budget_whatever_triage_says(
     tmp_path: Path, monkeypatch: MonkeyPatch
 ) -> None:
     repo, _ = _base_with_rules(tmp_path, monkeypatch)
@@ -3601,8 +3602,12 @@ def test_clarity_reviews_each_changed_file_on_its_own_whatever_triage_says(
     repo.write("money.py", "def total(items):\n    # Sums in cents.\n    return sum(items)\n")
     repo.write("logic.py", "def double(x):\n    return 2 * x\n")
     repo.write("NOTES.md", "# Money\n")
+    repo.write(
+        "zeta.py",
+        "".join(f"line_{i} = {i}\n" for i in range(clarity.CLARITY_BATCH_ADDED_LINE_BUDGET)),
+    )
     repo.write("rates.json", "[2]\n")
-    head = repo.commit("comment, notes and rates")
+    head = repo.commit("comment, notes, oversized file and rates")
     diff = repo.run("diff", start, head).stdout
     packet_dir = tmp_path / "packet"
     decision = review_decision(
@@ -3620,11 +3625,31 @@ def test_clarity_reviews_each_changed_file_on_its_own_whatever_triage_says(
         for path in manifest.prompt_paths
         if specialist_of(Path(path).stem) == "clarity"
     }
-    changed = ("money.py", "logic.py", "NOTES.md", "rates.json")
-    assert sorted(
-        path for prompt in clarity_prompts.values() for path in changed if path in prompt
-    ) == sorted(["money.py", "logic.py", "NOTES.md"])
+    assert list(clarity_prompts) == ["clarity--1", "clarity--2"]
+    first_batch = clarity_prompts["clarity--1"]
+    assert (
+        first_batch.index("NOTES.md")
+        < first_batch.index("logic.py")
+        < first_batch.index("money.py")
+    )
+    assert "zeta.py" not in first_batch
+    assert "rates.json" not in first_batch
+    assert "zeta.py" in clarity_prompts["clarity--2"]
+    assert "money.py" not in clarity_prompts["clarity--2"]
     assert not any(body in prompt or diff in prompt for prompt in clarity_prompts.values())
+
+    data_only_diff = repo.run("diff", start, head, "--", "rates.json").stdout
+    data_only_manifest = local_packet.write_packet(
+        context=review_context(decision),
+        decision=decision,
+        pr_payload=pr_payload(title="T", body=body, diff=data_only_diff),
+        output_dir=tmp_path / "data-only-packet",
+    )
+    assert not [
+        path
+        for path in data_only_manifest.prompt_paths
+        if specialist_of(Path(path).stem) == "clarity"
+    ]
 
     result_path = packet_dir / "triage-result.json"
     result_path.write_text(
@@ -3641,9 +3666,11 @@ def test_clarity_reviews_each_changed_file_on_its_own_whatever_triage_says(
 
     assert result.exit_code == 0, result.output
     applied = json.loads((packet_dir / "manifest.json").read_text())
-    assert sorted(Path(path).stem for path in applied["prompt_paths"]) == sorted(
-        ["tests", *clarity_prompts]
-    )
+    assert sorted(Path(path).stem for path in applied["prompt_paths"]) == [
+        "clarity--1",
+        "clarity--2",
+        "tests",
+    ]
 
 
 def test_a_packet_with_no_reviewers_finishes_even_while_the_driver_is_blocked(

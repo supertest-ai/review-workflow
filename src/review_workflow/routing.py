@@ -25,8 +25,7 @@ DEFAULT_FULL_SPECIALISTS: tuple[str, ...] = (
     "clarity",
 )
 
-# Reviews each changed file's new comments and docstrings on its own, so the
-# packet holds one prompt per file, named ``clarity--<file>``.
+# Packs changed files into budgeted prompts named ``clarity--<n>``.
 CLARITY = "clarity"
 # Convergence-only reviewer for local re-reviews under escape-hatch thresholds.
 DELTA = "delta"

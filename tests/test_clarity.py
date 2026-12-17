@@ -41,14 +41,44 @@ def test_data_files_that_hold_no_prose_are_not_reviewed() -> None:
     assert [target.path for target in clarity.targets(diff)] == ["README.md"]
 
 
+def test_batches_pack_files_by_added_line_budget_without_splitting() -> None:
+    budget = clarity.CLARITY_BATCH_ADDED_LINE_BUDGET
+    half = budget // 2
+    exact_fit = [
+        clarity.Target(path="a.py", lines=list(range(1, half + 1))),
+        clarity.Target(path="b.py", lines=list(range(1, budget - half + 1))),
+        clarity.Target(path="c.py", lines=[1]),
+        clarity.Target(path="d.py", lines=list(range(1, budget + 6))),
+        clarity.Target(path="e.py", lines=[1, 2]),
+    ]
+
+    assert clarity.batches([]) == []
+    assert [[target.path for target in batch] for batch in clarity.batches(exact_fit)] == [
+        ["a.py", "b.py"],
+        ["c.py"],
+        ["d.py"],
+        ["e.py"],
+    ]
+
+
 @pytest.mark.parametrize(("rule", "blocks"), [(None, False), ("A wh-clause", True)])
 def test_a_clarity_finding_blocks_only_when_it_names_a_shape(
     rule: str | None, blocks: bool
 ) -> None:
-    answer = extract_result.SpecialistAnswer.model_validate_json(
+    batched = extract_result.SpecialistAnswer.model_validate_json(
+        specialist_answer(
+            finding("alpha.py", 3, "low", "Coined term.", rule=rule),
+            finding("money.py", 7, "high", "`reverse`: reverse what?", rule=rule),
+        )
+    )
+    shifted = extract_result.SpecialistAnswer.model_validate_json(
         specialist_answer(finding("money.py", 7, "high", "`reverse`: reverse what?", rule=rule))
     )
 
-    [reported] = extract_result.findings_from_answer(answer, "clarity--money-py")
+    _, from_batch_one = extract_result.findings_from_answer(batched, "clarity--1")
+    [from_batch_two] = extract_result.findings_from_answer(shifted, "clarity--2")
 
-    assert reported.blocking is blocks
+    assert from_batch_one.blocking is blocks
+    assert from_batch_one.specialist == "clarity"
+    assert from_batch_one.id == from_batch_two.id == "clarity:money.py:7:1"
+    assert from_batch_two.specialist == "clarity"

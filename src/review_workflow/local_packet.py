@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import hashlib
-import re
 import shutil
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Literal
@@ -302,9 +300,12 @@ def write_packet(
             )
             for specialist in _specialists(decision):
                 if specialist == CLARITY:
-                    for target in clarity.targets(pr_payload.diff) if pr_payload else ():
-                        prompt_path = prompts_dir / f"{CLARITY}--{_slug(target.path)}.md"
-                        prompt_path.write_text(prompt_module.clarity_prompt(context, target, rules))
+                    batches = (
+                        clarity.batches(clarity.targets(pr_payload.diff)) if pr_payload else []
+                    )
+                    for index, batch in enumerate(batches, start=1):
+                        prompt_path = prompts_dir / f"{CLARITY}--{index}.md"
+                        prompt_path.write_text(prompt_module.clarity_prompt(context, batch, rules))
                         prompt_paths.append(str(prompt_path))
                     continue
                 rendered = prompt_module.specialist_prompt(context, specialist, pr_payload, rules)
@@ -398,12 +399,6 @@ def _clear_generated_packet_paths(output_dir: Path, prompts_dir: Path, results_d
         path = output_dir / filename
         if path.exists():
             path.unlink()
-
-
-def _slug(path: str) -> str:
-    # The hash keeps paths that read alike, such as a/b.py and a-b.py, apart.
-    readable = re.sub(r"[^A-Za-z0-9_]+", "-", path).strip("-")
-    return f"{readable}-{hashlib.sha256(path.encode()).hexdigest()[:8]}"
 
 
 def _select_command_specialists(base: str, reviewed: str) -> list[str]:

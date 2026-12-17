@@ -92,7 +92,7 @@ def test_failed_artifact_includes_declined_blocking_owners_and_excludes_clarity_
     None
 ):
     declined_security = recorded_finding("security", _CLI_PATH, 10, title="Declined blocker")
-    clarity_blocker = recorded_finding("clarity--cli-py", _CLI_PATH, 20, title="Prose rule break")
+    clarity_blocker = recorded_finding("clarity", _CLI_PATH, 20, title="Prose rule break")
     command_blocker = recorded_finding("system-map", _CLI_PATH, 30, title="Gate failed")
     advisory_economy = recorded_finding("economy", _CLI_PATH, 40, severity="low", title="Nit")
     advisory_economy.blocking = False

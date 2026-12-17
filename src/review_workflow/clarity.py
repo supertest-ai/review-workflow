@@ -5,6 +5,13 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from pathlib import PurePosixPath
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+CLARITY_BATCH_ADDED_LINE_BUDGET = 200
+"""Maximum added lines packed into one clarity prompt before starting another."""
 
 _HUNK = re.compile(r"^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 # Data formats that hold no comments or prose for a reader to misread.
@@ -28,6 +35,24 @@ def targets(diff: str) -> list[Target]:
         if PurePosixPath(path).suffix not in _DATA_SUFFIXES
         and PurePosixPath(path).name not in _LOCKFILES
     ]
+
+
+def batches(targets: Sequence[Target]) -> list[list[Target]]:
+    """Pack changed files into clarity prompts within the added-line budget."""
+    packed: list[list[Target]] = []
+    current: list[Target] = []
+    current_lines = 0
+    for target in targets:
+        target_lines = len(target.lines)
+        if current and current_lines + target_lines > CLARITY_BATCH_ADDED_LINE_BUDGET:
+            packed.append(current)
+            current = []
+            current_lines = 0
+        current.append(target)
+        current_lines += target_lines
+    if current:
+        packed.append(current)
+    return packed
 
 
 def added_lines(diff: str) -> dict[str, set[int]]:

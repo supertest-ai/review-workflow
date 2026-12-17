@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 from typing import TYPE_CHECKING, Literal, assert_never
 
 from pydantic import BaseModel, ConfigDict
@@ -122,7 +123,11 @@ def findings_from_answer(
     decline_blocking_anchors: Collection[tuple[str, int]] = (),
 ) -> list[NormalizedFinding]:
     """Each reported finding with its priority, blocking decision and comment body."""
+    # Record batched clarity prompts under `clarity` with per-file ordinals so
+    # a file's finding IDs do not change when the file shifts between batches.
+    specialist = specialist_of(specialist)
     findings: list[NormalizedFinding] = []
+    per_file_counts: Counter[str] = Counter()
     for reported in answer.findings:
         severity = reported.severity
         tier = reported.tier
@@ -130,7 +135,12 @@ def findings_from_answer(
         file = reported.file.strip()
         title = reported.title.strip()
         issue = reported.issue.strip()
-        finding_id = f"{specialist}:{file}:{reported.line}:{len(findings) + 1}"
+        if specialist == CLARITY:
+            per_file_counts[file] += 1
+            ordinal = per_file_counts[file]
+        else:
+            ordinal = len(findings) + 1
+        finding_id = f"{specialist}:{file}:{reported.line}:{ordinal}"
         breaks_rule = rule is not None or specialist == "economy"
         blocking = breaks_rule or (severity in {"high", "medium"} and tier != "opinion")
         same_anchor_blocker = False
@@ -167,7 +177,7 @@ def findings_from_answer(
                     assert_never(reported.convergence)
 
         # Clarity is advisory except for the shapes its prompt names, which it reports with `rule` set.
-        if specialist_of(specialist) == CLARITY and rule is None:
+        if specialist == CLARITY and rule is None:
             blocking = False
         priority = SEVERITY_TO_PRIORITY[severity]
         if blocking and priority == "P3":
