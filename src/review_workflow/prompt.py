@@ -241,8 +241,9 @@ Flag prose only when that reader could not understand it without great effort:
 - Clauses chained with semicolons, dashes and parentheses until the point is lost.
 - A claim you cannot restate in one plain sentence even after reading the code.
 
-Flag these shapes even when the reader could work the meaning out, and set `rule` to the shape's first words, such as "A wh-clause":
-- A wh-clause or placeholder noun in place of a noun the writer could name, such as "tells it what the participant presses", "reads where the study stands" or "the thing that runs it". A real question may use these words.
+Flag these shapes even when the reader could work the meaning out, and set `rule` to the shape's first words, such as "Vague wording":
+- Vague wording where a specific word exists, such as "what they click" or "the thing they click" for "the Save button".
+- Stiff, abstract wording, such as "name your changes and the answers you need from them" for "tell them what changed and ask for feedback".
 - A thing given a person's verb that hides who acts and by which mechanism, such as "the page tells the interviewer".
 - A second claim attached by a comma, colon or dash instead of written as its own sentence, such as ", by the ids you write into the source" or ", not what they press".
 - A pronoun whose noun is not in its own sentence or the one before.
