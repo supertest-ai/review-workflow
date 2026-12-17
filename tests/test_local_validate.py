@@ -14,9 +14,10 @@ from conftest import (
     thread_item,
     write_manifest,
 )
-from review_workflow import diff_findings, local_validate
+from review_workflow import diff_findings, local_summary, local_validate, run_artifact
 from review_workflow.follow_up import FollowUpAnswer, FollowUpDecision
 from review_workflow.local_packet import PacketManifest
+from review_workflow.renderers import github_pr
 from review_workflow.routing import DiffRuleConfig
 
 if TYPE_CHECKING:
@@ -376,6 +377,7 @@ def diagnostic_packet(tmp_path_factory: pytest.TempPathFactory) -> Path:
         "codex-logs/security.last-message.md",
         "codex-logs/security.stderr.log",
         "claude-logs/security.stderr.log",
+        "command-logs/security.stderr.log",
     ],
 )
 def test_missing_result_reports_the_reviewers_diagnostic(
@@ -432,3 +434,124 @@ def test_validate_specialist_derives_verdict_from_complete_results(
     assert report.verdict == verdict
     assert report.status == "complete"
     assert report.blocking_count == blocking_count
+
+
+def test_command_specialist_validates_as_plain_specialist_answer_on_convergence(tmp_path) -> None:
+    packet_dir = tmp_path / "packet"
+    results_dir = packet_dir / "results"
+    results_dir.mkdir(parents=True)
+    manifest = packet_manifest(
+        packet_dir,
+        "prompts/tests.md",
+        kind="specialist",
+        mode="escalated",
+        review_intent="implementation-convergence",
+    )
+    manifest.command_specialists = ["system-map"]
+    write_manifest(manifest)
+
+    # Model specialist uses ConvergenceAnswer; command specialist stays plain SpecialistAnswer.
+    (results_dir / "tests.json").write_text(NO_ISSUES)
+    (results_dir / "system-map.json").write_text(
+        specialist_answer(
+            finding(
+                "docs/SYSTEM-MAP.html",
+                12,
+                "high",
+                "Student could not locate the new queue consumer.",
+                title="System map missing queue consumer",
+            )
+        )
+    )
+
+    report = local_validate.validate_packet(packet_dir)
+
+    assert report.status == "complete"
+    assert report.verdict == "changes-requested"
+    assert report.valid is False
+    assert report.blocking_count == 1
+    assert report.specialists == ["tests", "system-map"]
+    assert report.specialist_results is not None
+    assert report.specialist_results["system-map"].status == "findings"
+
+    summary = local_summary.summarize_packet(packet_dir)
+    assert "system-map" in summary.markdown
+    assert "System map missing queue consumer" in summary.markdown
+    pr_markdown = github_pr.build_summary(
+        context=local_summary._github_context(summary),
+        results=local_summary._specialist_results(summary),
+        findings=local_summary._findings(summary),
+        missing=summary.missing_results,
+        unparseable=summary.malformed_results,
+        posted=0,
+        skipped=0,
+        unposted=[],
+        failed=[],
+        from_cache=True,
+        verdict=summary.verdict,
+    )
+    assert "`system-map`" in pr_markdown
+    assert "System map missing queue consumer" in pr_markdown
+
+    run = run_artifact.build_review_run(summary, publication_level="level_0_local")
+    assert [entry.name for entry in run.specialists] == ["system-map", "tests"]
+
+
+@pytest.mark.parametrize(
+    "command_result",
+    [
+        pytest.param(None, id="missing"),
+        pytest.param("not json", id="invalid-json"),
+        pytest.param(
+            specialist_answer(cannot_review="missing model credentials"),
+            id="cannot-review",
+        ),
+        pytest.param(
+            json.dumps(
+                {
+                    "cannot_review": None,
+                    "findings": [
+                        {
+                            "file": "a.py",
+                            "line": 1,
+                            "severity": "low",
+                            "tier": None,
+                            "rule": None,
+                            "title": "Extra convergence fields",
+                            "issue": "Command answers must stay plain SpecialistAnswer.",
+                            "convergence": "new",
+                            "prior_finding_id": None,
+                            "rebuttal": None,
+                        }
+                    ],
+                }
+            ),
+            id="convergence-fields-rejected",
+        ),
+    ],
+)
+def test_command_specialist_incomplete_or_malformed_result_blocks(
+    tmp_path, command_result: str | None
+) -> None:
+    packet_dir = tmp_path / "packet"
+    results_dir = packet_dir / "results"
+    results_dir.mkdir(parents=True)
+    manifest = packet_manifest(
+        packet_dir,
+        "prompts/tests.md",
+        kind="specialist",
+        mode="escalated",
+        review_intent="implementation-convergence",
+    )
+    manifest.command_specialists = ["system-map"]
+    write_manifest(manifest)
+    (results_dir / "tests.json").write_text(NO_ISSUES)
+    if command_result is not None:
+        (results_dir / "system-map.json").write_text(command_result)
+
+    report = local_validate.validate_packet(packet_dir)
+
+    assert report.status == "incomplete"
+    assert report.verdict is None
+    assert report.valid is False
+    assert local_validate.evidence_incomplete(report)

@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import fnmatch
+import subprocess
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from review_workflow.git_environment import clean_git_env
 
 DEFAULT_FULL_SPECIALISTS: tuple[str, ...] = (
     "security",
@@ -25,6 +28,10 @@ DEFAULT_FULL_SPECIALISTS: tuple[str, ...] = (
 # Reviews each changed file's new comments and docstrings on its own, so the
 # packet holds one prompt per file, named ``clarity--<file>``.
 CLARITY = "clarity"
+RESERVED_COMMAND_SPECIALIST_NAMES: frozenset[str] = frozenset(DEFAULT_FULL_SPECIALISTS) | {
+    "delta",
+    CLARITY,
+}
 
 
 def specialist_of(prompt_name: str) -> str:
@@ -186,6 +193,36 @@ class DiffRuleConfig(_Config):
     changed_only: bool = False
 
 
+class CommandSpecialistConfig(_Config):
+    """One :code:`[[command_specialists]]` entry: a repo-owned executable review gate."""
+
+    name: str = Field(min_length=1)
+    paths: tuple[str, ...] = Field(min_length=1)
+    command: tuple[str, ...] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _validate_command_specialist(self) -> CommandSpecialistConfig:
+        if not self.name.strip() or self.name != self.name.strip():
+            raise ValueError(f"command_specialists.name must not be blank: {self.name!r}")
+        if "--" in self.name or "/" in self.name or "\\" in self.name:
+            raise ValueError(
+                f"command_specialists.name must not contain '--', '/' or '\\': {self.name!r}"
+            )
+        if self.name in RESERVED_COMMAND_SPECIALIST_NAMES:
+            raise ValueError(
+                f"command_specialists.name collides with a reserved specialist: {self.name!r}"
+            )
+        if any(not pattern for pattern in self.paths):
+            raise ValueError("command_specialists.paths entries must be non-empty globs")
+        if any(not arg for arg in self.command):
+            raise ValueError("command_specialists.command entries must be non-empty strings")
+        return self
+
+    def matches(self, paths: tuple[str, ...]) -> bool:
+        """True when any path matches one of this command's globs."""
+        return RoutingRule(name=self.name, paths=self.paths, specialists=()).matches(paths)
+
+
 class GhConfig(_Config):
     """The :code:`[gh]` table."""
 
@@ -208,7 +245,22 @@ class ReviewWorkflowConfig(_Config):
     gh: GhConfig = GhConfig()
     claude: ClaudeConfig = ClaudeConfig()
     diff_rules: tuple[DiffRuleConfig, ...] = ()
+    command_specialists: tuple[CommandSpecialistConfig, ...] = ()
     prompts: dict[str, Any] = {}
+
+    @model_validator(mode="after")
+    def _command_specialists_are_unique(self) -> ReviewWorkflowConfig:
+        seen: set[str] = set()
+        configured = set(self.local_convergence.full_specialists)
+        for spec in self.command_specialists:
+            if spec.name in configured:
+                raise ValueError(
+                    f"command_specialists.name collides with full_specialists: {spec.name!r}"
+                )
+            if spec.name in seen:
+                raise ValueError(f"duplicate command_specialists.name: {spec.name!r}")
+            seen.add(spec.name)
+        return self
 
 
 def parse_repo_config(config: str) -> ReviewWorkflowConfig:
@@ -222,6 +274,35 @@ def load_repo_config(start: Path | None = None) -> ReviewWorkflowConfig:
     if path is None:
         return ReviewWorkflowConfig()
     return parse_repo_config(path.read_text())
+
+
+def load_repo_config_at(base: str, *, cwd: Path | None = None) -> ReviewWorkflowConfig:
+    """Read :code:`.review-workflow.toml` from git revision *base*, or defaults when absent."""
+    prefix = ["git", "-C", str(cwd)] if cwd is not None else ["git"]
+    env = clean_git_env()
+    try:
+        listed = subprocess.run(
+            [*prefix, "ls-tree", "--full-tree", "--name-only", base, "--", ".review-workflow.toml"],
+            check=True,
+            capture_output=True,
+            text=True,
+            env=env,
+        ).stdout
+    except subprocess.CalledProcessError as error:
+        raise ValueError(
+            f"Cannot read .review-workflow.toml at branch base {base}: {error.stderr.strip()} "
+            "Fetch the base branch and run the review again."
+        ) from error
+    if not listed.strip():
+        return ReviewWorkflowConfig()
+    content = subprocess.run(
+        [*prefix, "show", f"{base}:.review-workflow.toml"],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=env,
+    ).stdout
+    return parse_repo_config(content)
 
 
 def _parse_config(raw: dict[str, Any]) -> LocalConvergenceRouting:

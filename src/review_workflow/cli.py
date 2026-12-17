@@ -10,6 +10,7 @@ import json
 import os
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -64,6 +65,7 @@ from review_workflow.routing import (
     DEFAULT_FULL_SPECIALISTS,
     LocalConvergenceRouting,
     load_repo_config,
+    load_repo_config_at,
     parse_local_convergence_routing,
     specialist_of,
 )
@@ -435,6 +437,51 @@ def local_packet_command(
     )
     _record_latest_local_review_dir(packet_dir)
     click.echo(manifest.model_dump_json(indent=2, exclude_unset=True))
+
+
+@local.command("run-commands")
+@click.option(
+    "--packet-dir",
+    type=click.Path(path_type=Path),
+    required=True,
+)
+@click.option(
+    "--driver",
+    "review_driver",
+    type=click.Choice(ladder.DRIVERS),
+    envvar="REVIEW_DRIVER",
+    default=None,
+    help="Use only this driver's rungs for REVIEW_PREFERRED and REVIEW_LIGHT_PREFERRED.",
+)
+@click.option("--claude-bin", default="claude", show_default=True)
+@click.option("--codex-bin", default="codex", show_default=True)
+@click.option("--antigravity-bin", default="agy", show_default=True)
+def local_run_commands_command(
+    *,
+    packet_dir: Path,
+    review_driver: local_run.DriverChoice | None,
+    claude_bin: str,
+    codex_bin: str,
+    antigravity_bin: str,
+) -> None:
+    """Run the command specialists listed in a packet's manifest."""
+
+    manifest = _load_packet_manifest(packet_dir)
+    if manifest is None:
+        raise click.ClickException(f"Missing or invalid manifest.json in {packet_dir}.")
+    models = _load_ladder()
+    exit_code = _run_command_specialists(
+        manifest=manifest,
+        packet_dir=packet_dir,
+        cwd=Path.cwd(),
+        models=models,
+        driver=review_driver,
+        claude_bin=claude_bin,
+        codex_bin=codex_bin,
+        antigravity_bin=antigravity_bin,
+    )
+    if exit_code:
+        _exit(exit_code)
 
 
 def _write_local_packet(
@@ -1110,6 +1157,31 @@ def _load_ladder() -> ladder.Ladder:
         raise click.ClickException(str(exc)) from exc
 
 
+def _driver_unusable(
+    name: str,
+    *,
+    claude_bin: str,
+    codex_bin: str,
+    antigravity_bin: str,
+    blocks: list[driver_quota.QuotaBlock] | None = None,
+) -> str | None:
+    block = driver_quota.active_block(name, state_dir=driver_quota.state_dir())
+    if block is not None:
+        if blocks is not None:
+            blocks.append(block)
+        return f"out of quota until {block.reset_at:%Y-%m-%d %H:%M %Z}"
+    if name == "codex" and os.environ.get("HARNESS_AGENT_DRIVER"):
+        return None
+    try:
+        if name == "antigravity":
+            antigravity.resolve_bin(antigravity_bin)
+        else:
+            _pinned_driver_bin(claude_bin if name == "claude" else codex_bin)
+    except (antigravity.AntigravityPreflightError, click.ClickException) as exc:
+        return f"its CLI is not installed ({exc})"
+    return None
+
+
 def _choose_rung(
     models: ladder.Ladder,
     driver: str | None,
@@ -1128,20 +1200,13 @@ def _choose_rung(
     blocks: list[driver_quota.QuotaBlock] = []
 
     def unusable(name: str) -> str | None:
-        block = driver_quota.active_block(name, state_dir=driver_quota.state_dir())
-        if block is not None:
-            blocks.append(block)
-            return f"out of quota until {block.reset_at:%Y-%m-%d %H:%M %Z}"
-        if name == "codex" and harness:
-            return None
-        try:
-            if name == "antigravity":
-                antigravity.resolve_bin(antigravity_bin)
-            else:
-                _pinned_driver_bin(claude_bin if name == "claude" else codex_bin)
-        except (antigravity.AntigravityPreflightError, click.ClickException) as exc:
-            return f"its CLI is not installed ({exc})"
-        return None
+        return _driver_unusable(
+            name,
+            claude_bin=claude_bin,
+            codex_bin=codex_bin,
+            antigravity_bin=antigravity_bin,
+            blocks=blocks,
+        )
 
     # The harness reviews in Codex's place, with the model it names.
     rung, notes = ladder.first_usable(
@@ -2612,6 +2677,32 @@ def _execute_scripted_local_review(
         packet_dir=packet_dir,
         driver_is_blocked=rung is None,
     )
+    # Run command specialists before triage and before any driver handoff.
+    # Under GITHUB_ACTIONS=true, _run_command_specialists stops before model
+    # calls start. Local runs write command results before any model driver
+    # check so in-session finalization still has them.
+    command_exit = _run_command_specialists(
+        manifest=manifest,
+        packet_dir=packet_dir,
+        cwd=Path.cwd(),
+        models=models,
+        driver=review_driver,
+        claude_bin=claude_bin,
+        codex_bin=codex_bin,
+        antigravity_bin=antigravity_bin,
+    )
+    if command_exit:
+        manifest.review_origin = "ci" if os.environ.get("GITHUB_ACTIONS") == "true" else "local"
+        (packet_dir / "manifest.json").write_text(
+            manifest.model_dump_json(indent=2, exclude_unset=True)
+        )
+        _, validation_json = _finalize_and_echo_scripted_review(
+            packet_dir=packet_dir,
+            json_output=json_output,
+            markdown_output=markdown_output,
+            dismissals=dismiss_finding,
+        )
+        _exit(command_exit, detail=_validation_pointer(validation_json))
     # Neither the handoff nor a packet with no reviewers launches a driver.
     if rung is not None and manifest.kind != "none":
         claude_bin, codex_bin, antigravity_bin = _prepare_driver_bins(
@@ -2681,21 +2772,13 @@ def _execute_scripted_local_review(
             cwd=Path.cwd(),
         )
     )
-    validation_json = packet_dir / "local-validation.json"
-    summary_json = json_output or packet_dir / "local-summary.json"
-    summary_md = markdown_output or packet_dir / "local-summary.md"
-    result = _finalize_local_review(
+    result, validation_json = _finalize_and_echo_scripted_review(
         packet_dir=packet_dir,
-        validation_json=validation_json,
-        json_output=summary_json,
-        markdown_output=summary_md,
+        json_output=json_output,
+        markdown_output=markdown_output,
         dismissals=dismiss_finding,
     )
     summary = result.summary
-    if summary is None:
-        click.echo(result.report.model_dump_json(indent=2, exclude_unset=True))
-    else:
-        click.echo(summary.markdown.rstrip())
     # A reviewer failure (13) or trust violation (12) is the CAUSE; the
     # finalizer's evidence-incomplete (11) is only its downstream symptom. Report
     # the cause, so "the review tooling broke" never reads as "the review has
@@ -2920,6 +3003,278 @@ def _record_latest_local_review_dir(packet_dir: Path) -> None:
     latest_file = scope_dir / "latest"
     with suppress(OSError):
         latest_file.write_text(str(packet_dir) + "\n")
+
+
+def _finalize_and_echo_scripted_review(
+    *,
+    packet_dir: Path,
+    json_output: Path | None,
+    markdown_output: Path | None,
+    dismissals: tuple[local_validate.Dismissal, ...],
+) -> tuple[FinalizeResult, Path]:
+    validation_json = packet_dir / "local-validation.json"
+    result = _finalize_local_review(
+        packet_dir=packet_dir,
+        validation_json=validation_json,
+        json_output=json_output or packet_dir / "local-summary.json",
+        markdown_output=markdown_output or packet_dir / "local-summary.md",
+        dismissals=dismissals,
+    )
+    if result.summary is None:
+        click.echo(result.report.model_dump_json(indent=2, exclude_unset=True))
+    else:
+        click.echo(result.summary.markdown.rstrip())
+    return result, validation_json
+
+
+COMMAND_SPECIALIST_TIMEOUT_SECONDS = 300
+"""Maximum wall-clock runtime for one command specialist execution."""
+
+
+def _record_command_specialist_failure(
+    results_dir: Path, logs_dir: Path, name: str, message: str
+) -> None:
+    (results_dir / f"{name}.json").unlink(missing_ok=True)
+    (logs_dir / f"{name}.stderr.log").write_text(message.rstrip() + "\n", encoding="utf-8")
+    click.echo(f"{name}: {message}", err=True)
+
+
+def _command_specialist_env(
+    *,
+    branch_base_sha: str,
+    reviewed_tree: str,
+    diff_path: Path,
+    models: ladder.Ladder,
+    driver: str | None,
+    claude_bin: str,
+    codex_bin: str,
+    antigravity_bin: str,
+) -> dict[str, str]:
+    usable_cache: dict[str, bool] = {}
+    effective_driver = driver or ("codex" if os.environ.get("HARNESS_AGENT_DRIVER") else None)
+
+    def driver_usable(name: str) -> bool:
+        if name not in usable_cache:
+            usable_cache[name] = (
+                _driver_unusable(
+                    name,
+                    claude_bin=claude_bin,
+                    codex_bin=codex_bin,
+                    antigravity_bin=antigravity_bin,
+                )
+                is None
+            )
+        return usable_cache[name]
+
+    preferred = ",".join(
+        str(rung)
+        for rung in models.preferred
+        if (effective_driver is None or rung.driver == effective_driver)
+        and driver_usable(rung.driver)
+    )
+    light_preferred = ",".join(
+        str(rung)
+        for rung in models.light_preferred
+        if (effective_driver is None or rung.driver == effective_driver)
+        and driver_usable(rung.driver)
+    )
+    return {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": os.environ.get("HOME") or str(Path.home()),
+        "REVIEW_BASE_SHA": branch_base_sha,
+        "REVIEW_TREE_SHA": reviewed_tree,
+        "REVIEW_DIFF_PATH": str(diff_path),
+        "REVIEW_PREFERRED": preferred,
+        "REVIEW_LIGHT_PREFERRED": light_preferred,
+    }
+
+
+def _execute_one_command_specialist(
+    *,
+    name: str,
+    command: tuple[str, ...],
+    reviewed_tree: str,
+    cwd: Path,
+    env: dict[str, str],
+    results_dir: Path,
+    logs_dir: Path,
+) -> bool:
+    result_path = results_dir / f"{name}.json"
+    stderr_log = logs_dir / f"{name}.stderr.log"
+    result_path.unlink(missing_ok=True)
+    stderr_log.unlink(missing_ok=True)
+    with tempfile.TemporaryDirectory(prefix="review-command-tree-") as tree_dir:
+        try:
+            _extract_tree(reviewed_tree, repo=cwd, destination=Path(tree_dir))
+        except click.ClickException as exc:
+            _record_command_specialist_failure(results_dir, logs_dir, name, str(exc))
+            return False
+        try:
+            with subprocess.Popen(
+                list(command),
+                cwd=tree_dir,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            ) as proc:
+                try:
+                    stdout, stderr = proc.communicate(timeout=COMMAND_SPECIALIST_TIMEOUT_SECONDS)
+                except subprocess.TimeoutExpired:
+                    with suppress(ProcessLookupError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    _, stderr = proc.communicate()
+                    detail = (
+                        f"Command specialist timed out after {COMMAND_SPECIALIST_TIMEOUT_SECONDS}s."
+                    )
+                    if stderr and stderr.strip():
+                        detail = f"{detail} {stderr.strip()}"
+                    _record_command_specialist_failure(results_dir, logs_dir, name, detail)
+                    return False
+                except BaseException:
+                    with suppress(ProcessLookupError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    proc.wait()
+                    raise
+                returncode = proc.returncode
+        except OSError as exc:
+            _record_command_specialist_failure(
+                results_dir, logs_dir, name, f"Could not launch command specialist: {exc}"
+            )
+            return False
+    if stderr:
+        stderr_log.write_text(stderr, encoding="utf-8")
+    if returncode != 0:
+        if not stderr.strip():
+            stderr_log.write_text(f"Command exited with code {returncode}.\n", encoding="utf-8")
+        click.echo(f"{name}: exit {returncode} (no result written)", err=True)
+        return False
+    try:
+        extract_result.SpecialistAnswer.model_validate_json(stdout)
+    except ValidationError as exc:
+        detail = f"Command stdout is not a valid SpecialistAnswer: {exc}"
+        if stderr.strip():
+            detail = f"{stderr.rstrip()}\n{detail}"
+        _record_command_specialist_failure(results_dir, logs_dir, name, detail)
+        return False
+    result_path.write_text(stdout, encoding="utf-8")
+    click.echo(f"{name}: exit 0 -> {result_path}")
+    return True
+
+
+def _run_command_specialists(
+    *,
+    manifest: local_packet.PacketManifest,
+    packet_dir: Path,
+    cwd: Path,
+    models: ladder.Ladder,
+    driver: str | None,
+    claude_bin: str,
+    codex_bin: str,
+    antigravity_bin: str,
+) -> int:
+    """Execute the packet's command specialists in isolated extracts of the reviewed tree."""
+
+    names = tuple(manifest.command_specialists)
+    if not names:
+        return 0
+
+    results_dir = packet_dir / manifest.results_dir
+    results_dir.mkdir(parents=True, exist_ok=True)
+    logs_dir = packet_dir / "command-logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+
+    def fail_all(message: str) -> int:
+        for name in names:
+            _record_command_specialist_failure(results_dir, logs_dir, name, message)
+        return EXIT_SUBPROCESS_FAILURE
+
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        return fail_all(
+            "Command specialists never execute on CI; "
+            "run the review locally so CI can restore the cached packet."
+        )
+    if not manifest.branch_base_sha:
+        return fail_all("Cannot run command specialist without branch_base_sha.")
+    try:
+        specs = {
+            spec.name: spec
+            for spec in load_repo_config_at(manifest.branch_base_sha, cwd=cwd).command_specialists
+        }
+    except (ValueError, ValidationError) as exc:
+        return fail_all(
+            f"Could not load command specialists at {manifest.branch_base_sha[:12]}: {exc}"
+        )
+
+    reviewed_tree = manifest.review_tree_sha or manifest.head_sha
+    try:
+        diff_text = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(cwd),
+                "diff",
+                "--no-ext-diff",
+                "--no-color",
+                manifest.branch_base_sha,
+                reviewed_tree,
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            env=clean_git_env(),
+        ).stdout
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or exc.stdout or str(exc)).strip()
+        return fail_all(f"Could not build whole-branch diff for command specialists: {detail}")
+
+    failed = False
+    tracked_state_before = _tracked_worktree_state(cwd)
+    with tempfile.TemporaryDirectory(prefix="review-command-diff-") as diff_dir:
+        diff_path = Path(diff_dir) / "branch.diff"
+        diff_path.write_text(diff_text, encoding="utf-8")
+        env = _command_specialist_env(
+            branch_base_sha=manifest.branch_base_sha,
+            reviewed_tree=reviewed_tree,
+            diff_path=diff_path,
+            models=models,
+            driver=driver,
+            claude_bin=claude_bin,
+            codex_bin=codex_bin,
+            antigravity_bin=antigravity_bin,
+        )
+        for name in names:
+            spec = specs.get(name)
+            if spec is None:
+                _record_command_specialist_failure(
+                    results_dir,
+                    logs_dir,
+                    name,
+                    f"Command specialist `{name}` is not declared at {manifest.branch_base_sha[:12]}.",
+                )
+                failed = True
+                continue
+            if not _execute_one_command_specialist(
+                name=name,
+                command=spec.command,
+                reviewed_tree=reviewed_tree,
+                cwd=cwd,
+                env=env,
+                results_dir=results_dir,
+                logs_dir=logs_dir,
+            ):
+                failed = True
+
+    if _tracked_worktree_state(cwd) != tracked_state_before:
+        for name in names:
+            (results_dir / f"{name}.json").unlink(missing_ok=True)
+        click.echo(
+            "A command specialist modified tracked source files; refusing to trust this review."
+        )
+        return EXIT_TRUST_VIOLATION
+    return EXIT_SUBPROCESS_FAILURE if failed else 0
 
 
 def _run_scripted_reviewers(

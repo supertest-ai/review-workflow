@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel
 
-from review_workflow import clarity, diff_findings, follow_up
+from review_workflow import clarity, diff_findings, follow_up, governance, routing
 from review_workflow import prompt as prompt_module
 from review_workflow.classify import (
     ReviewIntent,
@@ -237,6 +237,8 @@ class PacketManifest(BaseModel):
     # Read off the whole branch, not this pass's diff, so a convergence pass
     # and a packet restored from cache still carry them.
     diff_rule_findings: list[NormalizedFinding] = []
+    # Kept out of prompt_paths so triage and model task builders never see them.
+    command_specialists: list[str] = []
 
 
 def write_packet(
@@ -308,6 +310,12 @@ def write_packet(
         case _:
             pass
 
+    reviewed_ref = context.review_tree_sha or context.head_sha
+    command_specialists = (
+        _select_command_specialists(context.branch_base_sha, reviewed_ref)
+        if packet_kind == "specialist" and context.branch_base_sha
+        else []
+    )
     manifest = PacketManifest(
         packet_version=1,
         kind=packet_kind,
@@ -331,11 +339,10 @@ def write_packet(
         results_dir="results",
         prompt_paths=[str(Path(p).relative_to(output_dir)) for p in prompt_paths],
         result_contract=_result_contract(packet_kind),
-        diff_rule_findings=diff_findings.between(
-            context.branch_base_sha, context.review_tree_sha or context.head_sha
-        )
+        diff_rule_findings=diff_findings.between(context.branch_base_sha, reviewed_ref)
         if context.branch_base_sha
         else [],
+        command_specialists=command_specialists,
     )
     (output_dir / "manifest.json").write_text(
         manifest.model_dump_json(indent=2, exclude_unset=True)
@@ -378,6 +385,14 @@ def _slug(path: str) -> str:
     return f"{readable}-{hashlib.sha256(path.encode()).hexdigest()[:8]}"
 
 
+def _select_command_specialists(base: str, reviewed: str) -> list[str]:
+    specs = routing.load_repo_config_at(base).command_specialists
+    if not specs:
+        return []
+    changed = tuple(governance.changed_paths(base, reviewed))
+    return [spec.name for spec in specs if spec.matches(changed)]
+
+
 def _specialists(decision: ReviewDecisionRecord) -> list[str]:
     return [item for item in decision.specialists if item]
 
@@ -402,6 +417,16 @@ def _readme(manifest: PacketManifest) -> str:
     target = _target_label(manifest)
     if manifest.kind == "specialist":
         prompt_lines = "\n".join(f"- {path}" for path in manifest.prompt_paths)
+        command_section = ""
+        if manifest.command_specialists:
+            command_lines = "\n".join(f"- `{name}`" for name in manifest.command_specialists)
+            command_section = (
+                "\n\n## Command Specialists\n\n"
+                "Run `review-workflow local run-commands --packet-dir "
+                f"{manifest.output_dir}` to execute these repo-owned gates and write their "
+                f"results to `{manifest.results_dir}/<name>.json`:\n\n"
+                f"{command_lines}"
+            )
         return f"""# Local Review Packet
 
 Mode: `{mode}`
@@ -422,7 +447,7 @@ JSON result to `{manifest.results_dir}/<specialist>.json`. Run each
 `{CLARITY}--*` prompt on a small, fast model such as Claude Haiku. Its findings
 are advisory unless they set `rule`.
 
-{prompt_lines}
+{prompt_lines}{command_section}
 
 After reviewers finish, read all files in `{manifest.results_dir}` and
 categorize findings before changing code. Treat actionable findings the same

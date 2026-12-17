@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 
 from review_workflow import clarity, extract_result
 from review_workflow.git_environment import clean_git_env
-from review_workflow.routing import parse_repo_config
+from review_workflow.routing import load_repo_config_at
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -25,26 +25,17 @@ def between(base: str, reviewed: str) -> list[extract_result.NormalizedFinding]:
 
     The rules are read at *base*, so a branch cannot relax the rules it is judged by.
     """
-
-    def git(*args: str, check: bool = True) -> str:
-        return subprocess.run(
-            ["git", *args], check=check, capture_output=True, text=True, env=clean_git_env()
-        ).stdout
-
-    try:
-        listed = git("ls-tree", "--full-tree", "--name-only", base, "--", ".review-workflow.toml")
-    except subprocess.CalledProcessError as error:
-        raise ValueError(
-            f"Cannot read the diff rules at branch base {base}: {error.stderr.strip()} "
-            "Fetch the base branch and run the review again."
-        ) from error
-    # A repository without the file has no diff rules.
-    if not listed:
-        return []
-    rules = parse_repo_config(git("show", f"{base}:.review-workflow.toml")).diff_rules
+    rules = load_repo_config_at(base).diff_rules
     if not rules:
         return []
-    return findings(git("diff", "--no-ext-diff", "--no-color", base, reviewed), rules)
+    diff = subprocess.run(
+        ["git", "diff", "--no-ext-diff", "--no-color", base, reviewed],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=clean_git_env(),
+    ).stdout
+    return findings(diff, rules)
 
 
 def findings(diff: str, rules: Sequence[DiffRuleConfig]) -> list[extract_result.NormalizedFinding]:

@@ -109,11 +109,14 @@ def stub_repository_rules(monkeypatch) -> None:
 @pytest.fixture
 def fabricated_branch_base(monkeypatch) -> None:
     """For PR packet tests whose head is fabricated; the branch base and what is read there are not under test."""
-    from review_workflow import diff_findings, governance
+    from review_workflow import diff_findings, governance, routing
 
     monkeypatch.setattr(cli, "_recorded_branch_base", lambda _base, *, head_sha: "b" * 40)
     monkeypatch.setattr(governance, "light_routing", lambda routing, **_: routing)
     monkeypatch.setattr(diff_findings, "between", lambda _base, _reviewed: [])
+    monkeypatch.setattr(
+        routing, "load_repo_config_at", lambda _base, **_: routing.ReviewWorkflowConfig()
+    )
 
 
 @pytest.fixture

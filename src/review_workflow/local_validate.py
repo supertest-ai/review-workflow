@@ -250,11 +250,13 @@ def _validate_specialist_packet(packet_dir: Path, manifest: PacketManifest) -> _
             )
         )
 
+    command_specialists = set(manifest.command_specialists)
     for specialist in specialists:
         result_path = results_dir / f"{specialist}.json"
+        is_command = specialist in command_specialists
         # A clarity result is best-effort: its absence or refusal is reported
         # but leaves the packet complete.
-        advisory = specialist_of(specialist) == CLARITY
+        advisory = not is_command and specialist_of(specialist) == CLARITY
         issues = warnings if advisory else errors
         if not result_path.exists():
             if not advisory:
@@ -268,7 +270,9 @@ def _validate_specialist_packet(packet_dir: Path, manifest: PacketManifest) -> _
                 )
             )
             continue
-        result = _parse_specialist_result(result_path, specialist, manifest, decision)
+        result = _parse_specialist_result(
+            result_path, specialist, manifest, decision, is_command=is_command
+        )
         specialist_results[specialist] = result
         match result.status:
             case "cannot_review":
@@ -562,6 +566,8 @@ def _parse_specialist_result(
     specialist: str,
     manifest: PacketManifest,
     decision: ReviewDecisionRecord | None,
+    *,
+    is_command: bool = False,
 ) -> ParsedSpecialistResult:
     result = path.read_text()
 
@@ -582,10 +588,13 @@ def _parse_specialist_result(
             parsed.reason = reason
         return parsed
 
+    answer_model = (
+        extract_result.SpecialistAnswer
+        if is_command
+        else extract_result.specialist_answer_model(manifest.review_intent)
+    )
     try:
-        answer = extract_result.specialist_answer_model(manifest.review_intent).model_validate_json(
-            result
-        )
+        answer = answer_model.model_validate_json(result)
     except ValidationError as exc:
         return parsed("unparseable", reason=_schema_errors(exc))
     # A refusal wins over findings: an unverified pass is worse than no verdict.
@@ -684,29 +693,32 @@ def _invalid_report(
 
 
 def _specialists_from_manifest(manifest: PacketManifest) -> list[str]:
-
     specialists = []
     for raw_path in manifest.prompt_paths:
         path = Path(raw_path)
         if path.stem:
             specialists.append(path.stem)
+    for name in manifest.command_specialists:
+        if name and name not in specialists:
+            specialists.append(name)
     return specialists
 
 
-# Where each driver leaves the text that explains a refusal, most specific
+# Log paths that record each reviewer's refusal diagnostics, most specific
 # first. Codex writes its closing message via ``--output-last-message`` and its
-# launch failures to stderr — a reviewer that never started has only the
-# latter. Claude's own diagnostics land on stderr too (its stdout IS the result
-# file, so it is empty in this case). Antigravity writes a non-structured error
-# or response to last-message.md and its launch errors to stderr. The reviewer
-# dispatcher clears these directories per run, so nothing here can quote an
-# earlier pass.
+# launch failures to stderr. A reviewer that never started leaves only stderr.
+# Claude writes its diagnostics to stderr because its stdout is the result
+# file. Antigravity writes non-structured responses to last-message.md and
+# launch errors to stderr. Command specialists write launch and runtime errors
+# to command-logs. The dispatcher clears these logs per run so no diagnostic
+# quotes an earlier pass.
 _REVIEWER_LOG_FILES = (
     "codex-logs/{specialist}.last-message.md",
     "codex-logs/{specialist}.stderr.log",
     "claude-logs/{specialist}.stderr.log",
     "antigravity-logs/{specialist}.last-message.md",
     "antigravity-logs/{specialist}.stderr.log",
+    "command-logs/{specialist}.stderr.log",
 )
 _REVIEWER_LOG_EXCERPT_CHARS = 500
 _ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
