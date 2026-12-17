@@ -6,7 +6,8 @@ import subprocess
 from typing import TYPE_CHECKING
 
 import pytest
-from review_workflow import governance
+from review_workflow import classify, governance
+from review_workflow.classify import ReviewChangedFile
 from review_workflow.routing import LocalConvergenceRouting, RoutingRule
 
 if TYPE_CHECKING:
@@ -81,7 +82,17 @@ def test_branch_only_inside_light_projects_gets_security_and_compliance(repo: Pa
     paths = ("apps/site/try/index.html",)
     light = set(_ROUTING.full_specialists) & set(_ROUTING.light_specialists)
     assert set(routing.full_specialists) == light
-    assert set(routing.specialists_for(routing.matching_rules(paths))) == light
+    convergence = classify.classify_local_convergence(
+        prior_bot_inline_comments=0,
+        prior_bot_pr_comments=0,
+        latest_bot_activity=None,
+        base_sha="a" * 40,
+        head_sha="b" * 40,
+        files=(ReviewChangedFile(paths[0], "modified", additions=1),),
+        routing=routing,
+    )
+    assert set(convergence.specialists) == light
+    assert "delta" not in convergence.specialists
 
 
 @pytest.mark.parametrize(

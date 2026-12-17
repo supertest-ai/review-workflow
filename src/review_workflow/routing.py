@@ -28,8 +28,10 @@ DEFAULT_FULL_SPECIALISTS: tuple[str, ...] = (
 # Reviews each changed file's new comments and docstrings on its own, so the
 # packet holds one prompt per file, named ``clarity--<file>``.
 CLARITY = "clarity"
+# Convergence-only reviewer for local re-reviews under escape-hatch thresholds.
+DELTA = "delta"
 RESERVED_COMMAND_SPECIALIST_NAMES: frozenset[str] = frozenset(DEFAULT_FULL_SPECIALISTS) | {
-    "delta",
+    DELTA,
     CLARITY,
 }
 
@@ -71,7 +73,6 @@ class FullReviewRule:
 @dataclass(frozen=True)
 class LocalConvergenceRouting:
     full_specialists: tuple[str, ...] = DEFAULT_FULL_SPECIALISTS
-    default_specialists: tuple[str, ...] = ("behavior", "tests")
     light_specialists: tuple[str, ...] = ("security", "compliance")
     max_files_before_full: int = 20
     max_changed_lines_before_full: int = 500
@@ -79,24 +80,22 @@ class LocalConvergenceRouting:
     new_production_files: str = "full"
     rules: tuple[RoutingRule, ...] = ()
     full_review_rules: tuple[FullReviewRule, ...] = ()
+    governance_tier: Literal["full", "light"] = "full"
 
     def matching_rules(self, paths: tuple[str, ...]) -> tuple[RoutingRule, ...]:
         return tuple(rule for rule in self.rules if rule.matches(paths))
 
-    def specialists_for(self, matched_rules: tuple[RoutingRule, ...]) -> tuple[str, ...]:
+    def convergence_specialists(self, owners: tuple[str, ...] = ()) -> tuple[str, ...]:
+        """Specialists for a local re-review under escape-hatch thresholds."""
+        if self.governance_tier == "light":
+            base = self.full_specialists
+        else:
+            base = (DELTA, CLARITY) if CLARITY in self.full_specialists else (DELTA,)
         selected: list[str] = []
-        for rule in matched_rules:
-            for specialist in rule.specialists:
-                if specialist not in selected:
-                    selected.append(specialist)
-        if not selected:
-            selected.extend(self.default_specialists)
-        # Whether clarity has anything to read depends on the diff's comments,
-        # not on its paths, so the packet decides per file.
-        selected.append(CLARITY)
-        return tuple(
-            specialist for specialist in self.full_specialists if specialist in set(selected)
-        )
+        for specialist in (*owners, *base):
+            if specialist not in selected:
+                selected.append(specialist)
+        return tuple(selected)
 
 
 def load_local_convergence_routing(start: Path | None = None) -> LocalConvergenceRouting:
@@ -160,7 +159,10 @@ class LocalConvergenceConfig(_Config):
     """The :code:`[local_convergence]` table."""
 
     full_specialists: tuple[str, ...] = DEFAULT_FULL_SPECIALISTS
-    default_specialists: tuple[str, ...] = LocalConvergenceRouting.default_specialists
+    # Accepted while pre-cutover branch merge bases still carry default_specialists
+    # in .review-workflow.toml. Remove in a cleanup PR once every open PR merges
+    # past this cutover.
+    default_specialists: tuple[str, ...] = ()
     light_specialists: tuple[str, ...] = LocalConvergenceRouting.light_specialists
     escape_hatches: EscapeHatchesConfig = EscapeHatchesConfig()
     rules: tuple[RoutingRuleConfig, ...] = ()
@@ -310,7 +312,6 @@ def _parse_config(raw: dict[str, Any]) -> LocalConvergenceRouting:
     hatches = local.escape_hatches
     return LocalConvergenceRouting(
         full_specialists=local.full_specialists,
-        default_specialists=local.default_specialists,
         light_specialists=local.light_specialists,
         max_files_before_full=hatches.max_files_before_full,
         max_changed_lines_before_full=hatches.max_changed_lines_before_full,

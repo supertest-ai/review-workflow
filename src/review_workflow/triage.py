@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING
 from pydantic import BaseModel, ConfigDict, ValidationError, with_config
 
 from review_workflow.prompt import scoped_rules_section
-from review_workflow.routing import CLARITY, DEFAULT_FULL_SPECIALISTS
+from review_workflow.routing import CLARITY, DEFAULT_FULL_SPECIALISTS, DELTA
 
 if TYPE_CHECKING:
     from review_workflow.local_packet import PrPayload, ReviewContext, ReviewDecisionRecord
@@ -62,7 +62,6 @@ class TriageAudit(BaseModel):
     driver: str | None = None
 
 
-# What each specialist reviewer engages on, keyed by concern name.
 SPECIALIST_CONCERNS: dict[str, str] = {
     "security": (
         "untrusted input crossing a trust boundary; secrets or credentials "
@@ -142,6 +141,7 @@ SPECIALIST_CONCERNS: dict[str, str] = {
         "hardcoded spacing instead of tokens."
     ),
 }
+"""The concerns each specialist reviewer engages on, keyed by specialist name."""
 
 
 # Fail loud at import if SPECIALIST_CONCERNS drifts from the canonical list.
@@ -161,8 +161,10 @@ del _MISSING_CONCERNS
 
 
 def candidates(decision: ReviewDecisionRecord) -> tuple[str, ...]:
-    """The specialists triage decides on: clarity engages per file without it."""
-    return tuple(item for item in decision.specialists if item and item != CLARITY)
+    """The specialists triage decides on. Clarity, delta, and prior blocking owners stay fixed."""
+    prior = decision.prior_review_context
+    fixed = {CLARITY, DELTA, *(prior.blocking_finding_owners() if prior is not None else ())}
+    return tuple(item for item in decision.specialists if item and item not in fixed)
 
 
 def build_triage_prompt(
@@ -268,12 +270,13 @@ def apply_triage(
     decision: ReviewDecisionRecord,
     triage: dict[str, TriageEntry],
 ) -> ReviewDecisionRecord:
-    """Filter :code:`decision.specialists` to the engaged subset.
+    """Filter :code:`decision.specialists` to the engaged subset plus fixed specialists.
 
     A no-op for non-specialist modes (follow_up, no_review, ignored_event).
     For first and escalated modes, returns a new decision with
-    :code:`decision.specialists` narrowed to the engaged subset (original order
-    preserved) plus clarity, which triage does not decide on, and a :code:`decision.triage` audit payload recording every candidate's
+    :code:`decision.specialists` narrowed to the engaged candidates plus every
+    planned specialist triage does not decide on (original order preserved),
+    and a :code:`decision.triage` audit payload recording every candidate's
     engage/skip outcome and reason.
     """
 
@@ -281,6 +284,7 @@ def apply_triage(
         return decision
 
     triaged = list(candidates(decision))
+    triaged_set = set(triaged)
 
     engaged: list[str] = []
     skipped: list[str] = []
@@ -297,10 +301,15 @@ def apply_triage(
         else:
             skipped.append(specialist)
 
-    untriaged = [CLARITY] if CLARITY in decision.specialists else []
+    engaged_set = set(engaged)
+    selected = [
+        item
+        for item in decision.specialists
+        if item and (item not in triaged_set or item in engaged_set)
+    ]
     return decision.model_copy(
         update={
-            "specialists": [*engaged, *untriaged],
+            "specialists": selected,
             "triage": TriageAudit(
                 candidates=triaged, engaged=engaged, skipped=skipped, reasons=reasons
             ),

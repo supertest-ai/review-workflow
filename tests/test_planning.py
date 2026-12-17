@@ -53,15 +53,16 @@ def test_failed_artifact_is_context_not_no_review_baseline() -> None:
     assert plan.review_base_sha == "old123"
     assert plan.decision.mode == "escalated"
     assert plan.decision.review_intent == "implementation-convergence"
-    assert "runtime" in plan.decision.specialists
-    assert "legacy-reviewer" not in plan.decision.specialists
+    assert plan.decision.specialists == ["runtime", "delta", "clarity"]
+    assert plan.decision.escalation_trigger is None
     prior = plan.decision.prior_review_context
     assert prior is not None
     assert prior.findings[0].id == _RUNTIME_FINDING.id
 
 
-def test_failed_artifact_preserves_full_review_escape_hatch() -> None:
-    artifact = _failed_run(_RUNTIME_FINDING)
+def test_failed_artifact_preserves_full_review_escape_hatch_and_adds_delta_owner() -> None:
+    delta_finding = recorded_finding("delta", _CLI_PATH, 366, title="New bug in delta")
+    artifact = _failed_run(_RUNTIME_FINDING, delta_finding)
 
     routing = LocalConvergenceRouting(full_specialists=("security", "runtime", "tests"))
     plan = planning.plan_local_review_from_artifact(
@@ -80,10 +81,76 @@ def test_failed_artifact_preserves_full_review_escape_hatch() -> None:
 
     assert plan is not None
     assert plan.decision.mode == "escalated"
-    assert plan.decision.specialists == list(routing.full_specialists)
+    assert plan.decision.escalation_trigger == "compare_capped"
+    assert plan.decision.specialists == [*routing.full_specialists, "delta"]
     prior = plan.decision.prior_review_context
     assert prior is not None
     assert prior.findings[0].id == _RUNTIME_FINDING.id
+
+
+def test_failed_artifact_includes_declined_blocking_owners_and_excludes_clarity_and_command() -> (
+    None
+):
+    declined_security = recorded_finding("security", _CLI_PATH, 10, title="Declined blocker")
+    clarity_blocker = recorded_finding("clarity--cli-py", _CLI_PATH, 20, title="Prose rule break")
+    command_blocker = recorded_finding("system-map", _CLI_PATH, 30, title="Gate failed")
+    advisory_economy = recorded_finding("economy", _CLI_PATH, 40, severity="low", title="Nit")
+    advisory_economy.blocking = False
+    artifact = LedgerEntry(
+        run_id="failed-run",
+        completed_at="2026-05-19T08:00:00+00:00",
+        head_sha="old123",
+        verdict="changes-requested",
+        status="complete",
+        valid=False,
+        findings=(declined_security, clarity_blocker, command_blocker, advisory_economy),
+        dispositions=(
+            DismissedFinding(
+                id=declined_security.id,
+                finding=declined_security,
+                rationale="Caller validates input.",
+            ),
+        ),
+    )
+
+    plan = planning.plan_local_review_from_artifact(
+        artifact=artifact,
+        reviewed_oid="new123",
+        diff_loader=lambda base, head: (
+            (ReviewChangedFile("docs/example.md", "modified", additions=1),),
+            (ReviewCommit("new123", "docs: clarify", "2026-05-19T09:00:00Z"),),
+        ),
+        routing_loader=lambda: LocalConvergenceRouting(),
+        prior_bot_inline_comments=0,
+        prior_bot_pr_comments=0,
+        latest_bot_activity=None,
+    )
+
+    assert plan is not None
+    assert plan.decision.specialists == ["security", "delta", "clarity"]
+
+
+def test_light_tier_re_review_keeps_light_pair_and_owners_without_delta() -> None:
+    light = LocalConvergenceRouting(
+        full_specialists=("security", "compliance"),
+        governance_tier="light",
+    )
+    plan = planning.plan_local_review_from_artifact(
+        artifact=_failed_run(_RUNTIME_FINDING),
+        reviewed_oid="new123",
+        diff_loader=lambda base, head: (
+            (ReviewChangedFile("apps/site/try/index.html", "modified", additions=1),),
+            (ReviewCommit("new123", "fix: update copy", "2026-05-19T09:00:00Z"),),
+        ),
+        routing_loader=lambda: light,
+        prior_bot_inline_comments=0,
+        prior_bot_pr_comments=0,
+        latest_bot_activity=None,
+    )
+
+    assert plan is not None
+    assert plan.decision.specialists == ["runtime", "security", "compliance"]
+    assert "delta" not in plan.decision.specialists
 
 
 def test_failed_artifact_falls_back_to_canonical_specialists_when_config_is_invalid() -> None:
@@ -98,7 +165,6 @@ def test_failed_artifact_falls_back_to_canonical_specialists_when_config_is_inva
         ),
         routing_loader=lambda: LocalConvergenceRouting(
             full_specialists=("legacy-reviewer",),
-            default_specialists=(),
         ),
         prior_bot_inline_comments=0,
         prior_bot_pr_comments=0,

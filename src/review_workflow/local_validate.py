@@ -195,7 +195,7 @@ def validate_packet(
         case "follow_up":
             outcome = _validate_follow_up_packet(packet_dir, manifest)
         case "none":
-            outcome = _Outcome(status="no_review", verdict="approve", errors=[], warnings=[])
+            outcome = _validate_none_packet(packet_dir, manifest)
         case _:
             assert_never(manifest.kind)
     outcome.findings = [*outcome.findings, *manifest.diff_rule_findings]
@@ -303,6 +303,23 @@ def _validate_specialist_packet(packet_dir: Path, manifest: PacketManifest) -> _
                 assert_never(result.status)
         findings.extend(result.findings)
 
+    prior = decision.prior_review_context if decision is not None else None
+    for owner in prior.blocking_finding_owners() if prior is not None else ():
+        owner_result = specialist_results.get(owner)
+        if owner_result is not None and owner_result.status in {"findings", "no_issues"}:
+            continue
+        if owner not in specialists:
+            result_path = results_dir / f"{owner}.json"
+            missing.append(str(result_path))
+            errors.append(
+                _error(
+                    "specialist.owner.missing",
+                    f"Prior blocking-finding owner `{owner}` has no valid result in this "
+                    "convergence packet.",
+                    result_path,
+                )
+            )
+
     blocking_count = sum(1 for finding in findings if finding.blocking)
     verdict = "changes-requested" if blocking_count else "approve"
     status = "incomplete" if missing or malformed or not specialists else "complete"
@@ -318,6 +335,32 @@ def _validate_specialist_packet(packet_dir: Path, manifest: PacketManifest) -> _
         findings=findings,
         finding_count=len(findings),
         blocking_count=blocking_count,
+    )
+
+
+def _validate_none_packet(packet_dir: Path, manifest: PacketManifest) -> _Outcome:
+    decision = _convergence_decision(packet_dir, manifest)
+    prior = decision.prior_review_context if decision is not None else None
+    owners = prior.blocking_finding_owners() if prior is not None else ()
+    if not owners:
+        return _Outcome(status="no_review", verdict="approve", errors=[], warnings=[])
+    results_dir = _manifest_dir(packet_dir, manifest.results_dir)
+    missing = [str(results_dir / f"{owner}.json") for owner in owners]
+    errors = [
+        _error(
+            "specialist.owner.missing",
+            f"Prior blocking-finding owner `{owner}` has no valid result in this "
+            "convergence packet.",
+            results_dir / f"{owner}.json",
+        )
+        for owner in owners
+    ]
+    return _Outcome(
+        status="incomplete",
+        verdict=None,
+        errors=errors,
+        warnings=[],
+        missing_results=missing,
     )
 
 

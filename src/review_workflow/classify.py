@@ -29,6 +29,14 @@ ReviewIntent = Literal["implementation-discovery", "implementation-convergence"]
 """The reason a review runs, either discovering findings on a fresh head or converging on a fix."""
 ReviewVerdict = Literal["approve", "changes-requested"]
 AuthorityStatus = Literal["absent", "valid", "invalid"]
+EscalationTrigger = Literal[
+    "threshold_files",
+    "threshold_lines",
+    "threshold_production",
+    "new_production_files",
+    "compare_capped",
+    "full_review_rule",
+]
 
 LARGE_DIFF_CHANGED_LINES = 20_000
 BOT_LOGINS = {"github-actions", "github-actions[bot]"}
@@ -151,6 +159,7 @@ class ReviewDecision:
     commits_since_review: tuple[ReviewCommit, ...]
     compare_capped: bool = False
     review_intent: ReviewIntent | None = None
+    escalation_trigger: EscalationTrigger | None = None
 
     def __post_init__(self) -> None:
         if self.review_intent is None:
@@ -526,6 +535,7 @@ def classify_local_convergence(
             commits_since_review,
             compare_capped,
             specialists=full_specialists,
+            escalation_trigger="compare_capped",
         )
 
     no_review_rule = _no_review_rule(matched_rules)
@@ -545,13 +555,13 @@ def classify_local_convergence(
             compare_capped,
         )
 
-    full_reason = _local_convergence_full_review_reason(
+    escalation = _local_convergence_full_review_escalation(
         files=files,
-        compare_capped=compare_capped,
         routing=routing,
         matched_rules=matched_rules,
     )
-    if full_reason is not None:
+    if escalation is not None:
+        trigger, full_reason = escalation
         return _decision(
             "escalated",
             f"local review loop continuing from prior local review at {base_sha[:12]}; "
@@ -566,6 +576,7 @@ def classify_local_convergence(
             commits_since_review,
             compare_capped,
             specialists=full_specialists,
+            escalation_trigger=trigger,
         )
 
     if (
@@ -589,17 +600,11 @@ def classify_local_convergence(
             compare_capped,
         )
 
-    specialists = _local_convergence_specialists(
-        files=files,
-        routing=routing,
-        matched_rules=matched_rules,
-    )
-    rule_names = ", ".join(rule.name for rule in matched_rules) or "default"
+    specialists = routing.convergence_specialists()
     return _decision(
         "escalated",
         f"local review loop continuing from prior local review at {base_sha[:12]}; "
-        f"running targeted specialists: {', '.join(specialists)}; "
-        f"matched routing rules: {rule_names}",
+        f"running targeted specialists: {', '.join(specialists)}",
         prior_bot_inline_comments,
         prior_bot_pr_comments,
         latest_bot_verdict,
@@ -613,43 +618,38 @@ def classify_local_convergence(
     )
 
 
-def _local_convergence_full_review_reason(
+def _local_convergence_full_review_escalation(
     *,
     files: tuple[ReviewChangedFile, ...],
-    compare_capped: bool,
     routing: LocalConvergenceRouting,
     matched_rules: tuple[RoutingRule, ...],
-) -> str | None:
-    if compare_capped:
-        return "compare was capped, so running full specialist review"
+) -> tuple[EscalationTrigger, str] | None:
     if len(files) >= routing.max_files_before_full:
-        return f"{len(files)} files changed, so running full specialist review"
+        return ("threshold_files", f"{len(files)} files changed, so running full specialist review")
     changed_lines = sum(file.additions + file.deletions for file in files)
     if changed_lines >= routing.max_changed_lines_before_full:
-        return f"{changed_lines} changed lines, so running full specialist review"
+        return (
+            "threshold_lines",
+            f"{changed_lines} changed lines, so running full specialist review",
+        )
     production_additions = sum(file.additions for file in files if not is_test_file(file.filename))
     if production_additions >= routing.max_production_additions_before_full:
-        return f"{production_additions} production additions, so running full specialist review"
+        return (
+            "threshold_production",
+            f"{production_additions} production additions, so running full specialist review",
+        )
     new_code_files = _new_production_files(files)
     if new_code_files and routing.new_production_files == "full":
         names = ", ".join(file.filename for file in new_code_files[:5])
-        return f"new production files added ({names}), so running full specialist review"
+        return (
+            "new_production_files",
+            f"new production files added ({names}), so running full specialist review",
+        )
     matched_rule_names = {rule.name for rule in matched_rules}
     for rule in routing.full_review_rules:
         if rule.matches(matched_rule_names):
-            return f"{rule.reason}, so running full specialist review"
+            return ("full_review_rule", f"{rule.reason}, so running full specialist review")
     return None
-
-
-def _local_convergence_specialists(
-    *,
-    files: tuple[ReviewChangedFile, ...],
-    routing: LocalConvergenceRouting,
-    matched_rules: tuple[RoutingRule, ...],
-) -> tuple[str, ...]:
-    if files and all(is_test_file(file.filename) for file in files):
-        return ("tests",)
-    return routing.specialists_for(matched_rules)
 
 
 def _no_review_rule(matched_rules: tuple[RoutingRule, ...]) -> RoutingRule | None:
@@ -680,6 +680,7 @@ def _decision(
     compare_capped: bool,
     *,
     specialists: tuple[str, ...] | None = None,
+    escalation_trigger: EscalationTrigger | None = None,
 ) -> ReviewDecision:
     from review_workflow.routing import DEFAULT_FULL_SPECIALISTS
 
@@ -705,6 +706,7 @@ def _decision(
         files=files,
         commits_since_review=commits_since_review,
         compare_capped=compare_capped,
+        escalation_trigger=escalation_trigger,
     )
 
 

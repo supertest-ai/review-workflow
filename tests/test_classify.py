@@ -67,7 +67,6 @@ def _without_design() -> tuple[str, ...]:
 def _routing() -> LocalConvergenceRouting:
     return LocalConvergenceRouting(
         full_specialists=("security", "behavior", "runtime", "tests", "economy", "design"),
-        default_specialists=("behavior", "tests"),
         rules=(
             RoutingRule(
                 name="documentation",
@@ -256,8 +255,45 @@ def test_local_convergence_uses_typed_decision_path() -> None:
 
     assert decision.mode == "escalated"
     assert decision.review_intent == "implementation-convergence"
-    assert decision.specialists == ("behavior", "runtime", "tests", "economy")
+    assert decision.specialists == ("delta",)
+    assert decision.escalation_trigger is None
     assert ReviewDecisionRecord.from_decision(decision).files[0].is_test is False
+
+
+def test_local_convergence_runs_delta_and_clarity_on_full_tier_and_light_pair_on_light_tier() -> (
+    None
+):
+    files = (_file("packages/review-workflow/src/review_workflow/cli.py"),)
+    commits = (_commit("fix: address review"),)
+
+    full = classify_local_convergence(
+        prior_bot_inline_comments=0,
+        prior_bot_pr_comments=0,
+        latest_bot_activity=None,
+        base_sha="abc1234567890",
+        head_sha="def456",
+        files=files,
+        commits_since_review=commits,
+        routing=LocalConvergenceRouting(),
+    )
+    light = classify_local_convergence(
+        prior_bot_inline_comments=0,
+        prior_bot_pr_comments=0,
+        latest_bot_activity=None,
+        base_sha="abc1234567890",
+        head_sha="def456",
+        files=files,
+        commits_since_review=commits,
+        routing=LocalConvergenceRouting(
+            full_specialists=("security", "compliance"),
+            governance_tier="light",
+        ),
+    )
+
+    assert full.specialists == ("delta", "clarity")
+    assert full.escalation_trigger is None
+    assert light.specialists == ("security", "compliance")
+    assert light.escalation_trigger is None
 
 
 def test_local_convergence_rule_without_specialists_skips_model_review() -> None:
@@ -410,39 +446,92 @@ def test_local_convergence_new_production_file_can_be_routed_by_config() -> None
     )
 
     assert decision.mode == "escalated"
-    assert decision.specialists == ("behavior", "runtime", "tests", "economy", "clarity")
+    assert decision.specialists == ("delta", "clarity")
+    assert decision.escalation_trigger is None
 
 
-def test_local_convergence_test_only_runs_tests_specialist() -> None:
+@pytest.mark.parametrize(
+    ("files", "compare_capped", "expected_trigger"),
+    [
+        pytest.param(
+            (_file("packages/review-workflow/src/review_workflow/cli.py"),),
+            True,
+            "compare_capped",
+            id="compare_capped",
+        ),
+        pytest.param(
+            tuple(_file(f"src/mod_{i}.py") for i in range(20)),
+            False,
+            "threshold_files",
+            id="threshold_files",
+        ),
+        pytest.param(
+            (
+                _file(
+                    "packages/review-workflow/src/review_workflow/classify.py",
+                    additions=100,
+                    deletions=400,
+                ),
+            ),
+            False,
+            "threshold_lines",
+            id="threshold_lines",
+        ),
+        pytest.param(
+            (
+                _file(
+                    "packages/review-workflow/src/review_workflow/classify.py",
+                    additions=200,
+                ),
+            ),
+            False,
+            "threshold_production",
+            id="threshold_production",
+        ),
+        pytest.param(
+            (
+                _file(
+                    "packages/review-workflow/src/review_workflow/new_module.py",
+                    status="added",
+                    additions=12,
+                ),
+            ),
+            False,
+            "new_production_files",
+            id="new_production_files",
+        ),
+        pytest.param(
+            (
+                _file("apps/platform/frontend/src/App.tsx", additions=5),
+                _file("apps/platform/backend/src/api.py", additions=5),
+            ),
+            False,
+            "full_review_rule",
+            id="full_review_rule",
+        ),
+    ],
+)
+def test_local_convergence_escape_hatches_record_escalation_trigger(
+    files: tuple[ReviewChangedFile, ...],
+    compare_capped: bool,
+    expected_trigger: str,
+) -> None:
     decision = classify_local_convergence(
         prior_bot_inline_comments=0,
         prior_bot_pr_comments=0,
         latest_bot_activity=None,
         base_sha="abc1234567890",
         head_sha="def456",
-        files=(_file("packages/review-workflow/tests/test_cli.py", additions=20),),
-        commits_since_review=(_commit("test: cover local proof status"),),
+        files=files,
+        commits_since_review=(_commit("fix: update code"),),
+        compare_capped=compare_capped,
         routing=_routing(),
     )
 
     assert decision.mode == "escalated"
-    assert decision.specialists == ("tests",)
-
-
-def test_local_convergence_tooling_change_runs_targeted_specialists() -> None:
-    decision = classify_local_convergence(
-        prior_bot_inline_comments=0,
-        prior_bot_pr_comments=0,
-        latest_bot_activity=None,
-        base_sha="abc1234567890",
-        head_sha="def456",
-        files=(_file(".github/workflows/claude-code-review.yml", additions=8),),
-        commits_since_review=(_commit("fix: wire local proof skip"),),
-        routing=_routing(),
-    )
-
-    assert decision.mode == "escalated"
-    assert decision.specialists == ("runtime", "tests", "economy")
+    assert decision.escalation_trigger == expected_trigger
+    assert "delta" not in decision.specialists
+    assert ReviewDecisionRecord.from_decision(decision).escalation_trigger == expected_trigger
 
 
 def test_local_convergence_large_change_keeps_applicable_full_specialists() -> None:

@@ -11,6 +11,7 @@ from pydantic import BaseModel
 from review_workflow import clarity, diff_findings, follow_up, governance, routing
 from review_workflow import prompt as prompt_module
 from review_workflow.classify import (
+    EscalationTrigger,
     ReviewIntent,
     ReviewMode,
     ReviewVerdict,
@@ -23,7 +24,7 @@ from review_workflow.follow_up import (  # noqa: TC001 — pydantic resolves fie
     FollowUpPlan,
     PrSummary,
 )
-from review_workflow.routing import CLARITY
+from review_workflow.routing import CLARITY, DEFAULT_FULL_SPECIALISTS, DELTA
 from review_workflow.triage import (
     TriageAudit,  # noqa: TC001 — pydantic resolves field annotations at class creation
 )
@@ -91,6 +92,9 @@ class PriorFinding(BaseModel):
     rationale: str | None = None
 
 
+_OWNER_SPECIALISTS: frozenset[str] = (frozenset(DEFAULT_FULL_SPECIALISTS) - {CLARITY}) | {DELTA}
+
+
 class PriorReviewContext(BaseModel):
     """The prior run a convergence pass continues from, as its decision records it."""
 
@@ -100,6 +104,19 @@ class PriorReviewContext(BaseModel):
     verdict: str | None
     completed_at: str
     findings: list[PriorFinding]
+
+    def blocking_finding_owners(self) -> tuple[str, ...]:
+        """Specialists that own a blocking finding on a failed prior review."""
+        if self.verdict != "changes-requested":
+            return ()
+        owners: list[str] = []
+        for item in self.findings:
+            if not item.blocking:
+                continue
+            specialist = item.specialist.strip()
+            if specialist in _OWNER_SPECIALISTS and specialist not in owners:
+                owners.append(specialist)
+        return tuple(owners)
 
 
 class ReviewDecisionRecord(BaseModel):
@@ -124,12 +141,13 @@ class ReviewDecisionRecord(BaseModel):
     rejected_prior: RejectedPrior | None = None
     prior_review_context: PriorReviewContext | None = None
     triage: TriageAudit | None = None
+    escalation_trigger: EscalationTrigger | None = None
 
     @classmethod
     def from_decision(cls, decision: ReviewDecision) -> ReviewDecisionRecord:
         """The record of a classified decision, before any later step adds to it."""
 
-        return cls(
+        record = cls(
             mode=decision.mode,
             review_intent=decision.review_intent or _review_intent(decision.mode),
             reason=decision.reason,
@@ -168,6 +186,9 @@ class ReviewDecisionRecord(BaseModel):
                 for commit in decision.commits_since_review
             ],
         )
+        if decision.escalation_trigger is not None:
+            record.escalation_trigger = decision.escalation_trigger
+        return record
 
 
 class ReviewContext(BaseModel):

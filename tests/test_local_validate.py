@@ -10,13 +10,18 @@ from conftest import (
     follow_up_context,
     follow_up_result,
     packet_manifest,
+    review_decision,
     specialist_answer,
     thread_item,
     write_manifest,
 )
 from review_workflow import diff_findings, local_summary, local_validate, run_artifact
 from review_workflow.follow_up import FollowUpAnswer, FollowUpDecision
-from review_workflow.local_packet import PacketManifest
+from review_workflow.local_packet import (
+    PacketManifest,
+    PriorFinding,
+    PriorReviewContext,
+)
 from review_workflow.renderers import github_pr
 from review_workflow.routing import DiffRuleConfig
 
@@ -555,3 +560,87 @@ def test_command_specialist_incomplete_or_malformed_result_blocks(
     assert report.verdict is None
     assert report.valid is False
     assert local_validate.evidence_incomplete(report)
+
+
+def _prior_blocking(
+    specialist: str, *, disposition: str = "open", blocking: bool = True
+) -> PriorFinding:
+    return PriorFinding(
+        id=f"{specialist}:src/app.py:1:1",
+        specialist=specialist,
+        priority="P2",
+        file="src/app.py",
+        line=1,
+        title="Prior blocker",
+        issue="Must be verified.",
+        blocking=blocking,
+        disposition="declined" if disposition == "declined" else "open",
+        rationale="Answered." if disposition == "declined" else None,
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["omitted", "cannot_review", "none_packet", "valid", "prior_approved", "non_owner_blockers"],
+)
+def test_convergence_packet_requires_valid_result_from_every_blocking_owner(
+    tmp_path: Path, case: str
+) -> None:
+    packet_dir = tmp_path / "packet"
+    results_dir = packet_dir / "results"
+    results_dir.mkdir(parents=True)
+    prompt_paths = [] if case == "none_packet" else ["prompts/delta.md"]
+    if case in {"cannot_review", "valid"}:
+        prompt_paths.append("prompts/runtime.md")
+    write_manifest(
+        packet_manifest(
+            packet_dir,
+            *prompt_paths,
+            kind="none" if case == "none_packet" else "specialist",
+            mode="no_review" if case == "none_packet" else "escalated",
+            review_intent="implementation-convergence",
+        )
+    )
+    decision = review_decision(
+        "no_review" if case == "none_packet" else "escalated",
+        specialists=() if case == "none_packet" else ("delta", "runtime"),
+    )
+    findings = (
+        [_prior_blocking("clarity--app-py"), _prior_blocking("system-map")]
+        if case == "non_owner_blockers"
+        else [
+            _prior_blocking(
+                "runtime",
+                disposition="declined" if case == "prior_approved" else "open",
+            )
+        ]
+    )
+    decision.prior_review_context = PriorReviewContext(
+        run_id="prior-run",
+        head_sha="old123",
+        review_tree_sha=None,
+        verdict="approve" if case == "prior_approved" else "changes-requested",
+        completed_at="2026-12-16T00:00:00Z",
+        findings=findings,
+    )
+    (packet_dir / "review-decision.json").write_text(decision.model_dump_json(exclude_unset=True))
+    if case != "none_packet":
+        (results_dir / "delta.json").write_text(NO_ISSUES)
+    if case == "cannot_review":
+        (results_dir / "runtime.json").write_text(
+            specialist_answer(cannot_review="sandbox denied read")
+        )
+    elif case == "valid":
+        (results_dir / "runtime.json").write_text(NO_ISSUES)
+
+    report = local_validate.validate_packet(packet_dir)
+
+    if case in {"omitted", "cannot_review", "none_packet"}:
+        assert report.status == "incomplete"
+        assert report.verdict is None
+        assert report.valid is False
+        assert local_validate.evidence_incomplete(report)
+    else:
+        assert report.status == "complete"
+        assert report.verdict == "approve"
+        assert report.valid is True

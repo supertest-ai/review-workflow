@@ -259,6 +259,18 @@ Do not flag a name that is plain and accurate, or a name the code takes from an 
 Do not flag domain terms an engineer knows (IAM, Pub/Sub, SDP), terse comments that are clear, text that is long but clear, spelling, grammar or other style. Outside the shapes above, flag the worst cases, not everything imperfect. No findings is a fine answer.
 
 For each finding, anchor `line` on the passage's or definition's line and set `severity` to low. Give a `title` naming what makes it hard. In `issue`, quote the passage or name and say in one sentence what makes it hard. Flag only: do not suggest a rewrite or another name.""",
+    "delta": """Focus exclusively on defects that this delta newly introduces since the previous review, across all review concerns:
+- Behavior regressions, logic errors, or edge-case crashes added by the changed lines.
+- Security exposures, personal-data rule breaks, or schema and contract mismatches added by the changed lines.
+- Unfinished replacements, orphaned code, evidence-free compatibility shims, or documents left contradicting the code.
+- Unnecessary abstractions, prose that breaks the documentation rules, or tests that break the testing rules.
+
+OWNERSHIP BOUNDARY:
+- Each blocking finding from an earlier round is reviewed by the specialist that raised it. Never verify, restate, or rebut another specialist's prior finding.
+- You own only prior findings raised by `delta`. If a prior `delta` blocking finding remains unresolved or was declined with an invalid reason, address it under the convergence rules above.
+- For everything else in the delta, report only regressions or new issues introduced by these changed lines, anchored to a changed line.
+
+Do not restart a broad review of unchanged code. Return no findings when the delta introduces no new defect, regression, or repository-rule break.""",
 }
 
 

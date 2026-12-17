@@ -10,10 +10,9 @@ from review_workflow.classify import (
     ReviewCommit,
     ReviewVerdict,
     classify_local_convergence,
-    is_test_file,
 )
 from review_workflow.local_packet import PriorFinding, PriorReviewContext, ReviewDecisionRecord
-from review_workflow.routing import DEFAULT_FULL_SPECIALISTS, LocalConvergenceRouting
+from review_workflow.routing import LocalConvergenceRouting
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -63,10 +62,10 @@ def plan_local_review_from_artifact(
 ) -> LocalReviewPlan | None:
     """Build a local review continuation plan from a prior local artifact.
 
-    :param reviewed_oid: what this pass reviews. A local branch pass reads a
-        tree, because the index is what a commit will record; a pull-request
-        pass reads the pushed head. Either way the prior artifact names its
-        own counterpart, and the two are compared, never mixed.
+    :param reviewed_oid: the object this pass reviews. A local branch pass reads
+        a tree because a commit records the index. A pull-request pass reads
+        the pushed head. The prior artifact names its own counterpart so the
+        two are compared directly.
 
     Approved artifacts are trusted approval baselines. Failed artifacts are only
     context: they may bound the next convergence review and carry prior
@@ -127,23 +126,30 @@ def plan_local_review_from_artifact(
         )
     )
     decision.base_sha = base_sha
-    decision.prior_review_context = _prior_review_context(artifact)
+    prior_context = _prior_review_context(artifact)
+    decision.prior_review_context = prior_context
     if isinstance(resolved, RebasedReview):
-        decision.prior_review_context.findings = [
+        prior_context.findings = [
             item
-            for item in decision.prior_review_context.findings
+            for item in prior_context.findings
             if item.file in resolved.unchanged
             and (not item.blocking or item.disposition == "declined")
         ]
-    if artifact.failed and not _is_full_review_escalation(decision):
-        selected = _failed_context_specialists(artifact=artifact, files=files, routing=routing)
-        decision.mode = "escalated"
-        decision.review_intent = "implementation-convergence"
-        decision.reason = (
-            f"local review loop continuing from failed local review at {prior_anchor[:12]}; "
-            f"running targeted specialists: {', '.join(selected)}"
-        )
-        decision.specialists = list(selected)
+    if artifact.failed:
+        owners = prior_context.blocking_finding_owners()
+        if decision.escalation_trigger is not None:
+            for owner in owners:
+                if owner not in decision.specialists:
+                    decision.specialists.append(owner)
+        else:
+            selected = routing.convergence_specialists(owners)
+            decision.mode = "escalated"
+            decision.review_intent = "implementation-convergence"
+            decision.reason = (
+                f"local review loop continuing from failed local review at {prior_anchor[:12]}; "
+                f"running targeted specialists: {', '.join(selected)}"
+            )
+            decision.specialists = list(selected)
 
     return LocalReviewPlan(
         decision=decision,
@@ -156,51 +162,6 @@ def _review_verdict(value: object) -> ReviewVerdict | None:
     if value in {"approve", "changes-requested"}:
         return cast("ReviewVerdict", value)
     return None
-
-
-def _failed_context_specialists(
-    *,
-    artifact: LedgerEntry,
-    files: tuple[ReviewChangedFile, ...],
-    routing: LocalConvergenceRouting,
-) -> tuple[str, ...]:
-    selected: list[str] = []
-    for specialist in _artifact_finding_specialists(artifact, routing=routing):
-        if specialist not in selected:
-            selected.append(specialist)
-
-    for specialist in _delta_specialists(files=files, routing=routing):
-        if specialist not in selected:
-            selected.append(specialist)
-
-    return tuple(selected or _valid_full_specialists(routing))
-
-
-def _artifact_finding_specialists(
-    artifact: LedgerEntry,
-    *,
-    routing: LocalConvergenceRouting,
-) -> tuple[str, ...]:
-    allowed = set(_valid_full_specialists(routing))
-    specialists: list[str] = []
-    for item in artifact.findings:
-        if not item.blocking:
-            continue
-        specialist = item.specialist.strip()
-        if specialist in allowed and specialist not in specialists:
-            specialists.append(specialist)
-    return tuple(specialists)
-
-
-def _delta_specialists(
-    *,
-    files: tuple[ReviewChangedFile, ...],
-    routing: LocalConvergenceRouting,
-) -> tuple[str, ...]:
-    if files and all(is_test_file(file.filename) for file in files):
-        return ("tests",)
-    matched = routing.matching_rules(tuple(file.filename for file in files))
-    return routing.specialists_for(matched)
 
 
 def _prior_review_context(artifact: LedgerEntry) -> PriorReviewContext:
@@ -218,19 +179,6 @@ def _no_baseline(reporter: NoBaselineReporter | None, reason: str) -> None:
     if reporter is not None:
         reporter(reason)
     return None
-
-
-def _is_full_review_escalation(decision: ReviewDecisionRecord) -> bool:
-    return decision.mode == "escalated" and "running full specialist review" in decision.reason
-
-
-def _valid_full_specialists(routing: LocalConvergenceRouting) -> tuple[str, ...]:
-    specialists = tuple(
-        specialist
-        for specialist in routing.full_specialists
-        if specialist in DEFAULT_FULL_SPECIALISTS
-    )
-    return specialists or DEFAULT_FULL_SPECIALISTS
 
 
 def _prior_findings(artifact: LedgerEntry) -> list[PriorFinding]:

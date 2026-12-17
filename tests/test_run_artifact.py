@@ -491,12 +491,16 @@ def _carried(finding_id: str, disposition: Literal["open", "declined"]) -> Prior
     )
 
 
-def test_the_run_report_counts_what_a_converging_pass_carried_in(tmp_path: Path) -> None:
+@pytest.mark.parametrize("trigger", [None, "threshold_files"])
+def test_the_run_report_counts_what_a_converging_pass_carried_in(
+    tmp_path: Path, trigger: Literal["threshold_files"] | None
+) -> None:
     packet_dir = tmp_path / "run"
     packet_dir.mkdir()
     declined = _carried("b", "declined")
     declined.rationale = "answered"
     decision = review_decision("escalated", specialists=("tests",))
+    decision.escalation_trigger = trigger
     decision.prior_review_context = PriorReviewContext(
         run_id="run1",
         head_sha="old123",
@@ -507,11 +511,15 @@ def test_the_run_report_counts_what_a_converging_pass_carried_in(tmp_path: Path)
     )
     (packet_dir / "review-decision.json").write_text(decision.model_dump_json(exclude_unset=True))
 
+    ledger_root = tmp_path / "runs"
+    summary = _branch_report()
+    summary.target_type = "branch"
+    summary.branch = "demo"
     artifact = run_artifact.write_review_run(
         packet_dir=packet_dir,
-        summary=_branch_report(),
+        summary=summary,
         publication_level=run_artifact.LOCAL_PUBLICATION_LEVEL,
-        ledger_root=tmp_path / "runs",
+        ledger_root=ledger_root,
     )
 
     convergence = artifact.convergence
@@ -520,3 +528,13 @@ def test_the_run_report_counts_what_a_converging_pass_carried_in(tmp_path: Path)
     assert convergence.carried_finding_count == 2
     assert convergence.carried_declined_count == 1
     assert convergence.baseline_miss_cause is None
+    assert convergence.escalation_trigger == trigger
+
+    if trigger is None:
+        ledger_path = run_artifact.ledger_artifact_path(artifact, ledger_root)
+        payload = json.loads(ledger_path.read_text())
+        payload["convergence"].pop("escalation_trigger", None)
+        ledger_path.write_text(json.dumps(payload))
+        found = run_artifact.latest_artifact_for_target(branch="demo", ledger_root=ledger_root)
+        assert found is not None
+        assert found.run_id == artifact.run_id

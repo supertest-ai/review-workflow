@@ -26,16 +26,7 @@ specialists = ["security", "behavior", "tests"]
     routing = load_local_convergence_routing()
 
     assert routing.max_files_before_full == 5
-    assert routing.default_specialists == ("behavior", "tests")
     assert routing.matching_rules(("apps/platform/frontend/src/App.tsx",))[0].name == "frontend"
-    assert routing.specialists_for(
-        routing.matching_rules(("apps/platform/frontend/src/App.tsx",))
-    ) == (
-        "security",
-        "behavior",
-        "tests",
-        "clarity",
-    )
 
 
 def test_command_specialists_parse_and_match_paths() -> None:

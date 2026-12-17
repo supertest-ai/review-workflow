@@ -2747,24 +2747,18 @@ def _execute_scripted_local_review(
             antigravity_bin=antigravity_bin,
         )
     if triage_enabled and rung is not None:
-        if _record_deterministic_convergence_triage_skip(
+        manifest = _run_triage_step(
             manifest=manifest,
-            packet_dir=packet_dir,
-        ):
-            click.echo("triage skipped: deterministic single-specialist convergence plan.")
-        else:
-            manifest = _run_triage_step(
-                manifest=manifest,
-                rung=rung,
-                claude_bin=claude_bin,
-                codex_bin=codex_bin,
-                antigravity_bin=antigravity_bin,
-                cwd=Path.cwd(),
-            )
-            # Triage runs one subprocess on the same driver and falls back quietly
-            # on any failure — including the failure that means every reviewer
-            # after it is doomed. Read what it just learned before fanning out.
-            quota_block = driver_quota.active_block(rung.driver, state_dir=driver_quota.state_dir())
+            rung=rung,
+            claude_bin=claude_bin,
+            codex_bin=codex_bin,
+            antigravity_bin=antigravity_bin,
+            cwd=Path.cwd(),
+        )
+        # Triage runs one subprocess on the same driver and falls back on
+        # failure. Check for a quota block recorded during triage before
+        # fanning out.
+        quota_block = driver_quota.active_block(rung.driver, state_dir=driver_quota.state_dir())
     # Stamp producer provenance into the cached packet so a later CI cache hit
     # can explain where the review actually ran. Both fields are deliberately
     # cache-neutral metadata: the driver and execution environment do not
@@ -3628,55 +3622,18 @@ def _tracked_worktree_state(repo: Path) -> tuple[str, str]:
     )
 
 
-def _record_deterministic_convergence_triage_skip(
-    *,
-    manifest: local_packet.PacketManifest,
-    packet_dir: Path,
-) -> bool:
-    if (
-        manifest.kind != "specialist"
-        or manifest.mode != "escalated"
-        or manifest.review_intent != "implementation-convergence"
-    ):
-        return False
-    prompt_paths = tuple(
-        path for path in manifest.prompt_paths if path and specialist_of(Path(path).stem) != CLARITY
-    )
-    if len(prompt_paths) != 1:
-        return False
-    specialist = Path(prompt_paths[0]).stem
-    if specialist not in DEFAULT_FULL_SPECIALISTS:
-        return False
-
-    try:
-        text = (packet_dir / "review-decision.json").read_text()
-    except OSError:
-        return False
-    decision = ReviewDecisionRecord.model_validate_json(text)
-    selected = triage_module.candidates(decision)
-    if (
-        decision.mode != "escalated"
-        or decision.review_intent != "implementation-convergence"
-        or selected != (specialist,)
-    ):
-        return False
-
-    reason = (
-        "repository convergence planning selected exactly one valid specialist; "
-        "model triage cannot narrow the set further"
-    )
+def _write_no_candidates_triage_audit(packet_dir: Path) -> None:
     audit = triage_module.TriageAudit(
-        candidates=[specialist],
-        engaged=[specialist],
-        model_invoked=False,
-        reason=reason,
-        reasons={specialist: reason},
+        candidates=[],
+        engaged=[],
         skipped=[],
+        reasons={},
+        model_invoked=False,
+        reason="all planned specialists are fixed without triage; no model call needed",
     )
     (packet_dir / "review-triage.json").write_text(
         audit.model_dump_json(indent=2, exclude_unset=True)
     )
-    return True
 
 
 def _run_triage_step(
@@ -3713,6 +3670,8 @@ def _run_triage_step(
         pr_payload = local_packet.PrPayload.model_validate_json(pr_payload_path.read_text())
     candidates = triage_module.candidates(decision)
     if not candidates:
+        (packet_dir / "triage-result.json").unlink(missing_ok=True)
+        _write_no_candidates_triage_audit(packet_dir)
         click.echo("triage skipped: no specialist candidates.")
         return manifest
 
@@ -3826,13 +3785,10 @@ def _run_triage_step(
     # driver produced it rather than leaving the choice unattributed.
     audit.driver = review_driver
     if not audit.engaged:
-        # An all-skipped triage outcome leaves manifest.prompt_paths
-        # empty, which the specialist-validation step rejects as
-        # `specialist.prompts.empty`. Path-based routing has already
-        # narrowed obvious skips before triage runs, so an empty engaged
-        # set here is more often a triage misfire than a real "diff is
-        # so trivial it needs no review" signal. Fall back loud to the
-        # unfiltered set so review still happens.
+        # Triage had candidates to decide on and engaged none. Fall back loud to
+        # the unfiltered set even when fixed specialists would still run, because
+        # an all-skipped candidate verdict is more often a triage misfire than a
+        # real signal to skip every candidate.
         triage_audit.write_text(audit.model_dump_json(indent=2, exclude_unset=True))
         click.echo("triage engaged no specialists; falling back to unfiltered specialist set.")
         return manifest
@@ -4607,6 +4563,10 @@ def triage_apply(*, packet_dir: Path, result_path: Path | None) -> None:
     decision_path = packet_dir / "review-decision.json"
     decision = ReviewDecisionRecord.model_validate_json(decision_path.read_text())
     candidates = triage_module.candidates(decision)
+    if not candidates:
+        _write_no_candidates_triage_audit(packet_dir)
+        click.echo("triage skipped: no specialist candidates.")
+        return
     response = (result_path or packet_dir / "triage-result.json").read_text()
     parsed = triage_module.parse_triage_result(response, expected=candidates)
 
@@ -4618,6 +4578,9 @@ def triage_apply(*, packet_dir: Path, result_path: Path | None) -> None:
     (packet_dir / "review-triage.json").write_text(
         audit.model_dump_json(indent=2, exclude_unset=True)
     )
+    if not audit.engaged:
+        click.echo("triage engaged no specialists; falling back to unfiltered specialist set.")
+        return
     decision_path.write_text(updated.model_dump_json(indent=2, exclude_unset=True))
 
     engaged = set(updated.specialists)

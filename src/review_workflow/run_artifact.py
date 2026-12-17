@@ -15,6 +15,7 @@ from pydantic import BaseModel, ValidationError
 
 from review_workflow import driver_quota
 from review_workflow.classify import (  # noqa: TC001 — pydantic resolves field annotations at class creation
+    EscalationTrigger,
     ReviewIntent,
     ReviewMode,
 )
@@ -38,7 +39,8 @@ if TYPE_CHECKING:
 # 4: ``convergence`` — whether a pass converged from what was reviewed, what it
 # carried in, and, when it did not, why the recorded prior was unusable.
 # 5: ``convergence.baseline_miss_cause`` names a cause for every ``first`` pass.
-SCHEMA_VERSION = 5
+# 6: ``convergence.escalation_trigger`` names the escape hatch on a full-set re-review.
+SCHEMA_VERSION = 6
 PACKET_ARTIFACT_NAME = "review-run.json"
 # Per reviewed tree or head — whatever a pass reviewed — beside its runs: what
 # the author answered about a finding once the run had recorded it.
@@ -116,6 +118,7 @@ class Convergence(BaseModel):
     carried_declined_count: int
     baseline_miss_cause: str | None = None
     rejected_prior: RejectedPrior | None
+    escalation_trigger: EscalationTrigger | None = None
 
 
 class ReviewRun(BaseModel):
@@ -407,6 +410,7 @@ def _convergence(packet_dir: Path) -> Convergence | None:
         carried_declined_count=sum(1 for item in carried if item.disposition == "declined"),
         baseline_miss_cause=decision.baseline_miss_cause,
         rejected_prior=decision.rejected_prior,
+        escalation_trigger=decision.escalation_trigger,
     )
 
 

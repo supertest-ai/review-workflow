@@ -77,7 +77,7 @@ def light_routing(
         raise ValueError("no light specialist is in the full specialist set")
     return routing.__replace__(
         full_specialists=light,
-        default_specialists=light,
         rules=(),
         full_review_rules=(),
+        governance_tier="light",
     )

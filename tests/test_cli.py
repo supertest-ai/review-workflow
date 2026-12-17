@@ -367,7 +367,7 @@ def test_pr_packet_converges_from_persisted_evidence_using_reviewed_policy(
     assert [item["filename"] for item in decision["files"]] == [changed]
     assert decision["specialists"]
     if changed.startswith("tests/"):
-        assert decision["specialists"] == ["tests"]
+        assert decision["specialists"] == ["delta", "clarity"]
     manifest = json.loads((packet / "manifest.json").read_text())
     for path in manifest["prompt_paths"]:
         if specialist_of(Path(path).stem) == "clarity":
@@ -1166,6 +1166,10 @@ def test_local_finalize_applies_recorded_declines(
             prior_findings.append(
                 _prior_finding("runtime", "src/orders.py", 37, "Keep the date lookup atomic")
             )
+            manifest.prompt_paths.append("prompts/runtime.md")
+            write_manifest(manifest)
+            (packet_dir / "results").mkdir(exist_ok=True)
+            (packet_dir / "results" / "runtime.json").write_text(NO_ISSUES)
         decision = _convergence_context(prior_findings).decision
         (packet_dir / "review-decision.json").write_text(decision.model_dump_json())
         if decline != "carried-unlinked":
@@ -1426,7 +1430,12 @@ def test_local_finalize_checks_the_evidence_for_a_refinement(
 ) -> None:
     monkeypatch.chdir(tmp_path)
     packet_dir = tmp_path / "packet"
-    write_manifest(packet_manifest(packet_dir, "prompts/behavior.md", mode="escalated"))
+    prompt_paths = ["prompts/behavior.md"]
+    if prior_specialist and prior_specialist != "behavior":
+        prompt_paths.append(f"prompts/{prior_specialist}.md")
+        (packet_dir / "results").mkdir(parents=True, exist_ok=True)
+        (packet_dir / "results" / f"{prior_specialist}.json").write_text(NO_ISSUES)
+    write_manifest(packet_manifest(packet_dir, *prompt_paths, mode="escalated"))
     prior = _prior_finding(
         prior_specialist or "behavior", prior_path, prior_line, "Validate orders"
     )
@@ -1810,7 +1819,7 @@ def test_codex_local_review_uses_prior_branch_artifact_for_convergence(
     assert [item["filename"] for item in decision["files"]] == [
         "packages/review-workflow/tests/test_cli.py"
     ]
-    assert decision["specialists"] == ["tests"]
+    assert decision["specialists"] == ["delta", "clarity"]
 
 
 @pytest.mark.usefixtures("stub_repository_rules")
@@ -2360,6 +2369,10 @@ def _rewrite_triage_packet_selection(
     review_intent: str,
     specialists: tuple[str, ...],
 ) -> None:
+    for specialist in specialists:
+        prompt_file = packet_dir / "prompts" / f"{specialist}.md"
+        if not prompt_file.exists():
+            prompt_file.write_text(f"prompt body for {specialist}\n")
     for filename in ("manifest.json", "review-context.json", "review-decision.json"):
         path = packet_dir / filename
         payload = json.loads(path.read_text())
@@ -2535,7 +2548,18 @@ def triage_packet(reviewer_seed, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("driver", ["codex", "claude"])
 @pytest.mark.parametrize(
-    "case", ["selected", "missing", "invalid", "failed", "mutated", "skipped", "stale", "follow-up"]
+    "case",
+    [
+        "selected",
+        "missing",
+        "invalid",
+        "failed",
+        "mutated",
+        "skipped",
+        "skipped-with-owner",
+        "stale",
+        "follow-up",
+    ],
 )
 @pytest.mark.usefixtures("stub_repository_rules")
 def test_triage_dispatch_preserves_review_coverage(
@@ -2552,6 +2576,18 @@ def test_triage_dispatch_preserves_review_coverage(
         audit_path.write_text(json.dumps({"engaged": ["security"]}))
     if case == "follow-up":
         manifest.kind = "follow_up"
+    if case == "skipped-with-owner":
+        decision_path = packet_dir / "review-decision.json"
+        decision = local_packet.ReviewDecisionRecord.model_validate_json(decision_path.read_text())
+        decision.prior_review_context = local_packet.PriorReviewContext(
+            run_id="prior-run",
+            head_sha="old123",
+            review_tree_sha=None,
+            verdict="changes-requested",
+            completed_at="2026-12-16T00:00:00Z",
+            findings=[_prior_finding("runtime", "src/app.py", 1, "Prior crash")],
+        )
+        decision_path.write_text(decision.model_dump_json(exclude_unset=True))
     launched = []
 
     def model(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
@@ -2564,7 +2600,8 @@ def test_triage_dispatch_preserves_review_coverage(
         answer = triage_answer(
             {
                 name: TriageVerdict(
-                    engage=case != "skipped" and name in {"behavior", "tests"},
+                    engage=case not in {"skipped", "skipped-with-owner"}
+                    and name in {"behavior", "tests"},
                     reason="supplied decision",
                 )
                 for name in TRIAGE_SPECIALISTS
@@ -2606,7 +2643,7 @@ def test_triage_dispatch_preserves_review_coverage(
         assert audit["reasons"]["behavior"] == "supplied decision"
     else:
         assert selected.prompt_paths == original_prompts
-        if case == "skipped":
+        if case in {"skipped", "skipped-with-owner"}:
             assert json.loads(audit_path.read_text())["engaged"] == []
         else:
             assert not audit_path.exists()
@@ -2619,7 +2656,7 @@ def test_triage_dispatch_preserves_review_coverage(
         ("explicit", ("behavior", "tests"), False, ("--triage",), True),
         ("disabled", ("behavior", "tests"), False, ("--no-triage",), False),
         ("single-first", ("tests",), False, (), True),
-        ("single-convergence", ("tests",), True, (), False),
+        ("delta-convergence", ("delta",), True, (), False),
         ("multi-convergence", ("behavior", "tests"), True, (), True),
         ("ci", ("behavior", "tests"), False, (), True),
     ],
@@ -2700,6 +2737,67 @@ def test_local_review_dispatches_selected_specialists_and_records_provenance(
         audit = json.loads((packet_dir / "review-triage.json").read_text())
         assert audit["engaged"] == ["tests"]
         assert audit["driver"] == "claude"
+    elif case == "delta-convergence":
+        audit = json.loads((packet_dir / "review-triage.json").read_text())
+        assert audit["model_invoked"] is False
+        assert audit["candidates"] == []
+
+
+def test_triage_apply_falls_back_when_no_candidate_is_engaged_even_with_carried_owners(
+    tmp_path: Path,
+) -> None:
+    packet_dir = tmp_path / "packet"
+    _write_triage_packet(packet_dir)
+    _rewrite_triage_packet_selection(
+        packet_dir,
+        mode="escalated",
+        review_intent="implementation-convergence",
+        specialists=("security", "behavior", "runtime"),
+    )
+    decision_path = packet_dir / "review-decision.json"
+    decision = local_packet.ReviewDecisionRecord.model_validate_json(decision_path.read_text())
+    decision.prior_review_context = local_packet.PriorReviewContext(
+        run_id="prior-run",
+        head_sha="old123",
+        review_tree_sha=None,
+        verdict="changes-requested",
+        completed_at="2026-12-16T00:00:00Z",
+        findings=[
+            local_packet.PriorFinding(
+                id="runtime:a.py:1:1",
+                specialist="runtime",
+                priority="P2",
+                file="a.py",
+                line=1,
+                title="Crash",
+                issue="Fails on empty input.",
+                blocking=True,
+                disposition="open",
+            )
+        ],
+    )
+    decision_path.write_text(decision.model_dump_json(exclude_unset=True))
+    manifest_before = (packet_dir / "manifest.json").read_bytes()
+    result_path = packet_dir / "triage-result.json"
+    result_path.write_text(
+        triage_answer(
+            {
+                "security": TriageVerdict(engage=False, reason="No auth changes."),
+                "behavior": TriageVerdict(engage=False, reason="No logic changes."),
+            }
+        )
+    )
+
+    result = CliRunner().invoke(
+        cli.main,
+        ["triage", "apply", "--packet-dir", str(packet_dir), "--result", str(result_path)],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert (packet_dir / "manifest.json").read_bytes() == manifest_before
+    audit = json.loads((packet_dir / "review-triage.json").read_text())
+    assert audit["candidates"] == ["security", "behavior"]
+    assert audit["engaged"] == []
 
 
 def test_run_codex_reviewers_discards_logs_from_a_previous_run(monkeypatch, tmp_path) -> None:
@@ -5363,7 +5461,4 @@ def test_pr_convergence_routing_reads_branch_base_not_prior_pr_commit(
     )
     assert manifest.mode == "escalated"
     assert manifest.review_intent == "implementation-convergence"
-    if base_has_config:
-        assert decision.specialists == ["security", "behavior", "clarity"]
-    else:
-        assert decision.specialists == list(LocalConvergenceRouting().specialists_for(()))
+    assert decision.specialists == ["delta", "clarity"]
