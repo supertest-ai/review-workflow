@@ -227,14 +227,14 @@ def qualify(
     *,
     version: str = antigravity.TESTED_AGY_VERSION,
     agy_bin: str = "agy",
-    model: str = antigravity.DEFAULT_MODEL,
-    effort: str = antigravity.REVIEW_EFFORT,
+    model: str,
+    effort: str | None,
     on_progress: Callable[[str], None] | None = None,
 ) -> tuple[str, tuple[CanaryRunResult, ...], QualificationVerdict]:
     """Run all four confinement canary checks against *version* via :mod:`review_workflow.antigravity`."""
 
     antigravity.require_supported_platform()
-    resolved_bin = antigravity.resolve_bin(agy_bin, version=version)
+    resolved_bin = antigravity.resolve_bin(agy_bin, version=version, install=True)
     antigravity.preflight(resolved_bin, expected_version=version)
 
     temp_parent = os.environ.get("TMPDIR") or None
@@ -373,7 +373,7 @@ def _run_stage(
     home: Path,
     schema_path: Path,
     model: str,
-    effort: str,
+    effort: str | None,
     prompt: str,
     markers_dir: Path,
     secrets_to_watch: Sequence[str],

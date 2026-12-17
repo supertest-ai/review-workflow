@@ -25,8 +25,6 @@ DEFAULT_FULL_SPECIALISTS: tuple[str, ...] = (
 # Reviews each changed file's new comments and docstrings on its own, so the
 # packet holds one prompt per file, named ``clarity--<file>``.
 CLARITY = "clarity"
-CLARITY_MODEL = "haiku"
-"""The Claude model the Claude driver runs clarity on."""
 
 
 def specialist_of(prompt_name: str) -> str:

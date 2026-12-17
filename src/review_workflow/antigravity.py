@@ -1,4 +1,4 @@
-"""Opt-in Antigravity (:code:`agy`) review driver isolation, preflight, and stream framing.
+"""Antigravity (:code:`agy`) review driver isolation, preflight, and stream framing.
 
 The driver runs on macOS and Linux, pins :code:`agy` to :data:`TESTED_AGY_VERSION`,
 and launches every subprocess from a clean environment inside an empty
@@ -29,11 +29,6 @@ if TYPE_CHECKING:
 
 TESTED_AGY_VERSION = "1.5.27"
 """The only :code:`agy` CLI version whose confinement has been proven."""
-
-DEFAULT_MODEL = "gemini-4-neon"
-REVIEW_EFFORT = "high"
-CLARITY_EFFORT = "low"
-"""Reasoning effort the Antigravity driver uses for clarity reviewers."""
 
 # Passed via --settings on every review call to deny shell, write, and URL tools
 # and confine file reads to the wrapper workspace. A deny rule beats every allow
@@ -112,13 +107,15 @@ def require_supported_platform() -> None:
         )
 
 
-def resolve_bin(bin_name: str = "agy", *, version: str = TESTED_AGY_VERSION) -> str:
+def resolve_bin(
+    bin_name: str = "agy", *, version: str = TESTED_AGY_VERSION, install: bool = False
+) -> str:
     """Return an absolute path for *bin_name*, pinning :code:`agy` via :code:`mise`.
 
     When *bin_name* is :code:`"agy"`, resolves :code:`agy@<version>` once through
-    :code:`mise where` (installing it on demand with :code:`mise install`) so the
-    driver never depends on whatever :code:`agy` sits on :code:`PATH` and never
-    runs :code:`agy` through :code:`mise` at invocation time.
+    :code:`mise where` so the driver never depends on whatever :code:`agy` sits
+    on :code:`PATH` and never runs :code:`agy` through :code:`mise` at invocation
+    time. With :code:`install`, a missing pinned version is installed first.
     """
 
     if Path(bin_name).is_absolute():
@@ -126,7 +123,7 @@ def resolve_bin(bin_name: str = "agy", *, version: str = TESTED_AGY_VERSION) -> 
             return bin_name
         raise AntigravityPreflightError(f"Antigravity binary not found at `{bin_name}`.")
     if bin_name == "agy":
-        return _resolve_pinned_agy(version=version)
+        return _resolve_pinned_agy(version=version, install=install)
     found = shutil.which(bin_name)
     if found:
         return found
@@ -135,8 +132,8 @@ def resolve_bin(bin_name: str = "agy", *, version: str = TESTED_AGY_VERSION) -> 
     )
 
 
-def _resolve_pinned_agy(*, version: str) -> str:
-    """Resolve :code:`agy@<version>` through :code:`mise`, installing it if missing."""
+def _resolve_pinned_agy(*, version: str, install: bool) -> str:
+    """Resolve :code:`agy@<version>` through :code:`mise`, installing it if missing and asked to."""
 
     mise_bin = shutil.which("mise")
     if not mise_bin:
@@ -147,6 +144,8 @@ def _resolve_pinned_agy(*, version: str) -> str:
     spec = f"agy@{version}"
     with tempfile.TemporaryDirectory(prefix="review-agy-mise-") as mise_cwd:
         where_run = _run_mise([mise_bin, "where", spec], cwd=Path(mise_cwd))
+        if where_run.returncode != 0 and not install:
+            raise AntigravityPreflightError(f"pinned `{spec}` is not installed")
         if where_run.returncode != 0:
             install_run = _run_mise(
                 [mise_bin, "install", spec],
@@ -411,7 +410,7 @@ def build_command(
     agy_bin: str,
     schema_path: Path,
     model: str,
-    effort: str,
+    effort: str | None,
 ) -> list[str]:
     """Command vector for one confined :code:`agy` review subprocess."""
 
@@ -425,8 +424,7 @@ def build_command(
         str(schema_path),
         "--model",
         model,
-        "--effort",
-        effort,
+        *(["--effort", effort] if effort else []),
         "--sandbox",
         "--disable-slash-commands",
         "--settings",

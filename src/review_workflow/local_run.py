@@ -1,8 +1,7 @@
-"""Driver resolution, PR target lookup, and normalization for local reviews."""
+"""PR target lookup and normalization of the inputs to a local review."""
 
 from __future__ import annotations
 
-import os
 import re
 import shlex
 import subprocess
@@ -16,9 +15,6 @@ from review_workflow.contract import run_gh
 from review_workflow.git_environment import clean_git_env
 
 DriverChoice = Literal["claude", "codex", "antigravity"]
-_VALID_DRIVERS = frozenset({"claude", "codex", "antigravity"})
-_AUTO_DRIVERS = frozenset({"claude", "codex"})
-_ENV_LOCAL_PREF_RE = re.compile(r"^\s*(?:export\s+)?REVIEW_DRIVER_PREFERENCE\s*=(.*)$")
 _HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 
 
@@ -34,17 +30,13 @@ class PrRefs:
 class ResolvedLocalRun(BaseModel):
     """Normalized parameters for one local review invocation."""
 
-    driver: DriverChoice
+    driver: DriverChoice | None = None
     follow_up: bool = False
     no_triage: bool = False
     pr_number: int | None = None
     head_sha: str | None = None
     base_sha: str | None = None
     tree_sha: str | None = None
-    codex_model: str | None = None
-    extra_codex_args: list[str] = []
-    claude_model: str | None = None
-    extra_claude_args: list[str] = []
 
 
 def git_repo_root(cwd: Path | None = None) -> Path:
@@ -59,121 +51,6 @@ def git_repo_root(cwd: Path | None = None) -> Path:
         env=clean_git_env(),
     )
     return Path(completed.stdout.strip())
-
-
-def _as_driver_choice(value: str) -> DriverChoice:
-    if value == "claude":
-        return "claude"
-    if value == "codex":
-        return "codex"
-    if value == "antigravity":
-        return "antigravity"
-    raise ValueError(f"Unknown driver {value!r}")
-
-
-def resolve_driver(
-    driver_arg: str,
-    *,
-    repo_root: Path,
-) -> DriverChoice:
-    """Resolve :code:`auto|claude|codex|antigravity` with env and :code:`.env.local` preference support.
-
-    :code:`auto` never resolves to :code:`antigravity`; opt in explicitly via
-    :code:`--driver antigravity` or :code:`REVIEW_DRIVER=antigravity`.
-    """
-
-    normalized = (driver_arg or "auto").strip()
-    if normalized in _VALID_DRIVERS:
-        return _as_driver_choice(normalized)
-    if normalized != "auto":
-        raise ValueError(
-            f"Unknown --driver {normalized!r} (expected auto, claude, codex, or antigravity)"
-        )
-
-    env_driver = os.environ.get("REVIEW_DRIVER", "").strip()
-    if env_driver and env_driver != "auto":
-        if env_driver not in _VALID_DRIVERS:
-            raise ValueError(
-                f"Invalid REVIEW_DRIVER={env_driver!r} "
-                "(expected auto, claude, codex, or antigravity)"
-            )
-        return _as_driver_choice(env_driver)
-
-    preference = os.environ.get("REVIEW_DRIVER_PREFERENCE", "").strip()
-    if not preference:
-        preference = read_env_local_driver_preference(repo_root) or ""
-    resolved = preference or "claude"
-    if resolved not in _AUTO_DRIVERS:
-        raise ValueError(
-            f"Invalid REVIEW_DRIVER_PREFERENCE={resolved!r} (expected claude or codex)"
-        )
-    return _as_driver_choice(resolved)
-
-
-def read_env_local_driver_preference(repo_root: Path) -> str | None:
-    """Read only :code:`REVIEW_DRIVER_PREFERENCE` assignments from :code:`.env.local`.
-
-    Never executes shell code or reads unrelated keys. Active assignments that
-    are empty, malformed, or reference shell variables fail loudly rather than
-    silently falling back to another model.
-    """
-
-    env_local = repo_root / ".env.local"
-    if not env_local.is_file():
-        return None
-    matches = [
-        match.group(1)
-        for line in env_local.read_text(encoding="utf-8").splitlines()
-        if (match := _ENV_LOCAL_PREF_RE.match(line)) is not None
-    ]
-    if not matches:
-        return None
-
-    value = ""
-    for raw_rhs in matches:
-        value = _parse_env_literal(raw_rhs, env_local=env_local)
-    if not value:
-        raise ValueError(
-            f"REVIEW_DRIVER_PREFERENCE is set in {env_local} but did not resolve to a value "
-            "(expected a literal 'claude' or 'codex'; check quoting or variable references)"
-        )
-    return value
-
-
-def _parse_env_literal(raw_rhs: str, *, env_local: Path) -> str:
-    rhs = raw_rhs.strip()
-    if not rhs or rhs.startswith("#"):
-        return ""
-    if rhs[0] == "'":
-        end = rhs.find("'", 1)
-        if end == -1:
-            raise ValueError(f"Malformed single-quoted REVIEW_DRIVER_PREFERENCE in {env_local}")
-        trailing = rhs[end + 1 :].strip()
-        if trailing and not trailing.startswith("#"):
-            raise ValueError(f"Malformed REVIEW_DRIVER_PREFERENCE assignment in {env_local}")
-        return rhs[1:end]
-    if rhs[0] == '"':
-        end = rhs.find('"', 1)
-        if end == -1:
-            raise ValueError(f"Malformed double-quoted REVIEW_DRIVER_PREFERENCE in {env_local}")
-        trailing = rhs[end + 1 :].strip()
-        if trailing and not trailing.startswith("#"):
-            raise ValueError(f"Malformed REVIEW_DRIVER_PREFERENCE assignment in {env_local}")
-        inner = rhs[1:end]
-        if "$" in inner or "`" in inner:
-            raise ValueError(
-                f"REVIEW_DRIVER_PREFERENCE in {env_local} must be a literal value, "
-                "not a variable or command expansion"
-            )
-        return inner
-
-    # Unquoted token: strip inline comment preceded by whitespace.
-    token = re.split(r"\s+#", rhs, maxsplit=1)[0].strip()
-    if any(ch in token for ch in ("$", "`", '"', "'")) or any(ch.isspace() for ch in token):
-        raise ValueError(
-            f"REVIEW_DRIVER_PREFERENCE in {env_local} must be a literal 'claude' or 'codex'"
-        )
-    return token
 
 
 def fetch_pr_refs(pr_number: int, *, repo: str | None = None) -> PrRefs:
@@ -351,32 +228,10 @@ def resolve_merge_base(repo_root: Path, base_ref: str, head_sha: str) -> str:
     return completed.stdout.strip()
 
 
-def validate_driver_profile(
-    *,
-    driver: DriverChoice,
-    codex_model: str | None,
-    extra_codex_args: tuple[str, ...],
-    claude_model: str | None = None,
-    extra_claude_args: tuple[str, ...] = (),
-) -> None:
-    """Validate driver-specific profile arguments."""
-
-    if (codex_model or extra_codex_args) and driver != "codex":
-        raise ValueError("--codex-model and --extra-codex-arg require --driver codex")
-    for arg in extra_codex_args:
-        if not arg or "\n" in arg:
-            raise ValueError("--extra-codex-arg must be non-empty and contain no newline")
-    if (claude_model or extra_claude_args) and driver != "claude":
-        raise ValueError("--claude-model and --extra-claude-arg require --driver claude")
-    for arg in extra_claude_args:
-        if not arg or "\n" in arg:
-            raise ValueError("--extra-claude-arg must be non-empty and contain no newline")
-
-
 def resolve_local_run(
     repo_root: Path,
     *,
-    driver_arg: str = "auto",
+    driver: DriverChoice | None = None,
     repo: str | None = None,
     pr_number: int | None = None,
     head_arg: str | None = None,
@@ -384,21 +239,8 @@ def resolve_local_run(
     tree_arg: str | None = None,
     follow_up: bool = False,
     no_triage: bool = False,
-    codex_model: str | None = None,
-    extra_codex_args: tuple[str, ...] = (),
-    claude_model: str | None = None,
-    extra_claude_args: tuple[str, ...] = (),
 ) -> ResolvedLocalRun:
     """Resolve and validate every input for a local review run before execution."""
-
-    driver = resolve_driver(driver_arg, repo_root=repo_root)
-    validate_driver_profile(
-        driver=driver,
-        codex_model=codex_model,
-        extra_codex_args=extra_codex_args,
-        claude_model=claude_model,
-        extra_claude_args=extra_claude_args,
-    )
 
     if follow_up:
         if pr_number is None:
@@ -408,10 +250,6 @@ def resolve_local_run(
             follow_up=True,
             no_triage=no_triage,
             pr_number=pr_number,
-            codex_model=codex_model,
-            extra_codex_args=list(extra_codex_args),
-            claude_model=claude_model,
-            extra_claude_args=list(extra_claude_args),
         )
 
     unstaged = _unstaged_tracked_paths(repo_root)
@@ -472,30 +310,20 @@ def resolve_local_run(
         head_sha=head_sha,
         base_sha=base_sha,
         tree_sha=tree_sha,
-        codex_model=codex_model,
-        extra_codex_args=list(extra_codex_args),
-        claude_model=claude_model,
-        extra_claude_args=list(extra_claude_args),
     )
 
 
 def render_shell_assignments(resolved: ResolvedLocalRun) -> str:
     """Render shell-escaped assignments for thin wrapper scripts."""
 
-    encoded_codex_args = "\n".join(resolved.extra_codex_args)
-    encoded_claude_args = "\n".join(resolved.extra_claude_args)
     pairs = [
-        ("RESOLVED_DRIVER", resolved.driver),
+        ("RESOLVED_DRIVER", resolved.driver or ""),
         ("RESOLVED_FOLLOW_UP", "1" if resolved.follow_up else ""),
         ("RESOLVED_NO_TRIAGE", "1" if resolved.no_triage else ""),
         ("RESOLVED_PR", "" if resolved.pr_number is None else str(resolved.pr_number)),
         ("RESOLVED_HEAD", resolved.head_sha or ""),
         ("RESOLVED_BASE", resolved.base_sha or ""),
         ("RESOLVED_TREE", resolved.tree_sha or ""),
-        ("RESOLVED_CODEX_MODEL", resolved.codex_model or ""),
-        ("RESOLVED_CODEX_EXTRA_ARGS", encoded_codex_args),
-        ("RESOLVED_CLAUDE_MODEL", resolved.claude_model or ""),
-        ("RESOLVED_CLAUDE_EXTRA_ARGS", encoded_claude_args),
     ]
     return "\n".join(f"{name}={shlex.quote(value)}" for name, value in pairs)
 

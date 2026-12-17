@@ -118,7 +118,7 @@ if not schema_path.is_file() or schema_path.resolve().is_relative_to(cwd.resolve
 json.loads(schema_path.read_text())
 
 model_arg = args[args.index("--model") + 1]
-effort_arg = args[args.index("--effort") + 1]
+effort_arg = args[args.index("--effort") + 1] if "--effort" in args else None
 settings = json.loads(args[args.index("--settings") + 1])
 
 # Use the configured MCP server the way agy would: start it and call its search tool.
@@ -369,6 +369,13 @@ def _install_poison_path_agy(bin_dir: Path) -> Path:
     return poison
 
 
+def _write_ladder(tmp_path: Path, *lists: str) -> None:
+    """Write the user's model ladder under the XDG_CONFIG_HOME conftest points at tmp_path."""
+    path = tmp_path / "xdg-config" / "review-workflow" / "config.toml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(["[models]", *lists]) + "\n")
+
+
 def _setup_antigravity_env(
     tmp_path: Path,
     monkeypatch: MonkeyPatch,
@@ -458,6 +465,7 @@ def test_antigravity_successful_run_produces_valid_approve_packet_with_model_and
         echo_model="custom-gemini-model",
         platform=platform,
     )
+    _write_ladder(tmp_path, 'preferred = ["antigravity:custom-gemini-model:medium"]')
 
     result = CliRunner().invoke(
         cli.main,
@@ -475,10 +483,6 @@ def test_antigravity_successful_run_produces_valid_approve_packet_with_model_and
             "--no-triage",
             "--driver",
             "antigravity",
-            "--antigravity-model",
-            "custom-gemini-model",
-            "--antigravity-effort",
-            "medium",
         ],
     )
 
@@ -729,11 +733,16 @@ def test_antigravity_auth_preflight_fails_fast_with_sign_in_guidance(
     assert not record_path.exists()
 
 
-def test_antigravity_clarity_uses_cheaper_effort_and_failure_is_advisory(
+def test_antigravity_clarity_runs_on_the_light_rung_and_failure_is_advisory(
     tmp_path: Path, monkeypatch: MonkeyPatch
 ) -> None:
     _repo, base, head, record_path, packet_dir = _setup_antigravity_env(
         tmp_path, monkeypatch, mode="clarity_fails"
+    )
+    _write_ladder(
+        tmp_path,
+        'preferred = ["antigravity:review-model:high"]',
+        'light_preferred = ["claude:claude-light", "antigravity:light-model"]',
     )
 
     result = CliRunner().invoke(
@@ -757,14 +766,15 @@ def test_antigravity_clarity_uses_cheaper_effort_and_failure_is_advisory(
 
     assert result.exit_code == 0, result.output
     records = [json.loads(line) for line in record_path.read_text().splitlines()]
-    clarity_efforts = {r["effort"] for r in records if "clarity" in r["prompt"].lower()}
-    specialist_efforts = {r["effort"] for r in records if "clarity" not in r["prompt"].lower()}
-    assert clarity_efforts
-    assert specialist_efforts
-    assert clarity_efforts != specialist_efforts
+    clarity = {(r["model"], r["effort"]) for r in records if "clarity" in r["prompt"].lower()}
+    specialists = {
+        (r["model"], r["effort"]) for r in records if "clarity" not in r["prompt"].lower()
+    }
+    assert clarity == {("light-model", None)}
+    assert specialists == {("review-model", "high")}
 
 
-def test_resolve_bin_installs_missing_pinned_version_via_mise(
+def test_resolve_bin_installs_a_missing_pinned_version_only_when_asked(
     tmp_path: Path, monkeypatch: MonkeyPatch
 ) -> None:
     bin_dir = tmp_path / "bin"
@@ -789,11 +799,14 @@ def test_resolve_bin_installs_missing_pinned_version_via_mise(
     )
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
 
-    resolved = antigravity.resolve_bin("agy", version="2.0.0")
+    with pytest.raises(antigravity.AntigravityPreflightError):
+        antigravity.resolve_bin("agy", version="2.0.0")
+    resolved = antigravity.resolve_bin("agy", version="2.0.0", install=True)
 
     assert resolved == str(install_dir / "agy")
     calls = [json.loads(line)["argv"] for line in mise_record_path.read_text().splitlines()]
     assert calls == [
+        ["where", "agy@2.0.0"],
         ["where", "agy@2.0.0"],
         ["install", "agy@2.0.0"],
         ["where", "agy@2.0.0"],

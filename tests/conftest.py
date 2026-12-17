@@ -69,6 +69,12 @@ def _isolate_driver_quota_state(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv(driver_quota.STATE_DIR_ENV, str(tmp_path / "driver-quota"))
 
 
+@pytest.fixture(autouse=True)
+def _isolate_model_ladder(tmp_path, monkeypatch) -> None:
+    """Keep the developer's own model ladder file out of every test, subprocesses included."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-config"))
+
+
 def _codex_moment(when: datetime) -> str:
     day = when.day
     suffix = "th" if 11 <= day % 100 <= 13 else {1: "st", 2: "nd", 3: "rd"}.get(day % 10, "th")
@@ -155,7 +161,7 @@ NO_ISSUES = specialist_answer()
 
 
 def claude_print_output(answer: str) -> str:
-    """What :code:`claude -p --output-format json --json-schema` prints for *answer*."""
+    """The output of :code:`claude -p --output-format json --json-schema` for *answer*."""
     return json.dumps(
         {
             "type": "result",

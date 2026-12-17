@@ -46,6 +46,7 @@ from review_workflow import (
     driver_quota,
     extract_result,
     follow_up,
+    ladder,
     local_packet,
     local_summary,
     local_validate,
@@ -2074,10 +2075,8 @@ def reviewer_driver(request):
     run = cli._run_codex_reviewers if driver == "codex" else cli._run_claude_reviewers
     return driver, partial(
         run,
-        **{
-            f"{driver}_model": "test-model",
-            f"extra_{driver}_args": ("--test-option",),
-        },
+        rung=ladder.Rung(driver, "test-model", "high"),
+        light=ladder.Rung(driver, "light-model", "low"),
     )
 
 
@@ -2129,7 +2128,6 @@ def test_reviewers_read_the_reviewed_tree_and_collect_parallel_answers(
         rendezvous.wait()
         seen.append(((cwd / "docs/rule.md").read_text(), (cwd / "local-secret.txt").exists()))
         assert "test-model" in command
-        assert "--test-option" in command
         name = next(name for name in ("runtime", "tests") if f"Review {name}." in input)
         answer = answers[name]
         if driver == "codex":
@@ -2204,7 +2202,6 @@ def test_scripted_review_collects_a_verdict_without_a_pull_request(
                 command, 0, stdout=claude_print_output(NO_ISSUES), stderr=""
             )
         assert "test-model" in command
-        assert "--test-option" in command
         assert "+changed = True" in input
         seen.append(command)
         if driver == "codex":
@@ -2218,6 +2215,9 @@ def test_scripted_review_collects_a_verdict_without_a_pull_request(
 
     monkeypatch.setattr(cli, "run_gh", unexpected_github)
     monkeypatch.setattr(cli.subprocess, "run", _git_passes(reviewer_process))
+    ladder_file = tmp_path / "xdg-config" / "review-workflow" / "config.toml"
+    ladder_file.parent.mkdir(parents=True)
+    ladder_file.write_text(f'[models]\npreferred = ["{driver}:test-model"]\n')
     packet_dir = tmp_path / "packet"
     result = CliRunner().invoke(
         cli.main,
@@ -2237,9 +2237,6 @@ def test_scripted_review_collects_a_verdict_without_a_pull_request(
             driver,
             f"--{driver}-bin",
             "reviewer-test",
-            f"--{driver}-model",
-            "test-model",
-            f"--extra-{driver}-arg=--test-option",
         ],
     )
 
@@ -2251,6 +2248,7 @@ def test_scripted_review_collects_a_verdict_without_a_pull_request(
     artifact = json.loads((packet_dir / "review-run.json").read_text())
     assert artifact["head_sha"] == head
     assert artifact["verdict"] == "approve"
+    assert artifact["review_model"] == "test-model"
 
 
 def _base_with_rules(
@@ -2585,13 +2583,9 @@ def test_triage_dispatch_preserves_review_coverage(
     monkeypatch.setattr(cli.subprocess, "run", _git_passes(model))
     selected = cli._run_triage_step(
         manifest=manifest,
-        review_driver=driver,
+        rung=ladder.Rung(driver, "triage-model"),
         claude_bin="claude",
-        claude_model=None,
-        extra_claude_args=(),
         codex_bin="codex",
-        codex_model=None,
-        extra_codex_args=(),
         cwd=repo.path,
     )
 
@@ -2725,8 +2719,8 @@ def test_run_codex_reviewers_discards_logs_from_a_previous_run(monkeypatch, tmp_
         manifest=manifest,
         packet_dir=tmp_path,
         codex_bin="codex",
-        codex_model=None,
-        extra_codex_args=(),
+        rung=ladder.Rung("codex", "codex-model"),
+        light=ladder.Rung("codex", "codex-model"),
         sequential=True,
         cwd=repo,
     )
@@ -2760,18 +2754,12 @@ def test_a_reviewer_that_edits_the_reviewed_checkout_is_not_trusted(
 
     monkeypatch.setattr(cli.subprocess, "run", _git_passes(reviewer_edits_checkout))
     common = {"manifest": manifest, "packet_dir": tmp_path, "sequential": True, "cwd": repo}
+    rung = ladder.Rung(driver, "review-model")
 
     if driver == "codex":
-        result = cli._run_codex_reviewers(
-            **common,
-            codex_bin="codex",
-            codex_model=None,
-            extra_codex_args=(),
-        )
+        result = cli._run_codex_reviewers(**common, codex_bin="codex", rung=rung, light=rung)
     else:
-        result = cli._run_claude_reviewers(
-            **common, claude_bin="claude", claude_model=None, extra_claude_args=()
-        )
+        result = cli._run_claude_reviewers(**common, claude_bin="claude", rung=rung, light=rung)
 
     assert result == cli.EXIT_TRUST_VIOLATION
 
@@ -2832,17 +2820,20 @@ def test_clarity_runs_on_the_selected_driver_and_its_failure_does_not_fail_the_r
     clarity_command = clarity_commands[0]
     specialist_command = specialist_commands[0]
     assert clarity_command[0] == "reviewer-test"
-    assert "--test-option" not in clarity_command
-    if driver == "claude":
-        assert clarity_command[clarity_command.index("--model") + 1] != "test-model"
-    else:
-        clarity_effort = next(
-            arg for arg in clarity_command if arg.startswith("model_reasoning_effort=")
-        )
-        specialist_effort = next(
-            arg for arg in specialist_command if arg.startswith("model_reasoning_effort=")
-        )
-        assert clarity_effort != specialist_effort
+
+    def model_and_effort(command: list[str]) -> tuple[str, str]:
+        if driver == "claude":
+            effort = command[command.index("--effort") + 1]
+        else:
+            effort = next(
+                arg.partition("=")[2]
+                for arg in command
+                if arg.startswith("model_reasoning_effort=")
+            )
+        return command[command.index("--model") + 1], effort
+
+    assert model_and_effort(clarity_command) == ("light-model", "low")
+    assert model_and_effort(specialist_command) == ("test-model", "high")
 
 
 def test_codex_driver_bins_do_not_require_claude(monkeypatch) -> None:
@@ -2886,8 +2877,8 @@ def test_the_harness_driver_runs_no_clarity_reviewer(monkeypatch, tmp_path) -> N
         manifest=manifest,
         packet_dir=tmp_path,
         codex_bin="codex",
-        codex_model=None,
-        extra_codex_args=(),
+        rung=ladder.Rung("codex", "codex-model"),
+        light=ladder.Rung("codex", "codex-model"),
         sequential=True,
         cwd=repo,
     )
@@ -2923,8 +2914,8 @@ def test_run_claude_reviewers_discards_logs_from_a_previous_codex_run(
         manifest=manifest,
         packet_dir=tmp_path,
         claude_bin="claude",
-        claude_model=None,
-        extra_claude_args=(),
+        rung=ladder.Rung("claude", "claude-model"),
+        light=ladder.Rung("claude", "claude-model"),
         sequential=True,
         cwd=repo,
     )
@@ -3232,6 +3223,40 @@ def _record_codex_block(monkeypatch, tmp_path: Path, codex_quota_stderr: str) ->
     driver_quota.record(block, state_dir=driver_quota.state_dir())
 
 
+def test_a_run_passes_over_a_marked_driver_and_one_whose_cli_is_absent(
+    monkeypatch, tmp_path, codex_quota_stderr
+) -> None:
+    monkeypatch.delenv("HARNESS_AGENT_DRIVER", raising=False)
+    _record_codex_block(monkeypatch, tmp_path, codex_quota_stderr)
+
+    def pin(bin_name: str) -> str:
+        if bin_name == "claude":
+            raise click.ClickException("claude is not installed")
+        return bin_name
+
+    monkeypatch.setattr(cli, "_pinned_driver_bin", pin)
+    agy = tmp_path / "agy"
+    agy.write_text("")
+    models = ladder.Ladder(
+        preferred=(
+            ladder.Rung("codex", "codex-model"),
+            ladder.Rung("claude", "claude-model"),
+            ladder.Rung("antigravity", "gemini-model"),
+        ),
+        light_preferred=(),
+    )
+    bins = {"claude_bin": "claude", "codex_bin": "codex"}
+
+    chosen = cli._choose_rung(models, None, antigravity_bin=str(agy), **bins)
+    assert chosen == (models.preferred[2], None)
+    rung, block = cli._choose_rung(
+        models, None, antigravity_bin=str(tmp_path / "absent-agy"), **bins
+    )
+    assert rung is None
+    assert block is not None
+    assert block.driver == "codex"
+
+
 def test_the_handoff_quotes_the_packets_own_contract_not_a_second_copy(
     monkeypatch, tmp_path, codex_quota_stderr, quota_seed
 ) -> None:
@@ -3303,7 +3328,7 @@ def test_ci_is_not_told_to_review_in_a_session_it_does_not_have(
     assert result.exit_code != 0, result.output
     assert "local finalize" not in result.output
     # Nobody reviews in CI, so nothing may claim the packet was reviewed there.
-    assert json.loads((packet_dir / "manifest.json").read_text())["review_driver"] == "codex"
+    assert json.loads((packet_dir / "manifest.json").read_text()).get("review_driver") != "manual"
 
 
 def test_a_rerun_in_the_quota_window_keeps_the_results_you_wrote_by_hand(
@@ -3677,8 +3702,7 @@ def test_codex_reviewer_runs_as_the_user_without_their_instructions(monkeypatch,
             name="tests", prompt_path=packet_dir / "tests.md", result_path=result_path, schema="{}"
         ),
         codex_bin="codex",
-        codex_model=None,
-        extra_codex_args=(),
+        codex_model="codex-model",
         cwd=tmp_path,
         read_root=tmp_path / "read-root",
         logs_dir=logs_dir,
@@ -3742,8 +3766,7 @@ def test_codex_review_preserves_its_specialist_result_when_home_cleanup_fails(
     result = cli._run_codex_review_task(
         cli.ReviewTask(name="tests", prompt_path=prompt_path, result_path=result_path, schema="{}"),
         codex_bin=str(codex),
-        codex_model=None,
-        extra_codex_args=(),
+        codex_model="codex-model",
         cwd=tmp_path,
         read_root=tmp_path,
         logs_dir=logs_dir,
@@ -3794,7 +3817,6 @@ def test_codex_review_uses_declared_harness_driver_and_writes_request(
         ),
         codex_bin="codex",
         codex_model="gpt-5.6-sol",
-        extra_codex_args=(),
         cwd=tmp_path,
         read_root=tmp_path,
         logs_dir=logs_dir,
@@ -3842,7 +3864,6 @@ def test_harness_declared_review_without_driver_fails_before_model(monkeypatch, 
             ),
             codex_bin="codex",
             codex_model="gpt-5.6-sol",
-            extra_codex_args=(),
             cwd=tmp_path,
             read_root=tmp_path,
             logs_dir=logs_dir,
@@ -3902,7 +3923,6 @@ def test_harness_review_requires_complete_launch_contract(monkeypatch, tmp_path)
                     ),
                     codex_bin="codex",
                     codex_model="ordinary-default-must-not-satisfy-harness-contract",
-                    extra_codex_args=(),
                     cwd=tmp_path,
                     read_root=tmp_path,
                     logs_dir=logs_dir,
@@ -4196,8 +4216,7 @@ def test_a_reviewer_that_stops_before_a_result_is_run_once_more(monkeypatch, tmp
     outcome = cli._run_claude_review_task(
         task,
         claude_bin="claude",
-        claude_model=None,
-        extra_claude_args=(),
+        claude_model="claude-model",
         cwd=tmp_path,
         logs_dir=tmp_path,
     )
@@ -4225,8 +4244,7 @@ def test_a_refusal_is_a_result_and_is_not_retried(monkeypatch, tmp_path) -> None
     cli._run_claude_review_task(
         task,
         claude_bin="claude",
-        claude_model=None,
-        extra_claude_args=(),
+        claude_model="claude-model",
         cwd=tmp_path,
         logs_dir=tmp_path,
     )
@@ -4260,8 +4278,7 @@ def test_a_claude_reviewer_bills_the_box_owners_subscription_not_an_api_key(
     outcome = cli._run_claude_review_task(
         task,
         claude_bin=str(claude),
-        claude_model=None,
-        extra_claude_args=(),
+        claude_model="claude-model",
         cwd=tmp_path,
         logs_dir=tmp_path,
     )
@@ -4314,8 +4331,7 @@ def test_claude_reviewer_reads_token_dir_only_from_env_or_repo_config(
     outcome = cli._run_claude_review_task(
         task,
         claude_bin=str(claude),
-        claude_model=None,
-        extra_claude_args=(),
+        claude_model="claude-model",
         cwd=repo_dir,
         logs_dir=tmp_path,
     )

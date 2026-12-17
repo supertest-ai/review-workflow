@@ -27,37 +27,6 @@ def _clone_with_origin(tmp_path: Path, name: str) -> tuple[GitSandbox, GitSandbo
     return origin, clone, base_sha, head_sha
 
 
-def test_resolve_driver_precedence_and_env_local_parsing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.delenv("REVIEW_DRIVER", raising=False)
-    monkeypatch.delenv("REVIEW_DRIVER_PREFERENCE", raising=False)
-
-    (tmp_path / ".env.local").write_text(
-        "# REVIEW_DRIVER_PREFERENCE=claude\n"
-        "OTHER_SECRET=should-not-matter\n"
-        'export REVIEW_DRIVER_PREFERENCE="codex" # cross-model\n'
-    )
-    assert local_run.resolve_driver("auto", repo_root=tmp_path) == "codex"
-
-    monkeypatch.setenv("REVIEW_DRIVER_PREFERENCE", "claude")
-    assert local_run.resolve_driver("auto", repo_root=tmp_path) == "claude"
-
-    monkeypatch.setenv("REVIEW_DRIVER", "codex")
-    assert local_run.resolve_driver("auto", repo_root=tmp_path) == "codex"
-
-    monkeypatch.setenv("REVIEW_DRIVER", "antigravity")
-    assert local_run.resolve_driver("auto", repo_root=tmp_path) == "antigravity"
-
-    monkeypatch.delenv("REVIEW_DRIVER", raising=False)
-    monkeypatch.setenv("REVIEW_DRIVER_PREFERENCE", "antigravity")
-    with pytest.raises(ValueError, match="REVIEW_DRIVER_PREFERENCE"):
-        local_run.resolve_driver("auto", repo_root=tmp_path)
-
-    assert local_run.resolve_driver("antigravity", repo_root=tmp_path) == "antigravity"
-    assert local_run.resolve_driver("claude", repo_root=tmp_path) == "claude"
-
-
 def test_local_run_refuses_unstaged_tracked_changes_before_gh(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -65,7 +34,6 @@ def test_local_run_refuses_unstaged_tracked_changes_before_gh(
     repo.write("app.py", "value = 2\n")
     monkeypatch.chdir(repo.path)
     monkeypatch.delenv("REVIEW_DRIVER", raising=False)
-    monkeypatch.delenv("REVIEW_DRIVER_PREFERENCE", raising=False)
 
     gh_called = False
 
@@ -140,8 +108,7 @@ def test_local_resolve_outputs_json_and_shell(
     _origin, repo, base_sha, head_sha = _clone_with_origin(tmp_path, "resolve")
     tree_sha = repo.run("rev-parse", f"{head_sha}^{{tree}}").stdout.strip()
     monkeypatch.chdir(repo.path)
-    monkeypatch.delenv("REVIEW_DRIVER", raising=False)
-    monkeypatch.setenv("REVIEW_DRIVER_PREFERENCE", "codex")
+    monkeypatch.setenv("REVIEW_DRIVER", "codex")
 
     json_res = CliRunner().invoke(cli.main, ["local", "resolve", "--no-triage"])
     assert json_res.exit_code == 0, json_res.output
@@ -302,6 +269,9 @@ def test_branch_mode_local_run_converges_then_posts_and_passes_check_approval(
     monkeypatch.chdir(repo.path)
     monkeypatch.delenv("HARNESS_AGENT_DRIVER", raising=False)
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    ladder_file = tmp_path / "xdg-config" / "review-workflow" / "config.toml"
+    ladder_file.parent.mkdir(parents=True)
+    ladder_file.write_text('[models]\npreferred = ["codex:ladder-model:medium"]\n')
 
     # Stage an uncommitted edit so round 1 reviews the index tree in branch mode.
     repo.write("app.py", "value = 10\n")
@@ -360,11 +330,9 @@ def test_branch_mode_local_run_converges_then_posts_and_passes_check_approval(
     assert manifest["repo"] == "example/standalone"
     for name in ("manifest.json", "local-validation.json", "local-summary.json", "review-run.json"):
         payload = json.loads((packet_dir / name).read_text())
-        assert "review_model" not in payload, name
-        assert "review_effort" not in payload, name
+        assert (payload["review_model"], payload["review_effort"]) == ("ladder-model", "medium")
     nested_run = json.loads((packet_dir / "local-summary.json").read_text())["review_run"]
-    assert "review_model" not in nested_run
-    assert "review_effort" not in nested_run
+    assert (nested_run["review_model"], nested_run["review_effort"]) == ("ladder-model", "medium")
     # Verify local post also auto-resolves origin when manifest.repo is non-qualified.
     manifest["repo"] = "local"
     manifest_path.write_text(json.dumps(manifest))

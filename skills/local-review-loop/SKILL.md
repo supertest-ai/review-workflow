@@ -13,7 +13,7 @@ Converge on a feature branch before pushing. Keep `.review/` and `.reviews/` git
    ```bash
    review-workflow local run
    ```
-   - `--driver codex|claude` overrides driver selection (`auto` checks `REVIEW_DRIVER`, `REVIEW_DRIVER_PREFERENCE`, `.env.local`, then `claude`).
+   - The run takes the first usable rung of the model ladder, an ordered list of `driver:model[:effort]` rungs (`~/.config/review-workflow/config.toml`, else Claude first). `--driver claude|codex|antigravity` or `REVIEW_DRIVER` keeps only that driver's rungs.
    - Triage narrows specialists by default; pass `--no-triage` for all specialists.
 
 2. **Branch on exit code:**

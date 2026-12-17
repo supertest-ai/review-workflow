@@ -23,7 +23,7 @@ from review_workflow.follow_up import (  # noqa: TC001 — pydantic resolves fie
     FollowUpPlan,
     PrSummary,
 )
-from review_workflow.routing import CLARITY, CLARITY_MODEL
+from review_workflow.routing import CLARITY
 from review_workflow.triage import (
     TriageAudit,  # noqa: TC001 — pydantic resolves field annotations at class creation
 )
@@ -419,8 +419,8 @@ the agent runtime owns model usage.
 Spawn one reviewer per prompt below, in parallel where your agent environment
 supports it. Give each reviewer only its prompt file and ask it to write the
 JSON result to `{manifest.results_dir}/<specialist>.json`. Run each
-`{CLARITY}--*` prompt on Claude `{CLARITY_MODEL}`. Its findings are advisory
-unless they set `rule`.
+`{CLARITY}--*` prompt on a small, fast model such as Claude Haiku. Its findings
+are advisory unless they set `rule`.
 
 {prompt_lines}
 
