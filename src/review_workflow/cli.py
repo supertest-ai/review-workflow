@@ -3097,8 +3097,23 @@ def _record_command_specialist_failure(
     click.echo(f"{name}: {message}", err=True)
 
 
+def _claude_oauth_token(repo_cwd: Path) -> str | None:
+    """The subscription OAuth token Claude reviewers run with, if one is configured."""
+
+    # Read only for reviewer subprocesses so ambient workers in the same shell
+    # do not inherit it.
+    if token := os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"):
+        return token
+    token_dir = os.environ.get("AGENT_IDENTITY_KEY_DIR") or (
+        load_repo_config(repo_cwd).claude.token_dir
+    )
+    token_file = Path(token_dir).expanduser() / "claude-oauth-token" if token_dir else None
+    return token_file.read_text().strip() if token_file and token_file.is_file() else None
+
+
 def _command_specialist_env(
     *,
+    cwd: Path,
     branch_base_sha: str,
     reviewed_tree: str,
     diff_path: Path,
@@ -3136,7 +3151,7 @@ def _command_specialist_env(
         if (effective_driver is None or rung.driver == effective_driver)
         and driver_usable(rung.driver)
     )
-    return {
+    env = {
         "PATH": os.environ.get("PATH", ""),
         "HOME": os.environ.get("HOME") or str(Path.home()),
         "REVIEW_BASE_SHA": branch_base_sha,
@@ -3145,6 +3160,13 @@ def _command_specialist_env(
         "REVIEW_PREFERRED": preferred,
         "REVIEW_LIGHT_PREFERRED": light_preferred,
     }
+    # The credentials the built-in reviewers authenticate with, and nothing
+    # else: the key directory itself also holds the GitHub identity.
+    if oauth_token := _claude_oauth_token(cwd):
+        env["CLAUDE_CODE_OAUTH_TOKEN"] = oauth_token
+    if codex_home := os.environ.get("CODEX_HOME"):
+        env["CODEX_HOME"] = codex_home
+    return env
 
 
 def _execute_one_command_specialist(
@@ -3294,6 +3316,7 @@ def _run_command_specialists(
         diff_path = Path(diff_dir) / "branch.diff"
         diff_path.write_text(diff_text, encoding="utf-8")
         env = _command_specialist_env(
+            cwd=cwd,
             branch_base_sha=manifest.branch_base_sha,
             reviewed_tree=reviewed_tree,
             diff_path=diff_path,
@@ -4590,19 +4613,9 @@ def _run_claude_review_task(
     environment = {**os.environ, "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
     if read_root is not None:
         environment = _ignore_mise_config(environment, read_root)
-    # Read the subscription OAuth token only for reviewer subprocesses so ambient
-    # workers in the same shell do not inherit it.
-    token_dir = os.environ.get("AGENT_IDENTITY_KEY_DIR") or (
-        load_repo_config(repo_cwd).claude.token_dir
-    )
-    oauth_token_file = Path(token_dir).expanduser() / "claude-oauth-token" if token_dir else None
-    if (
-        not environment.get("CLAUDE_CODE_OAUTH_TOKEN")
-        and oauth_token_file
-        and oauth_token_file.is_file()
-    ):
-        environment["CLAUDE_CODE_OAUTH_TOKEN"] = oauth_token_file.read_text().strip()
-    if environment.get("CLAUDE_CODE_OAUTH_TOKEN"):
+    oauth_token = _claude_oauth_token(repo_cwd)
+    if oauth_token:
+        environment["CLAUDE_CODE_OAUTH_TOKEN"] = oauth_token
         # -p always prefers an API key, which bills per call.
         environment.pop("ANTHROPIC_API_KEY", None)
     try:

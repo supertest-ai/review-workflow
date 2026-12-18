@@ -11,19 +11,34 @@ from conftest import (
     NO_ISSUES,
     TriageVerdict,
     claude_print_output,
+    finding,
+    follow_up_context,
+    follow_up_result,
     packet_manifest,
     review_context,
     review_decision,
+    specialist_answer,
     triage_answer,
     write_manifest,
 )
 from pytest_git_guard import GitSandbox, GitSandboxFactory
-from review_workflow import cli, driver_quota, ladder, local_packet, local_validate, run_artifact
+from review_workflow import (
+    cli,
+    driver_quota,
+    follow_up,
+    ladder,
+    local_packet,
+    local_summary,
+    local_validate,
+    run_artifact,
+)
+from review_workflow.follow_up import FollowUpAnswer
 
 if TYPE_CHECKING:
     from pathlib import Path
 
     from _pytest.monkeypatch import MonkeyPatch
+    from review_workflow.classify import ReviewMode
 
 
 @pytest.fixture(autouse=True)
@@ -177,7 +192,7 @@ command = ["python3", "tools/gate.py"]
     assert run_cmd.exit_code == 0, run_cmd.output
     assert (second_packet / "results" / "system-map.json").exists()
 
-    # Non-specialist packets (no_review) list no command specialists.
+    # A no_review pass that read no change since the last review lists no command specialists.
     no_review_decision = review_decision("no_review", head_sha=second_head)
     no_review_ctx = review_context(no_review_decision).model_copy(
         update={"branch_base_sha": base, "review_tree_sha": second_tree}
@@ -189,6 +204,59 @@ command = ["python3", "tools/gate.py"]
         output_dir=tmp_path / "packet-none",
     )
     assert no_review_manifest.command_specialists == []
+    # The summary still says why the gate did not run.
+    no_review_report = local_validate.validate_packet(tmp_path / "packet-none")
+    assert "system-map" in local_summary.render_markdown(no_review_report)
+
+
+@pytest.mark.parametrize("mode", ["follow_up", "no_review"])
+@pytest.mark.usefixtures("stub_repository_rules")
+def test_follow_up_or_no_review_pass_still_runs_and_honours_matching_command_specialist(
+    tmp_path: Path, monkeypatch: MonkeyPatch, mode: ReviewMode
+) -> None:
+    drifted = specialist_answer(finding("src/app.py", 2, "medium", "Update the system map."))
+    repo, base = _repo_with_command(tmp_path, monkeypatch, f"print({drifted!r})\n")
+    repo.write("src/app.py", "def value() -> int:\n    return 2\n")
+    head = repo.commit("fix: tweak value")
+    tree = repo.run("rev-parse", f"{head}^{{tree}}").stdout.strip()
+    monkeypatch.setattr(
+        follow_up,
+        "prepare_context",
+        lambda _context, output: output.write_text(follow_up_context().model_dump_json()),
+    )
+
+    decision = review_decision(mode, reason="tiny change since approval", head_sha=head)
+    decision.files = [
+        local_packet.ChangedFileRecord(
+            filename="src/app.py", status="modified", additions=1, deletions=1, is_test=False
+        )
+    ]
+    context = review_context(decision).model_copy(
+        update={"branch_base_sha": base, "review_tree_sha": tree}
+    )
+    packet_dir = tmp_path / "packet"
+    local_packet.write_packet(
+        context=context, decision=decision, pr_payload=None, output_dir=packet_dir
+    )
+    ran = CliRunner().invoke(cli.main, ["local", "run-commands", "--packet-dir", str(packet_dir)])
+    assert ran.exit_code == 0, ran.output
+    if mode == "follow_up":
+        (packet_dir / "results" / "follow-up.json").write_text(
+            follow_up_result(
+                FollowUpAnswer(
+                    verdict="approve",
+                    overall_assessment="Fixed.",
+                    resolved_item_ids=[],
+                    unresolved=[],
+                    needs_full_review=[],
+                )
+            )
+        )
+
+    report = local_validate.validate_packet(packet_dir)
+
+    assert report.verdict == "changes-requested"
+    assert [item.issue for item in report.findings] == ["Update the system map."]
 
 
 @pytest.mark.usefixtures("stub_repository_rules")
@@ -235,6 +303,13 @@ print(json.dumps({{
     )
     monkeypatch.setenv("GITHUB_TOKEN", "ghs_must_not_leak")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-must-not-leak")
+    # A gate that calls claude authenticates the way the built-in reviewer does.
+    key_dir = tmp_path / "agent-identity"
+    key_dir.mkdir()
+    (key_dir / "claude-oauth-token").write_text("oauth-from-key-dir\n")
+    monkeypatch.setenv("AGENT_IDENTITY_KEY_DIR", str(key_dir))
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+    monkeypatch.delenv("CODEX_HOME", raising=False)
 
     # Mark codex out of quota so REVIEW_PREFERRED / REVIEW_LIGHT_PREFERRED omit codex
     # while keeping comma-separated usable rungs for claude and antigravity.
@@ -314,6 +389,7 @@ print(json.dumps({{
     assert "src/app.py" in observed["diff_text"]
     assert "README.md" in observed["diff_text"]
     expected_env_keys = {
+        "CLAUDE_CODE_OAUTH_TOKEN",
         "HOME",
         "PATH",
         "REVIEW_BASE_SHA",
@@ -326,6 +402,7 @@ print(json.dumps({{
     assert set(observed["env"]) - expected_env_keys <= {"LC_CTYPE", "__CF_USER_TEXT_ENCODING"}
     assert "GITHUB_TOKEN" not in observed["env"]
     assert "ANTHROPIC_API_KEY" not in observed["env"]
+    assert observed["env"]["CLAUDE_CODE_OAUTH_TOKEN"] == "oauth-from-key-dir"
     assert observed["env"]["REVIEW_BASE_SHA"] == base
     assert observed["env"]["REVIEW_TREE_SHA"] == second_tree
     assert observed["env"]["REVIEW_PREFERRED"] == ",".join(
@@ -398,6 +475,8 @@ def test_command_specialist_runs_before_quota_handoff(
     finalized = CliRunner().invoke(cli.main, ["local", "finalize", "--packet-dir", str(packet_dir)])
     assert finalized.exit_code == 0, finalized.output
     assert json.loads((packet_dir / "local-summary.json").read_text())["verdict"] == "approve"
+    # A gate that passed still leaves a trace in the summary.
+    assert "system-map" in (packet_dir / "local-summary.md").read_text()
 
 
 @pytest.mark.usefixtures("stub_repository_rules")

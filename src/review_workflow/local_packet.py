@@ -258,6 +258,8 @@ class PacketManifest(BaseModel):
     diff_rule_findings: list[NormalizedFinding] = []
     # Kept out of prompt_paths so triage and model task builders never see them.
     command_specialists: list[str] = []
+    # Declared command specialists this pass does not run, each with the reason.
+    skipped_specialists: dict[str, str] = {}
 
 
 def write_packet(
@@ -333,10 +335,18 @@ def write_packet(
             pass
 
     reviewed_ref = context.review_tree_sha or context.head_sha
-    command_specialists = (
-        _select_command_specialists(context.branch_base_sha, reviewed_ref)
-        if packet_kind == "specialist" and context.branch_base_sha
-        else []
+    # The invariant a command specialist enforces must hold at every reviewed
+    # tree, so follow-up and no-review passes run them too, matched against the
+    # whole branch. No earlier result is carried forward. Only a pass that read
+    # no change since the last one skips them.
+    command_specialists, skipped_command_specialists = (
+        _select_command_specialists(
+            context.branch_base_sha,
+            reviewed_ref,
+            changed_since_last_pass=packet_kind != "none" or bool(decision.files),
+        )
+        if context.branch_base_sha
+        else ([], {})
     )
     manifest = PacketManifest(
         packet_version=1,
@@ -366,6 +376,8 @@ def write_packet(
         else [],
         command_specialists=command_specialists,
     )
+    if skipped_command_specialists:
+        manifest.skipped_specialists = skipped_command_specialists
     (output_dir / "manifest.json").write_text(
         manifest.model_dump_json(indent=2, exclude_unset=True)
     )
@@ -402,12 +414,22 @@ def _clear_generated_packet_paths(output_dir: Path, prompts_dir: Path, results_d
             path.unlink()
 
 
-def _select_command_specialists(base: str, reviewed: str) -> list[str]:
+def _select_command_specialists(
+    base: str, reviewed: str, *, changed_since_last_pass: bool
+) -> tuple[list[str], dict[str, str]]:
+    """The declared command specialists this pass runs, and why each other one does not."""
     specs = routing.load_repo_config_at(base).command_specialists
     if not specs:
-        return []
+        return [], {}
+    if not changed_since_last_pass:
+        return [], {spec.name: "nothing changed since the last review" for spec in specs}
     changed = tuple(governance.changed_paths(base, reviewed))
-    return [spec.name for spec in specs if spec.matches(changed)]
+    selected = [spec.name for spec in specs if spec.matches(changed)]
+    return selected, {
+        spec.name: "no changed path matches its filters"
+        for spec in specs
+        if spec.name not in selected
+    }
 
 
 def _specialists(decision: ReviewDecisionRecord) -> list[str]:
@@ -432,18 +454,18 @@ def _readme(manifest: PacketManifest) -> str:
     mode = manifest.mode
     review_intent = manifest.review_intent
     target = _target_label(manifest)
+    command_section = ""
+    if manifest.command_specialists:
+        command_lines = "\n".join(f"- `{name}`" for name in manifest.command_specialists)
+        command_section = (
+            "\n\n## Command Specialists\n\n"
+            "Run `review-workflow local run-commands --packet-dir "
+            f"{manifest.output_dir}` to execute these repo-owned gates and write their "
+            f"results to `{manifest.results_dir}/<name>.json`:\n\n"
+            f"{command_lines}"
+        )
     if manifest.kind == "specialist":
         prompt_lines = "\n".join(f"- {path}" for path in manifest.prompt_paths)
-        command_section = ""
-        if manifest.command_specialists:
-            command_lines = "\n".join(f"- `{name}`" for name in manifest.command_specialists)
-            command_section = (
-                "\n\n## Command Specialists\n\n"
-                "Run `review-workflow local run-commands --packet-dir "
-                f"{manifest.output_dir}` to execute these repo-owned gates and write their "
-                f"results to `{manifest.results_dir}/<name>.json`:\n\n"
-                f"{command_lines}"
-            )
         return f"""# Local Review Packet
 
 Mode: `{mode}`
@@ -483,7 +505,7 @@ Run a single focused follow-up reviewer with `prompts/follow-up.md`. Ask it to
 write the requested JSON result to `{manifest.results_dir}/follow-up.json`.
 
 This packet is bounded to prior review threads and current-head evidence. It is
-not a fresh full review.
+not a fresh full review.{command_section}
 """
     return f"""# Local Review Packet
 
@@ -493,7 +515,7 @@ Reason: {manifest.reason}
 Target: {target}
 Head: `{manifest.head_sha}`
 
-No local model review is required for this classifier decision.
+No local model review is required for this classifier decision.{command_section}
 """
 
 

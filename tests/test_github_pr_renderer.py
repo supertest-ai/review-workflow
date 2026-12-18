@@ -147,6 +147,35 @@ def test_raw_reviewer_diagnostics_are_not_republished(render_summary) -> None:
     assert classify._latest_review_verdict(({"body": summary},)) == "approve"
 
 
+def test_summary_accounts_for_every_specialist_including_ones_without_findings(
+    render_summary,
+) -> None:
+    refusal = "The diff was truncated."
+    skip_reason = "no changed path matches its filters"
+    context = CONTEXT.__replace__(
+        specialists=["tests", "security", "design"],
+        skipped_specialists={"system-map": skip_reason},
+    )
+    results = {
+        "tests": report.SpecialistResult(specialist="tests", status="no_issues", findings=()),
+        "security": report.SpecialistResult(
+            specialist="security", status="cannot_review", findings=(), reason=refusal
+        ),
+    }
+
+    lines = render_summary(context=context, results=results).splitlines()
+
+    by_name = {
+        name: [line for line in lines if f"`{name}`" in line]
+        for name in ("tests", "security", "design", "system-map")
+    }
+    assert all(len(found) == 1 for found in by_name.values()), by_name
+    assert refusal in by_name["security"][0]
+    assert skip_reason in by_name["system-map"][0]
+    # A pass and a missing result must read differently.
+    assert by_name["tests"][0].replace("tests", "") != by_name["design"][0].replace("design", "")
+
+
 def test_summary_splits_the_supplied_assessment_into_bullets(render_summary) -> None:
     sentences = (
         "The PR introduces deploy-time failures.",

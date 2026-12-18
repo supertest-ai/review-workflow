@@ -42,6 +42,7 @@ class SpecialistResult:
     status: str
     findings: tuple[Finding, ...]
     result: str = ""
+    reason: str | None = None
 
 
 @dataclass(frozen=True)

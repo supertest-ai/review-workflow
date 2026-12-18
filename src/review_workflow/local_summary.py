@@ -324,16 +324,20 @@ def _github_context(summary: LocalSummary) -> github_pr.RenderContext:
         review_driver=summary.review_driver,
         review_origin=summary.review_origin,
         specialists=summary.specialists,
+        skipped_specialists=summary.skipped_specialists,
     )
 
 
-def _specialist_results(summary: LocalSummary) -> dict[str, SpecialistResult]:
+def _specialist_results(
+    summary: local_validate.ValidationReport,
+) -> dict[str, SpecialistResult]:
     return {
         data.specialist: SpecialistResult(
             specialist=data.specialist,
             status=data.status,
             findings=tuple(Finding.from_json(finding) for finding in data.findings),
             result=data.result,
+            reason=data.reason,
         )
         for data in (summary.specialist_results or {}).values()
     }
@@ -397,6 +401,12 @@ def render_markdown(summary: local_validate.ValidationReport) -> str:
         "</details>",
         "",
     ]
+
+    outcomes = github_pr.specialist_outcome_rows(
+        summary.specialists, _specialist_results(summary), summary.skipped_specialists
+    )
+    if outcomes:
+        lines.extend(["### Specialists", "", *outcomes, ""])
 
     missing = summary.missing_results
     malformed = summary.malformed_results

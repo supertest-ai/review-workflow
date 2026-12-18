@@ -96,6 +96,8 @@ class ValidationReport(_PacketIdentity, _Outcome):
     dismissal_count: int
     valid: bool
     review_run: ReviewRun | None = None
+    # Specialists this pass did not run, each with the reason.
+    skipped_specialists: dict[str, str] = {}
 
 
 def snapshot_declines(packet_dir: Path, *, ledger_root: Path) -> ValidationReport | None:
@@ -193,9 +195,13 @@ def validate_packet(
         case "specialist":
             outcome = _validate_specialist_packet(packet_dir, manifest)
         case "follow_up":
-            outcome = _validate_follow_up_packet(packet_dir, manifest)
+            outcome = _with_command_results(
+                _validate_follow_up_packet(packet_dir, manifest), packet_dir, manifest
+            )
         case "none":
-            outcome = _validate_none_packet(packet_dir, manifest)
+            outcome = _with_command_results(
+                _validate_none_packet(packet_dir, manifest), packet_dir, manifest
+            )
         case _:
             assert_never(manifest.kind)
     outcome.findings = [*outcome.findings, *manifest.diff_rule_findings]
@@ -208,6 +214,9 @@ def validate_packet(
         valid=False,
     )
 
+    skipped = _skipped_specialists(packet_dir, manifest)
+    if skipped:
+        report.skipped_specialists = skipped
     report = _apply_dismissals(report, dismissals=dismissals, packet_dir=packet_dir)
     if evidence_incomplete(report):
         # Broken machinery is not a review outcome. A packet that lost its
@@ -230,26 +239,24 @@ def evidence_incomplete(report: ValidationReport) -> bool:
     )
 
 
-def _validate_specialist_packet(packet_dir: Path, manifest: PacketManifest) -> _Outcome:
+@dataclass
+class _Results:
+    specialist_results: dict[str, ParsedSpecialistResult]
+    missing: list[str]
+    malformed: list[str]
+    findings: list[extract_result.NormalizedFinding]
+    errors: list[ValidationIssue]
+    warnings: list[ValidationIssue]
+
+
+def _read_results(
+    packet_dir: Path,
+    manifest: PacketManifest,
+    decision: ReviewDecisionRecord | None,
+    specialists: list[str],
+) -> _Results:
     results_dir = _manifest_dir(packet_dir, manifest.results_dir)
-    specialists = _specialists_from_manifest(manifest)
-    specialist_results: dict[str, ParsedSpecialistResult] = {}
-    missing: list[str] = []
-    malformed: list[str] = []
-    findings: list[extract_result.NormalizedFinding] = []
-    errors: list[ValidationIssue] = []
-    warnings: list[ValidationIssue] = []
-    decision = _convergence_decision(packet_dir, manifest)
-
-    if not specialists:
-        errors.append(
-            _error(
-                "specialist.prompts.empty",
-                "Specialist packets must include at least one expected reviewer.",
-                packet_dir / "manifest.json",
-            )
-        )
-
+    read = _Results({}, [], [], [], [], [])
     command_specialists = set(manifest.command_specialists)
     for specialist in specialists:
         result_path = results_dir / f"{specialist}.json"
@@ -257,10 +264,10 @@ def _validate_specialist_packet(packet_dir: Path, manifest: PacketManifest) -> _
         # A clarity result is best-effort: its absence or refusal is reported
         # but leaves the packet complete.
         advisory = not is_command and specialist_of(specialist) == CLARITY
-        issues = warnings if advisory else errors
+        issues = read.warnings if advisory else read.errors
         if not result_path.exists():
             if not advisory:
-                missing.append(str(result_path))
+                read.missing.append(str(result_path))
             issues.append(
                 _error(
                     "specialist.result.missing",
@@ -273,11 +280,11 @@ def _validate_specialist_packet(packet_dir: Path, manifest: PacketManifest) -> _
         result = _parse_specialist_result(
             result_path, specialist, manifest, decision, is_command=is_command
         )
-        specialist_results[specialist] = result
+        read.specialist_results[specialist] = result
         match result.status:
             case "cannot_review":
                 if not advisory:
-                    malformed.append(str(result_path))
+                    read.malformed.append(str(result_path))
                 issues.append(
                     _error(
                         "specialist.result.cannot_review",
@@ -288,7 +295,7 @@ def _validate_specialist_packet(packet_dir: Path, manifest: PacketManifest) -> _
                 )
             case "unparseable":
                 if not advisory:
-                    malformed.append(str(result_path))
+                    read.malformed.append(str(result_path))
                 issues.append(
                     _error(
                         "specialist.result.unparseable",
@@ -301,7 +308,26 @@ def _validate_specialist_packet(packet_dir: Path, manifest: PacketManifest) -> _
                 pass
             case _:
                 assert_never(result.status)
-        findings.extend(result.findings)
+        read.findings.extend(result.findings)
+    return read
+
+
+def _validate_specialist_packet(packet_dir: Path, manifest: PacketManifest) -> _Outcome:
+    results_dir = _manifest_dir(packet_dir, manifest.results_dir)
+    specialists = _specialists_from_manifest(manifest)
+    decision = _convergence_decision(packet_dir, manifest)
+    read = _read_results(packet_dir, manifest, decision, specialists)
+    missing, malformed, findings, errors = read.missing, read.malformed, read.findings, read.errors
+    specialist_results = read.specialist_results
+
+    if not specialists:
+        errors.append(
+            _error(
+                "specialist.prompts.empty",
+                "Specialist packets must include at least one expected reviewer.",
+                packet_dir / "manifest.json",
+            )
+        )
 
     prior = decision.prior_review_context if decision is not None else None
     for owner in prior.blocking_finding_owners() if prior is not None else ():
@@ -327,7 +353,7 @@ def _validate_specialist_packet(packet_dir: Path, manifest: PacketManifest) -> _
         status=status,
         verdict=verdict,
         errors=errors,
-        warnings=warnings,
+        warnings=read.warnings,
         specialists=specialists,
         specialist_results=specialist_results,
         missing_results=missing,
@@ -335,6 +361,39 @@ def _validate_specialist_packet(packet_dir: Path, manifest: PacketManifest) -> _
         findings=findings,
         finding_count=len(findings),
         blocking_count=blocking_count,
+    )
+
+
+def _with_command_results(
+    outcome: _Outcome, packet_dir: Path, manifest: PacketManifest
+) -> _Outcome:
+    """Fold a follow-up or no-review packet's command specialist results into its outcome."""
+
+    if not manifest.command_specialists:
+        return outcome
+    read = _read_results(
+        packet_dir,
+        manifest,
+        _convergence_decision(packet_dir, manifest),
+        manifest.command_specialists,
+    )
+    missing = [*outcome.missing_results, *read.missing]
+    malformed = [*outcome.malformed_results, *read.malformed]
+    blocking_count = sum(1 for finding in read.findings if finding.blocking)
+    return outcome.model_copy(
+        update={
+            "status": "incomplete" if missing or malformed else "complete",
+            "verdict": "changes-requested" if blocking_count else outcome.verdict,
+            "errors": [*outcome.errors, *read.errors],
+            "warnings": [*outcome.warnings, *read.warnings],
+            "specialists": list(manifest.command_specialists),
+            "specialist_results": read.specialist_results,
+            "missing_results": missing,
+            "malformed_results": malformed,
+            "findings": read.findings,
+            "finding_count": len(read.findings),
+            "blocking_count": blocking_count,
+        }
     )
 
 
@@ -525,16 +584,24 @@ def _apply_dismissals(
     report.dismissal_count = len(dismissed_findings)
     # Dismissing every blocking finding turns a changes-requested packet back
     # into an approval. Broken-evidence packets are not re-decided here — the
-    # caller drops their verdict outright. A follow-up's verdict comes from its
-    # threads, which no dismissal answers.
+    # caller drops their verdict outright. A follow-up's findings come only
+    # from command specialists, and its threads still decide its verdict.
     if (
-        report.packet_kind == "specialist"
-        and report.status == "complete"
+        report.status == "complete"
         and not report.blocking_count
         and not report.missing_results
         and not report.malformed_results
     ):
-        report.verdict = "approve"
+        report.verdict = (
+            _follow_up_verdict(
+                report.follow_up_result,
+                unresolved=report.follow_up_unresolved,
+                needs_full_review=report.follow_up_needs_full_review,
+                validation_errors=report.follow_up_validation_errors,
+            )
+            if report.packet_kind == "follow_up"
+            else "approve"
+        )
     return report
 
 
@@ -590,6 +657,21 @@ def _follow_up_verdict(
     if validation_errors or unresolved or needs_full_review or result is None:
         return "changes-requested"
     return result.verdict
+
+
+def _skipped_specialists(packet_dir: Path, manifest: PacketManifest) -> dict[str, str]:
+    skipped = dict(manifest.skipped_specialists)
+    try:
+        decision = (packet_dir / "review-decision.json").read_text()
+    except FileNotFoundError:
+        return skipped
+    triage = ReviewDecisionRecord.model_validate_json(decision).triage
+    if triage is not None:
+        skipped.update(
+            (name, f"triage: {triage.reasons.get(name) or 'not engaged'}")
+            for name in triage.skipped
+        )
+    return skipped
 
 
 def _convergence_decision(

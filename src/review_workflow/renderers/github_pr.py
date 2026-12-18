@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from review_workflow import contract
@@ -48,7 +48,7 @@ RISK_PROFILE_VALUE_CHARS = 300
 
 @dataclass(slots=True)
 class RenderContext:
-    """What a summary comment says about the review it reports.
+    """The facts about a review that its summary comment reports.
 
     Not frozen: :func:`publish` fills in the risk profile it reads off the PR.
     """
@@ -62,6 +62,7 @@ class RenderContext:
     review_origin: str | None
     specialists: list[str]
     risk_profile: dict[str, str] | None = None
+    skipped_specialists: dict[str, str] = field(default_factory=dict)
 
 
 def build_summary(
@@ -136,6 +137,9 @@ def build_summary(
     assessment = assessment_bullets(synthesis.get("overall_assessment") if synthesis else "")
     if assessment:
         lines.extend(["", "### Assessment", "", *assessment])
+    outcomes = specialist_outcome_rows(context.specialists, results, context.skipped_specialists)
+    if outcomes:
+        lines.extend(["", "### Specialists", "", *outcomes])
     if follow_up_unresolved or follow_up_needs_full_review:
         lines.extend(
             [
@@ -185,6 +189,32 @@ def build_summary(
                 f"`{item.finding.file}:{item.finding.line}`: {item.reason}"
             )
     return "\n".join(lines)
+
+
+def specialist_outcome_rows(
+    specialists: Sequence[str],
+    results: dict[str, SpecialistResult],
+    skipped: dict[str, str],
+) -> list[str]:
+    """One line per specialist: what it concluded, or why it did not run."""
+
+    rows: list[str] = []
+    for name in specialists:
+        result = results.get(name)
+        if result is None:
+            outcome = "no result"
+        elif result.status == "cannot_review":
+            outcome = "refused: " + " ".join((result.reason or "").split())
+        elif result.status == "unparseable":
+            outcome = "unparseable result"
+        elif result.findings:
+            blocking = sum(1 for finding in result.findings if finding.blocking)
+            outcome = f"{len(result.findings)} finding(s), {blocking} blocking"
+        else:
+            outcome = "passed"
+        rows.append(f"- `{name}`: {outcome}")
+    rows.extend(f"- `{name}`: skipped, {reason}" for name, reason in skipped.items())
+    return rows
 
 
 def review_provenance(*, context: RenderContext, from_cache: bool, verdict: str) -> list[str]:
