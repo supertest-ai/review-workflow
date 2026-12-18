@@ -4159,17 +4159,48 @@ def _pinned_driver_bin(bin_name: str) -> str:
             detail = getattr(exc, "stderr", None) or exc
             raise click.ClickException(f"`{shlex.join(command)}` failed: {detail}") from exc
 
-    # Wheel installs (for example via uvx) ship no mise.toml beside the package;
-    # prefer mise's resolved binary when available so reviewers avoid untrusted shims.
-    if shutil.which("mise"):
-        resolved = subprocess.run(
-            ["mise", "which", bin_name], check=False, capture_output=True, text=True
-        )
-        if resolved.returncode == 0 and resolved.stdout.strip():
-            return resolved.stdout.strip()
-    found = shutil.which(bin_name)
+    # Wheel installs (for example via uvx) ship no mise.toml beside the package.
+    # A shim must never be returned: it resolves in the reviewer's read root,
+    # whose config mise refuses as untrusted.
+    shim_dirs: set[Path] = set()
+    mise = shutil.which("mise")
+    if mise:
+        # A neutral cwd, so no project config decides what mise resolves.
+        with tempfile.TemporaryDirectory(prefix="review-driver-mise-") as mise_cwd:
+            resolved = subprocess.run(
+                [mise, "which", bin_name], cwd=mise_cwd, check=False, capture_output=True, text=True
+            )
+            if resolved.returncode == 0 and resolved.stdout.strip():
+                return resolved.stdout.strip()
+            doctor = subprocess.run(
+                [mise, "doctor", "--json"],
+                cwd=mise_cwd,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+        try:
+            dirs = json.loads(doctor.stdout)["dirs"]
+        except (ValueError, KeyError, TypeError) as exc:
+            raise click.ClickException(
+                f"`mise doctor --json` did not report mise's shim directories: {doctor.stderr or exc}"
+            ) from exc
+        shim_dirs = {
+            Path(dirs[key]).resolve() for key in ("shims", "system_shims") if dirs.get(key)
+        }
+    search_path = os.pathsep.join(
+        entry
+        for entry in os.environ.get("PATH", "").split(os.pathsep)
+        if entry and Path(entry).resolve() not in shim_dirs
+    )
+    found = shutil.which(bin_name, path=search_path)
     if found:
         return found
+    if shim_dirs and shutil.which(bin_name):
+        raise click.ClickException(
+            f"Only a mise shim provides `{bin_name}` and no mise config activates it; "
+            f"install `{bin_name}` outside mise or pass its absolute path."
+        )
     raise click.ClickException(f"Could not locate `{bin_name}` on PATH or via mise.")
 
 

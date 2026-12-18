@@ -3196,19 +3196,26 @@ def test_a_claude_reviewer_runs_the_pinned_cli_not_the_shim_on_path(
     assert json.loads((packet_dir / "local-validation.json").read_text())["verdict"] == "approve"
 
 
-def test_pinned_driver_bin_resolves_from_path_when_installed_without_mise_toml(
+def test_pinned_driver_bin_skips_mise_shims_when_installed_without_mise_toml(
     monkeypatch, tmp_path: Path
 ) -> None:
     wheel_cli = tmp_path / "site-packages" / "review_workflow" / "cli.py"
     wheel_cli.parent.mkdir(parents=True)
     wheel_cli.write_text("")
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
+    mise_dir, shims, bin_dir = (tmp_path / name for name in ("mise", "shims", "bin"))
+    for directory in (mise_dir, shims, bin_dir):
+        directory.mkdir()
+    dirs = json.dumps({"dirs": {"shims": str(shims)}})
+    (mise_dir / "mise").write_text(
+        f"#!/bin/sh\n[ \"$1\" = doctor ] && echo '{dirs}' && exit 0\nexit 1\n"
+    )
     claude = bin_dir / "claude"
-    claude.write_text("#!/bin/sh\nexit 0\n")
-    claude.chmod(0o755)
+    for driver in (shims / "claude", claude):
+        driver.write_text("#!/bin/sh\nexit 0\n")
+    for script in (mise_dir / "mise", shims / "claude", claude):
+        script.chmod(0o755)
     monkeypatch.setattr(cli, "__file__", str(wheel_cli))
-    monkeypatch.setenv("PATH", str(bin_dir))
+    monkeypatch.setenv("PATH", os.pathsep.join(map(str, (mise_dir, shims, bin_dir))))
 
     assert PINNED_DRIVER_BIN("claude") == str(claude)
 
