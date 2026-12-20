@@ -4318,28 +4318,14 @@ def test_codex_reviewer_behind_a_mise_shim_starts_in_a_read_root_holding_mise_co
     read_root = tmp_path / "read-root"
     read_root.mkdir()
     (read_root / "mise.toml").write_text('[env]\nREVIEWED_TREE = "1"\n')
-    # Stands in for mise, which refuses an untrusted config in its working directory unless
-    # MISE_IGNORED_CONFIG_PATHS names it.
-    mise = tmp_path / "mise"
-    mise.write_text(
-        "#!/bin/sh\n"
-        '[ -f mise.toml ] || exit 0\n'
-        'here=$(pwd -P)\n'
-        "IFS=:\n"
-        "for ignored in $MISE_IGNORED_CONFIG_PATHS; do\n"
-        '  case "$here/" in "$ignored"/*) exit 0 ;; esac\n'
-        "done\n"
-        'echo "mise ERROR Config files in $here/mise.toml are not trusted." >&2\n'
-        "exit 1\n"
-    )
-    mise.chmod(0o755)
     # Constraint: a mise shim loads the config of its working directory before it execs.
     shim = tmp_path / "codex"
     shim.write_text(
-        f"#!/bin/sh\n{shlex.quote(str(mise))} env >/dev/null || exit 1\n"
-        f'exec {shlex.quote(str(real_codex))} "$@"\n'
+        f'#!/bin/sh\nmise env >/dev/null || exit 1\nexec {shlex.quote(str(real_codex))} "$@"\n'
     )
     shim.chmod(0o755)
+    # Constraint: CI=true makes mise trust every config, which hides the untrusted-config refusal.
+    monkeypatch.delenv("CI", raising=False)
     monkeypatch.chdir(tmp_path)
     logs_dir = tmp_path / "logs"
     logs_dir.mkdir()
