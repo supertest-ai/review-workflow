@@ -1,4 +1,3 @@
-# Constraint: without UV_PROJECT_ENVIRONMENT, uv sync makes a root venv that shadows every project.
 [env]
 _.python.venv = { path = ".venv", create = true }
 UV_PROJECT_ENVIRONMENT = "{{config_root}}/.venv"

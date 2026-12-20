@@ -355,8 +355,6 @@ def test_a_pure_rebase_keeps_its_verdict_instead_of_restarting(
     repo.write("upstream.txt", "upstream\n")
     repo.commit("upstream")
     repo.run("switch", "-c", "rebased")
-    # More than one commit on purpose: a single-commit branch cannot tell a
-    # series walked oldest-first from one walked newest-first.
     repo.run("cherry-pick", f"{reviewed_head}~1")
     repo.run("cherry-pick", reviewed_head)
     rebased_head = repo.run("rev-parse", "HEAD").stdout.strip()
