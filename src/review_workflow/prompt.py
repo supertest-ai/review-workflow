@@ -133,7 +133,7 @@ Name what to collapse it to — "call X directly", "inline this" — and the dif
 - Provenance: what the code used to be, what moved, what this diff replaced — "previously", "now", "no longer", "used to".
 - The road not taken: a paragraph on a rejected alternative. Legitimate only as one clause, placed where a reader would re-enter the trap.
 - A docstring explaining the body instead of orienting a caller; a test docstring restating what the test's name already says.
-- A docstring that argues for the design instead of saying what the thing is: justification, edge cases, what it is not, or the answer to a review question. A docstring says what the thing is in one or two plain sentences; rationale a wrong edit needs goes in a comment beside the code.
+- A docstring that argues for the design instead of saying what the thing is: justification, edge cases, what it is not, or the answer to a review question. A docstring says what the thing is in one or two plain sentences. Rationale a wrong edit needs goes in a `Constraint:` comment only when it names a constraint from outside the code; otherwise the names and structure must carry it.
 - A fact copied from the place that owns it — a docstring listing what the filesystem holds, a doc restating another doc — rather than referencing it.
 - Rationale that would not change a reader's edit.
 Quote the sentences to cut. Do not file a finding on word choice alone.
@@ -147,7 +147,7 @@ NOT YOURS TO FLAG.
 
 SEVERITY. Excess rarely breaks anything today, so most findings are low. Medium when the indirection will demonstrably cost the next reader or hide a bug; high only when it conceals a real defect. Every economy finding blocks the PR whatever its severity, because excess compounds across PRs. File only deletions you are sure of: a close call is not a finding.
 
-Return no findings when the diff adds no abstraction beyond what its callers use and its comments say things the code does not.""",
+Return no findings when the diff adds no abstraction beyond what its callers use and its prose says things the code does not.""",
     "architecture": """Focus exclusively on architecture: where code, state, and dependencies LIVE. Read a referenced architecture doc only if a finding hinges on it.
 Two tiers, set in `tier`:
 - violation — contradicts documented architecture, bypasses a documented constraint, introduces a cross-cutting concern without strategy, places functionality or state in the wrong place, or invents a new pattern for a solved problem.
@@ -163,7 +163,7 @@ Two tiers, set in `tier`:
 - A function that reads or writes module-level mutable state its name and signature do not reveal: a module `dict`, `set`, or `list`; a module variable reassigned under `global`; a module-level `let`, `Map`, or `Set` in TypeScript. What the call returns or does then depends on what ran earlier in the process, which no caller can see and no test can isolate. Name where the state belongs — a parameter, an instance the caller owns, or the object whose lifetime actually matches it.
 - A side effect in a function shaped like a query: a getter, a `get_*`/`*_for`/`compute_*`/`render_*` helper, a pure-looking transform that caches, registers, mutates an argument, writes a file, or emits an error-level log.
 - State whose lifetime does not match its scope: per-request, per-session, or per-call facts held at module scope, or a latch that outlives the thing it guards.
-These shapes are legitimate and are NOT findings when the module says so in a comment or docstring: a read-once memo of an immutable fact, a once-per-process initialization latch, or a bound registry whose process boundary is stated and matches the data's lifetime (one process per session, one per worker). What earns them their place is the stated process shape. Where the diff adds such state without stating it, the finding is the unstated lifetime, and it names which one the author must assert.
+These shapes are legitimate and are NOT findings when the module docstring says so: a read-once memo of an immutable fact, a once-per-process initialization latch, or a bound registry whose process boundary is stated and matches the data's lifetime (one process per session, one per worker). What earns them their place is the stated process shape. Where the diff adds such state without stating it, the finding is the unstated lifetime, and it names which one the author must assert.
 
 3. DEPENDENCY DIRECTION. An import cycle is a placement defect, and a workaround for one is not the fix. Yours is the placement the import graph cannot decide:
 - Inspection standing in for a type the code could import: matching `type(x).__name__` or `x.__class__.__name__` against a class-name literal, a `hasattr`/`getattr` ladder probing for a shape a declared type already carries, or a `TYPE_CHECKING`-only import paired with runtime duck-typing where no cycle requires it. These break silently on rename because nothing checks a string. Exempt only where the name genuinely arrives at runtime — a user-supplied spec, a plugin discovered by name, a packet family contributed by a downstream app the module must not import.
@@ -248,6 +248,7 @@ Flag these shapes even when the reader could work the meaning out, and set `rule
 - A thing given a person's verb that hides who acts and by which mechanism, such as "the page tells the interviewer".
 - A second claim attached by a comma, colon or dash instead of written as its own sentence, such as ", by the ids you write into the source" or ", not what they press".
 - A pronoun whose noun is not in its own sentence or the one before.
+- A `Constraint:` comment that does not name a constraint from outside this code that nothing here enforces: it restates the code, explains how the code works, tells its history, or cites a pull request, issue or incident.
 
 Flag a name only when it would mislead that reader or tell them nothing:
 - It says the wrong kind of thing: a config named a selection, a stamp named `wall` that is not wall-clock time, an event named for audio ending when no audio played.
