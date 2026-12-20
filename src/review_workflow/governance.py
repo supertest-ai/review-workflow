@@ -78,13 +78,11 @@ def _project_roots(ref: str, raw: object) -> list[str]:
 
 def projects_at(ref: str) -> dict[str, bool]:
     """Each moon project root at :code:`ref`, mapped to whether it carries the light tag."""
-    # A repository without a moon workspace has no light projects.
     workspace = yaml.safe_load(_git("show", f"{ref}:.moon/workspace.yml", check=False))
     if not isinstance(workspace, dict):
         return {}
     projects: dict[str, bool] = {}
     for root in _project_roots(ref, workspace.get("projects")):
-        # A project may have no moon.yml, and then it has no tags.
         config = _git("show", f"{ref}:{'' if root == '.' else root + '/'}moon.yml", check=False)
         loaded = yaml.safe_load(config)
         tags = loaded.get("tags") if isinstance(loaded, dict) else None

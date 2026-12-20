@@ -124,9 +124,9 @@ def test_oversized_output_is_cut_short_and_says_so(tmp_path: Path) -> None:
 def test_a_search_that_outlives_the_timeout_is_stopped(tmp_path: Path) -> None:
     (tmp_path / "slow.txt").write_text("a" * 40 + "\n")
 
-    # Catastrophic backtracking: this pattern would not finish in the lifetime of the test run.
+    catastrophic_backtracking = "(a+)+$x"
     with pytest.raises(tree_tools.TreeToolError):
-        tree_tools.call_tool(tmp_path, "search", {"pattern": "(a+)+$x"}, timeout=1)
+        tree_tools.call_tool(tmp_path, "search", {"pattern": catastrophic_backtracking}, timeout=1)
 
 
 @pytest.mark.parametrize("tool", ["run_command", "write_file", "edit_file"])
@@ -171,7 +171,6 @@ def test_server_answers_tool_calls_and_reports_refusals_as_tool_errors(tree: Pat
 
     offered = {tool["name"] for tool in listing["result"]["tools"]}
     for name in offered:
-        # Every advertised tool is one the server will actually run.
         (answer,) = _serve(tree, _call(9, name, {"pattern": "x", "glob": "*"}))
         assert answer["result"]["isError"] is False
     assert found["id"] == 2

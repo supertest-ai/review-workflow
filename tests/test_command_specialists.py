@@ -94,7 +94,6 @@ def test_command_specialist_selection_merge_base_rereview_triage_and_non_special
     repo, base = _repo_with_command(
         tmp_path, monkeypatch, 'import sys\nprint(\'{"cannot_review": null, "findings": []}\')\n'
     )
-    # A PR that adds a new command specialist on the branch is NOT gated by it until merged.
     repo.write(
         ".review-workflow.toml",
         """
@@ -133,7 +132,6 @@ command = ["python3", "tools/gate.py"]
         not in json.loads((first_packet / "review-decision.json").read_text())["specialists"]
     )
 
-    # Triage cannot remove command specialists.
     triage_file = first_packet / "triage-result.json"
     decision = local_packet.ReviewDecisionRecord.model_validate_json(
         (first_packet / "review-decision.json").read_text()
@@ -156,7 +154,6 @@ command = ["python3", "tools/gate.py"]
         "system-map"
     ]
 
-    # Finalize first round so the next commit enters convergence re-review.
     for path in json.loads((first_packet / "manifest.json").read_text())["prompt_paths"]:
         stem = (first_packet / path).stem
         (first_packet / "results" / f"{stem}.json").write_text(NO_ISSUES)
@@ -166,7 +163,6 @@ command = ["python3", "tools/gate.py"]
     )
     assert finalized.exit_code == 0, finalized.output
 
-    # Commit 2 touches ONLY a non-matching file (README.md); command specialist stays selected.
     repo.write("README.md", "# Repo\n\nUpdated docs.\n")
     second_head = repo.commit("docs: update readme")
     second_tree = repo.run("rev-parse", f"{second_head}^{{tree}}").stdout.strip()
@@ -184,7 +180,6 @@ command = ["python3", "tools/gate.py"]
     assert rereview.command_specialists == ["system-map"]
     assert "src/app.py" not in (second_packet / "pr-payload.json").read_text()
 
-    # Manual packets execute command specialists via `local run-commands`.
     run_cmd = CliRunner().invoke(
         cli.main,
         ["local", "run-commands", "--packet-dir", str(second_packet)],
@@ -192,7 +187,6 @@ command = ["python3", "tools/gate.py"]
     assert run_cmd.exit_code == 0, run_cmd.output
     assert (second_packet / "results" / "system-map.json").exists()
 
-    # A no_review pass that read no change since the last review lists no command specialists.
     no_review_decision = review_decision("no_review", head_sha=second_head)
     no_review_ctx = review_context(no_review_decision).model_copy(
         update={"branch_base_sha": base, "review_tree_sha": second_tree}
@@ -204,7 +198,6 @@ command = ["python3", "tools/gate.py"]
         output_dir=tmp_path / "packet-none",
     )
     assert no_review_manifest.command_specialists == []
-    # The summary still says why the gate did not run.
     no_review_report = local_validate.validate_packet(tmp_path / "packet-none")
     assert "system-map" in local_summary.render_markdown(no_review_report)
 
@@ -303,7 +296,6 @@ print(json.dumps({{
     )
     monkeypatch.setenv("GITHUB_TOKEN", "ghs_must_not_leak")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-must-not-leak")
-    # A gate that calls claude authenticates the way the built-in reviewer does.
     key_dir = tmp_path / "agent-identity"
     key_dir.mkdir()
     (key_dir / "claude-oauth-token").write_text("oauth-from-key-dir\n")
@@ -311,8 +303,6 @@ print(json.dumps({{
     monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
     monkeypatch.delenv("CODEX_HOME", raising=False)
 
-    # Mark codex out of quota so REVIEW_PREFERRED / REVIEW_LIGHT_PREFERRED omit codex
-    # while keeping comma-separated usable rungs for claude and antigravity.
     future = datetime.now().astimezone() + timedelta(hours=3)
     driver_quota.record(
         driver_quota.QuotaBlock(
@@ -329,7 +319,6 @@ print(json.dumps({{
     first_head = repo.commit("feat: bump value")
     first_tree = repo.run("rev-parse", f"{first_head}^{{tree}}").stdout.strip()
 
-    # Seed a prior approved review on first_head so commit 2 is a convergence re-review.
     prior_packet = tmp_path / "prior-packet"
     cli._write_branch_local_packet(
         repo="supertest-ai/supertest",
@@ -354,7 +343,6 @@ print(json.dumps({{
     repo.write("README.md", "# Repo\n\nSecond commit.\n")
     second_head = repo.commit("docs: second commit")
     second_tree = repo.run("rev-parse", f"{second_head}^{{tree}}").stdout.strip()
-    # Untracked secret in checkout must never appear in the extracted working directory.
     (repo.path / ".env").write_text("SECRET=do-not-leak\n", encoding="utf-8")
 
     fake_claude = _fake_claude_bin(tmp_path)
@@ -385,7 +373,6 @@ print(json.dumps({{
     assert not (repo.path / "scratch-from-command.txt").exists()
     assert "return 2" in observed["app_text"]
     assert observed["diff_inside_cwd"] is False
-    # Whole-branch diff includes BOTH commit 1 (src/app.py) and commit 2 (README.md).
     assert "src/app.py" in observed["diff_text"]
     assert "README.md" in observed["diff_text"]
     expected_env_keys = {
@@ -412,7 +399,6 @@ print(json.dumps({{
         str(rung) for rung in ladder.BUILT_IN.light_preferred if rung.driver != "codex"
     )
 
-    # Result file written, validated, and rendered into summary and run artifact.
     assert (packet_dir / "results" / "system-map.json").exists()
     summary = json.loads((packet_dir / "local-summary.json").read_text())
     assert summary["verdict"] == "changes-requested"
@@ -435,7 +421,6 @@ def test_command_specialist_runs_before_quota_handoff(
     head = repo.commit("feat: change src")
     tree = repo.run("rev-parse", f"{head}^{{tree}}").stdout.strip()
 
-    # Mark every driver out of quota so scripted local-review hands off to in-session review.
     future = datetime.now().astimezone() + timedelta(hours=4)
     for driver_name in ladder.DRIVERS:
         driver_quota.record(
@@ -465,9 +450,7 @@ def test_command_specialist_runs_before_quota_handoff(
         ],
     )
     assert result.exit_code == cli.EXIT_DRIVER_QUOTA_EXHAUSTED, result.output
-    # Command result was already produced before the handoff.
     assert (packet_dir / "results" / "system-map.json").exists()
-    # The in-session recipe only asks for model prompts, and finalize succeeds once those are written.
     manifest = json.loads((packet_dir / "manifest.json").read_text())
     for prompt_rel in manifest["prompt_paths"]:
         stem = (packet_dir / prompt_rel).stem
@@ -475,7 +458,6 @@ def test_command_specialist_runs_before_quota_handoff(
     finalized = CliRunner().invoke(cli.main, ["local", "finalize", "--packet-dir", str(packet_dir)])
     assert finalized.exit_code == 0, finalized.output
     assert json.loads((packet_dir / "local-summary.json").read_text())["verdict"] == "approve"
-    # A gate that passed still leaves a trace in the summary.
     assert "system-map" in (packet_dir / "local-summary.md").read_text()
 
 
@@ -540,7 +522,6 @@ def test_ci_cache_miss_fails_before_triage_or_reviewers_and_never_executes_comma
     assert report["status"] == "incomplete"
     assert any("system-map.json" in item for item in report["missing_results"])
 
-    # A packet restored from cache on CI already holds results/system-map.json and validates cleanly.
     manifest = json.loads((packet_dir / "manifest.json").read_text())
     for prompt_rel in manifest["prompt_paths"]:
         (packet_dir / "results" / f"{(packet_dir / prompt_rel).stem}.json").write_text(NO_ISSUES)
@@ -674,7 +655,6 @@ def test_command_specialist_without_branch_base_sha_is_missing_not_skipped(
 def test_command_specialist_modifying_tracked_checkout_is_trust_violation(
     tmp_path: Path, monkeypatch: MonkeyPatch
 ) -> None:
-    # Build repo first, then update gate.py to mutate the checkout's tracked file.
     repo, _ = _repo_with_command(tmp_path, monkeypatch, "pass\n")
     repo.write(
         "tools/gate.py",

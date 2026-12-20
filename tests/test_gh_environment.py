@@ -243,7 +243,7 @@ def test_failed_review_gh_call_keeps_secrets_out_of_long_traceback(
         capture_output=True,
         text=True,
         check=False,
-        # Only a hang trips this: a starved CI host stalls a nested interpreter for minutes.
+        # Constraint: a starved CI host can stall a nested interpreter for minutes, so only a hang may trip this timeout.
         timeout=600,
     )
 

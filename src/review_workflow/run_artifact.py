@@ -32,27 +32,14 @@ if TYPE_CHECKING:
     from review_workflow.follow_up import FollowUpAnswer
     from review_workflow.local_validate import ValidationReport
 
-# 2: ``verdict`` is nullable — a run that produced no reviewer evidence is
-# recorded but decides nothing.
-# 3: ``triage``, ``head_commit`` and each finding's ``rule`` — what review-stat
-# trends are cut by.
-# 4: ``convergence`` — whether a pass converged from what was reviewed, what it
-# carried in, and, when it did not, why the recorded prior was unusable.
-# 5: ``convergence.baseline_miss_cause`` names a cause for every ``first`` pass.
-# 6: ``convergence.escalation_trigger`` names the escape hatch on a full-set re-review.
-# 7: ``usage`` — per-call spend and timing telemetry for triage and specialists.
 SCHEMA_VERSION = 7
 PACKET_ARTIFACT_NAME = "review-run.json"
 USAGE_ARTIFACT_NAME = "usage.json"
 """Per-call spend telemetry file in a packet."""
-# Per reviewed tree or head — whatever a pass reviewed — beside its runs: what
-# the author answered about a finding once the run had recorded it.
 DISPOSITIONS_NAME = "dispositions.json"
 GITHUB_PR_PUBLICATION_LEVEL = "level_2_github_pr"
 GITHUB_RECORD_PUBLICATION_LEVEL = "level_1_github_record"
 LOCAL_PUBLICATION_LEVEL = "level_0_local"
-# A decline shares the sink with a run and nothing else, so it carries its own
-# version rather than borrowing one that describes a different record.
 DECLINE_SCHEMA_VERSION = 1
 
 
@@ -284,8 +271,6 @@ def write_review_run(
     artifact.triage = _triage(packet_dir)
     artifact.convergence = _convergence(packet_dir)
     artifact.head_commit = _head_commit(summary.head_sha)
-    # Attached after run_id is computed and never copied from saved_summary so a
-    # cache hit with no usage.json records no spend while keeping the same run_id.
     usage = load_usage(packet_dir)
     if usage:
         artifact.usage = usage
@@ -295,8 +280,7 @@ def write_review_run(
         and saved.run_id != artifact.run_id
         and saved.branch_base_sha == artifact.branch_base_sha
     ):
-        # Cleanup issue "Remove legacy review-packet fingerprint support": remove this
-        # once no open PR's declared packet uses the old fingerprint.
+        # Constraint: open PRs may still declare packets fingerprinted without branch_base_sha; remove this once none do.
         legacy_payload = _fingerprint_payload(summary)
         del legacy_payload["branch_base_sha"]
         if saved.run_id == _run_id(legacy_payload):
@@ -512,7 +496,6 @@ def persist_review_run(
         pass
     else:
         if previous.run_id == artifact.run_id:
-            # Re-finalizing or publishing the same evidence cannot reorder the ledger.
             artifact.completed_at = previous.completed_at
             if not artifact.usage and previous.usage:
                 preserved_usage = previous.usage
@@ -565,9 +548,6 @@ def build_review_run(
         target_type=summary.target_type,
         branch=summary.branch,
         base_sha=summary.base_sha,
-        # The merge base the pass was taken against. `base_sha` is the diff
-        # endpoint, which a convergence pass moves onto what it last reviewed,
-        # so only this says whether the next pass shares the same base.
         branch_base_sha=summary.branch_base_sha,
         head_sha=summary.head_sha,
         review_tree_sha=summary.review_tree_sha,
@@ -690,8 +670,6 @@ def _read_entries(paths: list[Path], *, branch: str | None = None) -> list[Ledge
         try:
             run = ReviewRun.model_validate_json(path.read_text())
         except (OSError, ValidationError):
-            # One unreadable or older-schema run must not stop every later
-            # pass on its target; it only stops being a baseline.
             continue
         if branch is None or (run.target_type == "branch" and run.branch == branch):
             entries.append(_ledger_entry(run, path))

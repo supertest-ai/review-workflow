@@ -222,7 +222,6 @@ def test_a_specialist_that_cannot_review_fails_validation_with_its_reason(tmp_pa
             results_dir=str(results_dir),
         )
     )
-    # Findings alongside a refusal must not turn it into a verdict.
     (results_dir / "architecture.json").write_text(
         specialist_answer(
             finding("a.py", 1, "low", "Cosmetic."),
@@ -501,7 +500,6 @@ def test_command_specialist_validates_as_plain_specialist_answer_on_convergence(
     manifest.command_specialists = ["system-map"]
     write_manifest(manifest)
 
-    # Model specialist uses ConvergenceAnswer; command specialist stays plain SpecialistAnswer.
     (results_dir / "tests.json").write_text(NO_ISSUES)
     (results_dir / "system-map.json").write_text(
         specialist_answer(

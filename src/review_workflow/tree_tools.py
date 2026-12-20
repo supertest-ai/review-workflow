@@ -4,8 +4,8 @@ A reviewer reads untrusted pull-request content, so it gets no shell. These tool
 answer "who else uses this" instead: search file contents, find files by glob, and
 list a directory, each on a path that must resolve inside the tree.
 
-The server answers every call in a short-lived worker process, which is what lets
-it stop a call that runs too long or prints too much.
+The server answers every call in a short-lived worker process, so it can stop a
+call that runs too long or prints too much.
 """
 
 from __future__ import annotations
@@ -33,8 +33,7 @@ TIMEOUT_SECONDS = 30
 
 _MAX_LINE_CHARS = 400
 
-# Worker exit status for a refused call; an uncaught exception exits 1.
-_REFUSED = 3
+_REFUSED_EXIT_CODE = 3
 
 _PATH = {
     "type": "string",
@@ -98,8 +97,8 @@ def call_tool(
 ) -> str:
     """Answer one tool call against *root* in a worker process, bounded in time and size."""
 
-    # -I keeps the worker from importing anything out of its working directory.
-    # Not `__name__`: the server runs this module as `__main__`.
+    # Constraint: agy chooses the server's working directory, which the worker inherits, and -I stops Python importing modules from it.
+    # Constraint: the server runs this module as ``__main__``, so ``__name__`` would not name it.
     module = "review_workflow.tree_tools"
     command = [sys.executable, "-I", "-m", module, str(root), name, json.dumps(arguments)]
     process = subprocess.Popen(
@@ -118,14 +117,13 @@ def call_tool(
     killer.start()
     try:
         assert process.stdout is not None
-        # Stop reading at the cap: a pattern like `.` would otherwise buffer the whole tree.
         data = process.stdout.read(max_bytes + 1)
     except BaseException:
         process.kill()
         raise
     finally:
         killer.cancel()
-        # A timer that already fired finishes `stop` before the flag is read.
+        # Constraint: Timer.cancel does not stop a callback already running, so join waits for `stop` to set the flag.
         killer.join()
     truncated = len(data) > max_bytes
     if truncated:
@@ -140,7 +138,7 @@ def call_tool(
             f"{kept}\n[Output cut at {max_bytes} bytes and more results exist. "
             "Narrow the pattern, path or glob.]"
         )
-    if exit_code == _REFUSED:
+    if exit_code == _REFUSED_EXIT_CODE:
         raise TreeToolError(output.strip())
     if exit_code != 0:
         raise RuntimeError(f"Tree tool worker failed (exit {exit_code}): {output.strip()}")
@@ -207,12 +205,7 @@ def _files(root: Path, target: Path, glob: object) -> Iterator[str]:
     if target.is_file():
         candidates: Iterator[Path] = iter([target])
     else:
-        candidates = (
-            Path(directory, name)
-            for directory, subdirectories, names in os.walk(target, followlinks=False)
-            # Sorting in place also fixes the order os.walk descends in.
-            for name in (subdirectories.sort() or sorted(names))
-        )
+        candidates = _sorted_walk(target)
     for candidate in candidates:
         if candidate.is_symlink():
             continue
@@ -221,8 +214,15 @@ def _files(root: Path, target: Path, glob: object) -> Iterator[str]:
             yield path
 
 
+def _sorted_walk(target: Path) -> Iterator[Path]:
+    for directory, subdirectories, names in os.walk(target, followlinks=False):
+        subdirectories.sort()
+        for name in sorted(names):
+            yield Path(directory, name)
+
+
 def _matches(path: str, glob: str) -> bool:
-    # A glob without a slash names files at any depth, as in ripgrep and gitignore.
+    # Constraint: reviewer models write globs as for ripgrep and gitignore, where a glob without a slash matches a file name at any depth.
     if "/" not in glob:
         return fnmatch.fnmatchcase(PurePosixPath(path).name, glob)
     return PurePosixPath(path).full_match(glob)
@@ -280,7 +280,7 @@ def main(argv: list[str]) -> int:
             print(line)
     except TreeToolError as exc:
         print(exc)
-        return _REFUSED
+        return _REFUSED_EXIT_CODE
     return 0
 
 

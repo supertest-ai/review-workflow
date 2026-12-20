@@ -358,7 +358,6 @@ def test_local_convergence_ignores_a_retained_subject_on_an_amended_anchor() -> 
     )
 
     assert amended.mode != "no_review"
-    # The same subject still suppresses review when the commit really is new.
     assert added.mode == "no_review"
 
 
@@ -2026,10 +2025,7 @@ def test_base_sha_rejects_patch_id_collision_at_different_location(
     rewritten_head = repo.commit("feat: enable second section")
     monkeypatch.chdir(repo.path)
 
-    # Both commits flip the same line in two identical sections, so their diffs
-    # are byte-identical and only their hunk positions differ — which is exactly
-    # what a patch-ID comparison cannot see. Replaying puts the edit back in the
-    # first section, and that tree is not the one this branch holds.
+    # Constraint: git patch-id ignores hunk line numbers, so these two commits share one patch ID.
     reviews = (
         {
             "commit_id": old_reviewed_head,
@@ -2180,8 +2176,7 @@ def test_base_sha_accepts_rebase_across_a_change_in_the_patch_context_window(
     old_reviewed_head = repo.commit("feat: change line 12")
 
     repo.run("switch", "main")
-    # Three lines away: far enough that the rebase merges without a conflict,
-    # close enough that the reviewed hunk quotes it as context.
+    # Constraint: git diff quotes three context lines, so line 9 sits in line 12's hunk yet rebases without a conflict.
     repo.write("settings.conf", base_contents.replace("line-9\n", "line-9-upstream\n"))
     repo.commit("upstream: change line 9")
     repo.run("switch", "-c", "rebased")
@@ -2231,8 +2226,6 @@ def test_base_sha_rejects_a_rebase_that_resurrected_a_reverted_change(
     repo.run("switch", "-c", "rebased")
     repo.run("cherry-pick", old_first)
     rebased_first = repo.run("rev-parse", "HEAD").stdout.strip()
-    # The second commit conflicted on shared.txt, and the resolution kept the
-    # probe the reviewed series had deleted.
     repo.write("shared.txt", "upstream\nreviewed\n")
     rebased_head = repo.commit("feat: drop the probe and edit shared")
     assert repo.path.joinpath("debug.txt").exists()
@@ -2271,7 +2264,6 @@ def test_base_sha_rejects_a_branch_that_dropped_a_reviewed_commit(
     repo.write("main.txt", "upstream\n")
     repo.commit("upstream")
     repo.run("switch", "-c", "rebased")
-    # "feat: second" was dropped during the rebase; only the first survives.
     repo.run("cherry-pick", old_first)
     rebased_first = repo.run("rev-parse", "HEAD").stdout.strip()
     monkeypatch.chdir(repo.path)
@@ -2594,7 +2586,6 @@ def test_base_sha_rejects_an_empty_commit_paired_with_real_work(
     repo.write("upstream.txt", "upstream\n")
     repo.commit("upstream")
     repo.run("switch", "-c", "rewritten")
-    # The empty commit came back carrying work nobody reviewed.
     repo.write("smuggled.py", "value = 1\n")
     rewritten_head = repo.commit("chore: open the branch")
     monkeypatch.chdir(repo.path)
@@ -2646,15 +2637,9 @@ def test_empty_commit_detection_separates_the_shapes_that_yield_no_patch(
     monkeypatch.chdir(repo.path)
 
     assert review._is_empty_commit(empty) is True
-    # Carries what it merged, so it is not a no-op however absent its patch is.
     assert review._is_empty_commit(merge) is False
-    # Tree identical to its first parent, and still not a no-op: the series
-    # being replayed carries its side parent's commits, which were applied on
-    # the way here. Skipping this would leave their content in the index while
-    # the reviewed head never held it.
     assert review._is_empty_commit(ours_merge) is False
     assert review._is_empty_commit(ordinary) is False
-    # No parent to be unchanged against.
     assert review._is_empty_commit(root) is False
 
 
@@ -2676,7 +2661,6 @@ def test_base_sha_rejects_a_merge_that_dropped_what_the_replay_applied(
     repo.run("switch", "-c", "reviewed")
     repo.write("feature.py", "value = 1\n")
     repo.commit("feat: add value")
-    # `-s ours` keeps the first parent's tree: the reviewed head ships no side.py.
     repo.run("merge", "--no-ff", "-s", "ours", "-m", "merge: bring in side", "side")
     old_reviewed_head = repo.run("rev-parse", "HEAD").stdout.strip()
     assert "side.py" not in repo.run("ls-tree", "--name-only", old_reviewed_head).stdout
@@ -2685,8 +2669,6 @@ def test_base_sha_rejects_a_merge_that_dropped_what_the_replay_applied(
     repo.write("upstream.txt", "upstream\n")
     repo.commit("upstream")
     repo.run("switch", "-c", "rewritten")
-    # Flattened linear rewrite that KEEPS the side change the merge dropped,
-    # shaped to line up with the three commits the replay walks.
     repo.write("side.py", "side = 1\n")
     rewritten_side = repo.commit("feat: side work")
     repo.write("feature.py", "value = 1\n")

@@ -123,8 +123,6 @@ def findings_from_answer(
     decline_blocking_anchors: Collection[tuple[str, int]] = (),
 ) -> list[NormalizedFinding]:
     """Each reported finding with its priority, blocking decision and comment body."""
-    # Record batched clarity prompts under `clarity` with per-file ordinals so
-    # a file's finding IDs do not change when the file shifts between batches.
     specialist = specialist_of(specialist)
     findings: list[NormalizedFinding] = []
     per_file_counts: Counter[str] = Counter()
@@ -156,7 +154,6 @@ def findings_from_answer(
                     for prior in prior_findings
                 )
             )
-            # Prior findings can be omitted from the prompt's bounded summary.
             same_anchor_blocker = any(
                 prior.blocking
                 and prior.disposition == "open"
@@ -176,7 +173,6 @@ def findings_from_answer(
                 case _:
                     assert_never(reported.convergence)
 
-        # Clarity is advisory except for the shapes its prompt names, which it reports with `rule` set.
         if specialist == CLARITY and rule is None:
             blocking = False
         priority = SEVERITY_TO_PRIORITY[severity]

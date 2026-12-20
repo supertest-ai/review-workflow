@@ -30,10 +30,6 @@ from review_workflow.local_packet import DEFAULT_PACKET_DIR
 from review_workflow.renderers import github_pr
 from review_workflow.report import Finding, SpecialistResult
 
-# The label a packet with no verdict carries in human-facing output. The verdict
-# markers only ever parse ``approve``/``changes-requested``, so this label is
-# inert to every consumer that reads a review outcome back off a comment. A
-# broken packet counts as neither an approval nor a review.
 INCOMPLETE_VERDICT_LABEL = "review-incomplete"
 
 
@@ -41,7 +37,6 @@ class LocalSummary(local_validate.ValidationReport):
     """The contents of local-summary.json: a validation report and its rendered markdown."""
 
     marker: str
-    # local-summary.md holds the markdown, so local-summary.json leaves it out.
     markdown: str = Field(default="", exclude=True)
 
 
@@ -80,9 +75,7 @@ def write_summary(
         saved_summary=saved_summary,
     )
     if json_output is not None:
-        # local-summary.json travels in Moon's cache and enters the packet
-        # digest; omit spend telemetry so cache hits record no spend and
-        # re-finalizing a restored packet keeps its digest unchanged.
+        # Constraint: Moon's cache restores this file, so it leaves out spend telemetry that a cache hit did not incur.
         json_output.write_text(
             summary.model_dump_json(
                 indent=2,
@@ -111,16 +104,10 @@ def post_summary(
         dismissals=dismissals if dismissals is not None else packet_dismissals(packet_dir),
     )
     if pr_number is not None:
-        # PR-agnostic packet: caller (the workflow) knows the PR. Override
-        # the manifest's None with the explicit value so posting can proceed.
         summary.pr_number = pr_number
     if repo is not None:
         summary.repo = repo
     if head_sha is not None:
-        # A packet attests to a tree, and the commit carrying that tree is
-        # settled after the review: staged work is reviewed on the commit it
-        # will sit on top of. The verdict has to reach the commit the pull
-        # request actually carries, so the caller names it.
         summary.head_sha = head_sha
     return _post_summary(
         summary,
@@ -160,10 +147,6 @@ def _post_summary(
     )
     body_path = packet_dir / "local-summary.md"
     body_path.write_text(rendered)
-    # Persist the audit trail BEFORE attempting the verdict-finalization side
-    # effects. If the verdict PR Review or commit status API call fails (rate
-    # limit, transient 502, etc.), the ledger still records that the comment
-    # got posted — we don't silently lose evidence of the run.
     summary.review_run = run_artifact.write_review_run(
         packet_dir=packet_dir,
         summary=summary,
@@ -171,9 +154,6 @@ def _post_summary(
         published_to_github=True,
         ledger_root=ledger_root,
     )
-    # Atomic verdict finalization: PR Review + Review/verdict commit status.
-    # Folded in from the legacy ``verdict submit`` workflow step so posting
-    # is one Python call instead of two.
     _finalize_verdict(summary)
     return summary
 
@@ -268,11 +248,8 @@ def _finalize_verdict(summary: LocalSummary) -> None:
         return
 
     if verdict_value != "approve":
-        # Unexpected verdict; don't touch GitHub state.
         return
 
-    # Approve path: dismiss any stale CHANGES_REQUESTED reviews from our bot,
-    # then set the approval status on the head.
     for review in reviews:
         if (
             review["user"]["login"] in BOT_LOGINS
@@ -280,7 +257,6 @@ def _finalize_verdict(summary: LocalSummary) -> None:
             and _verdict_is_claude_review(review)
         ):
             with contextlib.suppress(subprocess.CalledProcessError):
-                # Tolerated: re-check below.
                 _verdict_dismiss_review(repository, pr_number, review["id"])
     refreshed = list_reviews(repository, pr_number)
     stale = [
@@ -292,9 +268,6 @@ def _finalize_verdict(summary: LocalSummary) -> None:
     ]
     if stale:
         stale_ids = ", ".join(str(review["id"]) for review in stale)
-        # Match the legacy ``verdict.main`` behavior — print the failure and
-        # bail without writing the approval status. Raising would prevent the
-        # PR from ever surfacing approve once the stale reviews are sorted.
         print(
             f"Warning: failed to clear stale requested-changes reviews: {stale_ids}; "
             "approval status NOT written"
@@ -356,7 +329,6 @@ def packet_dismissals(packet_dir: Path) -> tuple[local_validate.Dismissal, ...]:
     try:
         saved = (packet_dir / "local-summary.json").read_bytes()
     except FileNotFoundError:
-        # A standalone summarize can write only the run artifact.
         try:
             saved = (packet_dir / run_artifact.PACKET_ARTIFACT_NAME).read_bytes()
         except FileNotFoundError:

@@ -172,8 +172,9 @@ def test_summary_accounts_for_every_specialist_including_ones_without_findings(
     assert all(len(found) == 1 for found in by_name.values()), by_name
     assert refusal in by_name["security"][0]
     assert skip_reason in by_name["system-map"][0]
-    # A pass and a missing result must read differently.
-    assert by_name["tests"][0].replace("tests", "") != by_name["design"][0].replace("design", "")
+    passed_line = by_name["tests"][0].replace("tests", "")
+    missing_line = by_name["design"][0].replace("design", "")
+    assert passed_line != missing_line
 
 
 def test_summary_splits_the_supplied_assessment_into_bullets(render_summary) -> None:

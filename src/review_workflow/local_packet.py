@@ -253,12 +253,8 @@ class PacketManifest(BaseModel):
     carried_declines: list[PriorFinding] = []
     decline_blocking_anchors: list[tuple[str, int]] = []
     decline_snapshot_invalid: bool = False
-    # Read off the whole branch, not this pass's diff, so a convergence pass
-    # and a packet restored from cache still carry them.
     diff_rule_findings: list[NormalizedFinding] = []
-    # Kept out of prompt_paths so triage and model task builders never see them.
     command_specialists: list[str] = []
-    # Declared command specialists this pass does not run, each with the reason.
     skipped_specialists: dict[str, str] = {}
 
 
@@ -335,10 +331,6 @@ def write_packet(
             pass
 
     reviewed_ref = context.review_tree_sha or context.head_sha
-    # The invariant a command specialist enforces must hold at every reviewed
-    # tree, so follow-up and no-review passes run them too, matched against the
-    # whole branch. No earlier result is carried forward. Only a pass that read
-    # no change since the last one skips them.
     command_specialists, skipped_command_specialists = (
         _select_command_specialists(
             context.branch_base_sha,
@@ -361,9 +353,6 @@ def write_packet(
         branch=context.branch,
         base_sha=context.base_sha,
         branch_base_sha=context.branch_base_sha,
-        # The content the packet attests to. The head is the commit it was taken on,
-        # which for staged work is the commit it will sit on top of, so only
-        # the tree identifies the reviewed content.
         review_tree_sha=context.review_tree_sha,
         head_sha=context.head_sha,
         output_dir=str(output_dir),
@@ -393,11 +382,6 @@ def _clear_generated_packet_paths(output_dir: Path, prompts_dir: Path, results_d
         "follow-up-context.json",
         "local-summary.json",
         "local-summary.md",
-        # The packet is rebuilt on a new head and the run may then stop before
-        # finalize (a quota handoff does exactly that), so anything left here
-        # would belong to the PREVIOUS head. The validation report is the
-        # dangerous one — it is readable, and readable as an approve — and the
-        # triage pair is the one nothing else clears once triage is skipped.
         "local-validation.json",
         "review-triage.json",
         "triage-result.json",

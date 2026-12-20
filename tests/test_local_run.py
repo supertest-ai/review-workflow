@@ -291,7 +291,6 @@ def test_branch_mode_local_run_converges_then_posts_and_passes_check_approval(
     ladder_file.parent.mkdir(parents=True)
     ladder_file.write_text('[models]\npreferred = ["codex:ladder-model:medium"]\n')
 
-    # Stage an uncommitted edit so round 1 reviews the index tree in branch mode.
     repo.write("app.py", "value = 10\n")
     repo.run("add", "app.py")
 
@@ -322,7 +321,6 @@ def test_branch_mode_local_run_converges_then_posts_and_passes_check_approval(
     assert round1.exit_code == 0, round1.output
     assert "changes-requested" in round1.output
 
-    # Fix the finding, stage locally, and rerun branch convergence until approved.
     repo.write("app.py", "value = max(0, 10)\n")
     repo.run("add", "app.py")
     approve_stub = _write_codex_stub(tmp_path / "codex-round2", NO_ISSUES)
@@ -351,15 +349,13 @@ def test_branch_mode_local_run_converges_then_posts_and_passes_check_approval(
         assert (payload["review_model"], payload["review_effort"]) == ("ladder-model", "medium")
     nested_run = json.loads((packet_dir / "local-summary.json").read_text())["review_run"]
     assert (nested_run["review_model"], nested_run["review_effort"]) == ("ladder-model", "medium")
-    # Verify local post also auto-resolves origin when manifest.repo is non-qualified.
-    manifest["repo"] = "local"
+    unqualified_repo = "local"
+    manifest["repo"] = unqualified_repo
     manifest_path.write_text(json.dumps(manifest))
 
-    # Posting before committing staged work refuses rather than publishing an unreviewed HEAD.
     uncommitted = CliRunner().invoke(cli.main, ["local", "post", "--pr", "99"])
     assert uncommitted.exit_code != 0
 
-    # Commit the approved staged tree once without adding the untracked .review/.
     repo.run("commit", "-m", "feat: validate value")
     committed_head = repo.run("rev-parse", "HEAD").stdout.strip()
 

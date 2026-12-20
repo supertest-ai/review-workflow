@@ -14,7 +14,6 @@ CLARITY_BATCH_ADDED_LINE_BUDGET = 200
 """Maximum added lines packed into one clarity prompt before starting another."""
 
 _HUNK = re.compile(r"^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
-# Data formats that hold no comments or prose for a reader to misread.
 _DATA_SUFFIXES = frozenset({".json", ".jsonl", ".lock", ".csv", ".svg"})
 _LOCKFILES = frozenset({"pnpm-lock.yaml", "package-lock.json"})
 
@@ -94,7 +93,7 @@ def changed_lines(diff: str) -> list[FileChange]:
                 new_left -= 1
             continue
         if text.startswith("+++ "):
-            # A deleted file's new side is /dev/null, and it keeps an empty path.
+            # Constraint: git writes a deleted file's new side as `+++ /dev/null`.
             path = text[6:] if text.startswith("+++ b/") else ""
             changes.append(FileChange(path=path, removed=[], added=[]))
         elif match := _HUNK.match(text):

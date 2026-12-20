@@ -36,12 +36,6 @@ from review_workflow.local_packet import (
 from review_workflow.local_validate import ValidationReport
 from review_workflow.triage import TriageAnswer, TriageEntry
 
-# Hook-leaked GIT_* env is now caught globally by the pytest-git-guard plugin
-# (it fails the session at config time), so this suite no longer scrubs ambient
-# GIT_* per-test. Tests that execute Git use the fixtures and environment API
-# from that package; hostile-caller tests use its linked-worktree sentinel.
-# See tools/pytest-git-guard and .githooks/run-without-git-env.sh.
-
 
 @pytest.fixture(autouse=True)
 def _publish_no_review_runs(monkeypatch) -> None:

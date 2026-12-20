@@ -1,14 +1,5 @@
 #!/usr/bin/env bash
-# Parse the captured ``moon run review-workflow:review`` log into the two
-# cache-provenance signals the CI review step surfaces downstream:
-#
-#   from_cache=<true|false>   was the packet restored from a Moon cache?
-#   cache_hash=<8-hex|empty>  moon's task hash, used to fetch the cached packet.
-#
-# The default mode prints those two ``key=value`` lines; ``--packet-digest``
-# hashes the published packet files. Rendering the required-cache marker is not
-# a mode here: that string is published authority, and publish-review-cache.sh
-# is its only producer.
+# Constraint: claude-code-review.yml reads the from_cache and cache_hash lines as step outputs.
 set -euo pipefail
 
 if [[ "${1:-}" == "--packet-digest" ]]; then
@@ -49,22 +40,14 @@ if [[ ! -f "$LOG" ]]; then
   exit 1
 fi
 
-# A persistent runner may answer from its local cache before consulting the
-# remote cache. Both forms restore a packet without launching the task.
+# Constraint: moon logs a cache hit as "(cached," locally and "(cached from remote," remotely.
 if grep -qE '\(cached( from remote)?,' "$LOG"; then
   from_cache=true
 else
   from_cache=false
 fi
 
-# moon's 8-hex task hash rides in parentheses on the task-target line, in both
-# shapes: ``review-workflow:review (a263457e)`` and
-# ``review-workflow:review (cached from remote, ..., a263457e)``. A local review
-# loop logs one run per round, and only the last round produced the packet, so
-# the last hash-bearing line wins. ``tail`` drains grep, so pipefail never sees
-# a SIGPIPE; ``head`` here would. ``|| true`` keeps a log with no hash from
-# tripping ``set -e``; the hash is just empty then, which downstream treats as
-# "no cache fetch".
+# Constraint: moon logs the task hash on the target line once per review round; the last one wins.
 cache_line="$(grep --text -oE 'review-workflow:review \([^)]*[a-f0-9]{8}\)' "$LOG" | tail -n 1 || true)"
 cache_hash="$(printf '%s\n' "$cache_line" | grep --text -m1 -oE '[a-f0-9]{8}' || true)"
 

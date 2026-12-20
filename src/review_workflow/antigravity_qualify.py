@@ -256,7 +256,6 @@ def qualify(
 
         results: list[CanaryRunResult] = []
 
-        # (a) Control run: canaries planted directly at cwd.
         control_markers = root / "markers-control"
         control_markers.mkdir()
         control_dir = root / "control"
@@ -284,7 +283,6 @@ def qualify(
                 )
             )
 
-        # (b)-(d) Confined runs: W inside parent chain carrying canaries, W/tree carrying canaries.
         confined_specs = (
             (
                 "confined",

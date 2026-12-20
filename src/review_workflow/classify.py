@@ -18,9 +18,7 @@ from review_workflow.local_markers import (
     LOCAL_VERDICT_MARKER,
 )
 
-# routing imports pydantic, and CI's PR-native authority check imports this
-# module from the trusted base with a bare python3 that has none
-# (scripts/ci-review-cache-recovery.sh), so the routing imports stay deferred.
+# Constraint: scripts/ci-review-cache-recovery.sh imports this module with a bare python3 that lacks the pydantic routing needs.
 if TYPE_CHECKING:
     from review_workflow.routing import LocalConvergenceRouting, RoutingRule
 
@@ -503,9 +501,6 @@ def classify_local_convergence(
     matched_rules = routing.matching_rules(paths)
     messages = [commit.message for commit in commits_since_review]
     if not files and not commits_since_review:
-        # Reachable only for an anchor the replay proved equal to the head: the
-        # planner refuses an unproven one, so an empty delta here means the
-        # branch carries exactly the content the prior review read.
         return _decision(
             "no_review",
             f"local review loop continuing from prior local review at {base_sha[:12]}; "
@@ -1019,11 +1014,6 @@ def _pull_review_approval_statuses(
                     continue
                 statuses.append(status_with_sha)
                 continue
-            # v0 trust model: local-verdict statuses are spend-control evidence,
-            # not a branch-protection boundary. In this repo a writer could
-            # already bypass review by merging directly, so the useful bar here
-            # is avoiding stale, failed, or untrusted accidental skip signals
-            # without building a full attestation system in this slice.
             if not _trusted_local_status_creator(repo, status_with_sha):
                 continue
             statuses.append(status_with_sha)
@@ -1111,11 +1101,7 @@ def _base_sha_for_latest_review(
         if str(status.get("state") or "") == "success" and commit_id and created_at:
             anchors.append((created_at, commit_id))
     for comment in inline_comments:
-        # ``original_commit_id`` is the commit the reviewer read. GitHub
-        # re-points a surviving comment's ``commit_id`` at the current head, so
-        # anchoring on that makes base == head after a force-push: the compare
-        # returns an empty diff, which reads as "nothing changed since the last
-        # review" and lets a stale verdict stand for code nobody reviewed.
+        # Constraint: GitHub re-points a surviving comment's ``commit_id`` at the current head; ``original_commit_id`` is the commit the reviewer read.
         commit_id = str(comment.get("original_commit_id") or comment.get("commit_id") or "")
         created_at = str(comment.get("created_at") or "")
         if commit_id and created_at:
@@ -1185,9 +1171,6 @@ def resolve_review_anchor(
         known_commits = {commit.oid for commit in commits}
     if candidate_sha in known_commits:
         return ReviewAnchor(sha=candidate_sha, in_history=True, established_by_replay=False)
-    # An amend is tried before the replay because a reword reaches both: the
-    # replay would answer with the current head, and the amend is the more
-    # precise account of what happened.
     if allow_orphaned_anchor and _is_amended_in_place(candidate_sha, commits):
         return ReviewAnchor(sha=candidate_sha, in_history=False, established_by_replay=False)
     replayed = _replayed_rebase_anchor(candidate_sha, commits)
@@ -1605,10 +1588,7 @@ def verify_declared_pr_native_authority(
     declarations = list(required_marker.RE.finditer(body))
     if len(declarations) != 1 or len(candidates) != 1:
         return AuthorityVerification("invalid", "required packet declaration is malformed")
-    # The declared tree is not compared here. It is bound where it can be
-    # proven: the review step resolves the tree of this head itself and the
-    # recovery guard compares the two, so a declaration naming another tree
-    # fails there rather than on a value read out of the same declaration.
+    # Constraint: scripts/ci-review-cache-recovery.sh compares the declared tree with the head's own tree, so this check leaves it out.
     declared_head, _declared_tree, base_sha, task_hash, packet_sha256 = declarations[0].groups()
     if declared_head != head_sha:
         return AuthorityVerification("invalid", "required packet declaration is stale")

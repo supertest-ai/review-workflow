@@ -146,8 +146,6 @@ def evaluate(repository: str, pr_number: str, head_sha: str) -> Evaluation:
         return Evaluation(
             "wait", f"Waiting for Claude verdict; classifier mode is {mode}: {reason}"
         )
-    # classify_review always returns a ReviewMode; an unmatched value means a
-    # missing/garbage mode (our bug) — surface it rather than silently waiting.
     raise ValueError(f"Unexpected classifier mode {mode!r} for current head {head_sha}")
 
 

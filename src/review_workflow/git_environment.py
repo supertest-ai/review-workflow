@@ -11,7 +11,7 @@ if TYPE_CHECKING:
 
 _GIT_ENV_ALLOWLIST = frozenset(
     {
-        # The repository's HTTPS credential helper uses this directory for its token file.
+        # Constraint: the repository's HTTPS credential helper keeps its token file in AGENT_IDENTITY_KEY_DIR.
         "AGENT_IDENTITY_KEY_DIR",
         "ALL_PROXY",
         "DBUS_SESSION_BUS_ADDRESS",

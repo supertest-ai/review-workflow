@@ -46,8 +46,6 @@ def findings(diff: str, rules: Sequence[DiffRuleConfig]) -> list[extract_result.
             if not any(fnmatch.fnmatchcase(change.path, glob) for glob in rule.paths):
                 continue
             pattern = re.compile(rule.pattern)
-            # A match keyed by the rest of its line, so two lines swapping
-            # values do not cancel out.
             old = [
                 (pattern.sub("", text), m[0])
                 for text in change.removed
@@ -65,7 +63,6 @@ def findings(diff: str, rules: Sequence[DiffRuleConfig]) -> list[extract_result.
                 if rule.changed_only and not (old_matches - new_matches)
                 else new_matches - old_matches
             )
-            # Removed lines that come back with a different match.
             old_pairs = Counter(old)
             new_pairs = Counter((rest, match) for _, rest, match in new)
             added_pairs = new_pairs - old_pairs

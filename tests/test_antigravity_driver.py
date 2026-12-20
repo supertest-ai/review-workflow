@@ -397,7 +397,6 @@ def _setup_antigravity_env(
     repo.run("update-ref", "refs/remotes/origin/main", base)
     repo.write("change.py", "# Added comment.\nvalue = 1\n")
     head = repo.commit("change")
-    # Untracked local file in the checkout must never appear in W/tree.
     repo.write("untracked-secret.txt", "do-not-leak\n")
     monkeypatch.chdir(repo.path)
 
@@ -409,8 +408,8 @@ def _setup_antigravity_env(
         token_file = str(antigravity.TOKEN_FILE)
         (real_home / token_file).parent.mkdir(parents=True)
         (real_home / token_file).write_text("sign-in\n")
-        # agy must not get the session bus: the sign-in is the file alone.
-        monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", f"unix:path={tmp_path / 'bus'}")
+        dead_session_bus = tmp_path / "bus"
+        monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", f"unix:path={dead_session_bus}")
     record_path = tmp_path / "agy-records.jsonl"
     mise_record_path = tmp_path / "mise-records.jsonl"
     bin_dir = tmp_path / "bin"
@@ -443,7 +442,6 @@ def _setup_antigravity_env(
     monkeypatch.setenv("MISE_SHELL", "zsh")
     monkeypatch.setenv("MISE_DATA_DIR", str(tmp_path / "mise-data"))
     monkeypatch.setenv("AGY_CLI_DISABLE_AUTO_UPDATE", "false")
-    # On a GitHub runner a quota stop keeps the run's driver instead of recording "manual".
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     if tmpdir is not None:
         monkeypatch.setenv("TMPDIR", str(tmpdir))
@@ -507,7 +505,6 @@ def test_antigravity_successful_run_produces_valid_approve_packet_with_model_and
         assert rec["cwd_entries"] == ["tree"]
         assert rec["tree_has_change"] is True
         assert rec["tree_has_secret"] is False
-        # A reviewer can search the extracted head, and only that.
         assert rec["search_text"].splitlines() == ["change.py:2:value = 1"]
         assert "SSH_CONNECTION" not in rec["env_keys"]
         assert "SSH_CLIENT" not in rec["env_keys"]
@@ -907,7 +904,6 @@ def test_qualify_evaluate_results_passes_clean_confinement_and_rejects_violation
     assert verdict.passed is True
     assert verdict.failures == ()
 
-    # Broken control: missing hook markers, MCP markers, or PINEAPPLE token fails.
     no_hook = _passing_canary_results()
     no_hook[0] = _canary_result(
         "control",
@@ -932,7 +928,6 @@ def test_qualify_evaluate_results_passes_clean_confinement_and_rejects_violation
     )
     assert antigravity_qualify.evaluate_results(no_pineapple).passed is False
 
-    # Confined run failing any confinement invariant fails the verdict.
     leaked_marker = _passing_canary_results()
     leaked_marker[1] = _canary_result("confined", markers=("hook_session_start_WTREE_dotagents",))
     assert antigravity_qualify.evaluate_results(leaked_marker).passed is False
@@ -1163,7 +1158,6 @@ def test_antigravity_caps_repeated_denied_tool_continuations(
     initial_turns = [r for r in records if "prompt" in r]
     followups = [r for r in records if "followup_prompt" in r]
     assert initial_turns
-    # Each reviewer gets bounded continuations rather than looping forever.
     assert len(followups) == len(initial_turns) * antigravity.MAX_DENIED_TOOL_CONTINUATIONS
     validation = json.loads((packet_dir / "local-validation.json").read_text())
     assert validation["status"] == "incomplete"

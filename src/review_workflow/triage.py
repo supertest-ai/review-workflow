@@ -144,10 +144,6 @@ SPECIALIST_CONCERNS: dict[str, str] = {
 """The concerns each specialist reviewer engages on, keyed by specialist name."""
 
 
-# Fail loud at import if SPECIALIST_CONCERNS drifts from the canonical list.
-# A new specialist added to DEFAULT_FULL_SPECIALISTS without its concern lens
-# would otherwise be silently skipped during triage — exactly the
-# "fail loud on our mistakes" violation flagged in PR #1738 review.
 _MISSING_CONCERNS = tuple(
     s for s in DEFAULT_FULL_SPECIALISTS if s != CLARITY and s not in SPECIALIST_CONCERNS
 )

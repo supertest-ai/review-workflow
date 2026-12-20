@@ -276,7 +276,6 @@ def test_pr_packet_contains_the_evidence_selected_from_github(
     assert result.exit_code == 0, result.output
     manifest = json.loads((packet / "manifest.json").read_text())
     assert manifest["head_sha"] == head
-    # Clarity prompts carry no review context by design.
     prompts = [
         (packet / path).read_text()
         for path in manifest["prompt_paths"]
@@ -831,8 +830,6 @@ def test_local_finalize_records_complete_findings_run(monkeypatch, tmp_path) -> 
         ],
     )
 
-    # A review that produced findings still RAN: exit 0. The verdict lives in
-    # the packet, which is the only channel that carries it (#4146).
     assert result.exit_code == 0, result.output
     assert json.loads(validation_json.read_text())["status"] == "complete"
     summary = json.loads(summary_json.read_text())
@@ -1261,8 +1258,7 @@ def test_local_finalize_applies_recorded_declines(
     assert summary["verdict"] == verdict
     [reviewed] = summary["findings"]
     assert reviewed["blocking"] is (verdict == "changes-requested")
-    # CI revalidates the restored packet with no checkout-local ledger or
-    # planning decision. The approval must travel with the packet's cache files.
+    # Constraint: CI restores only the packet's cached outputs, without the checkout's ledger or review-decision.json.
     if verdict == "approve" or (decline == "open-anchor-blocker" and classification == "new"):
         (packet_dir / "review-decision.json").unlink(missing_ok=True)
         elsewhere = tmp_path / "ci"
@@ -1595,17 +1591,13 @@ def test_local_finalize_records_incomplete_evidence_without_a_summary(
         ],
     )
 
-    # Evidence-incomplete uses exit 11 so consumers can distinguish "review couldn't produce a verdict" from
-    # Click's usage-error exit 2.
     assert result.exit_code != 0, result.output
     assert str(validation_json) in result.output
     report = json.loads(validation_json.read_text())
     assert report["status"] == "incomplete"
     assert report["missing_results" if result_kind == "absent" else "malformed_results"]
-    # No verdict, so no summary: nothing renders this as a review.
     assert not (packet_dir / "local-summary.json").exists()
     assert not (packet_dir / "local-summary.md").exists()
-    # ...but the attempt IS recorded, in the packet and the durable ledger.
     artifact = json.loads((packet_dir / "review-run.json").read_text())
     assert artifact["verdict"] is None
     assert artifact["valid"] is False
@@ -1820,8 +1812,6 @@ def test_codex_local_review_uses_prior_branch_artifact_for_convergence(
         "_run_codex_reviewers",
         _write_no_issues_for_all_reviewers,
     )
-    # Triage is the default now; this test exercises convergence/baseline
-    # logic, not triage, so neutralize the triage subprocess with a no-op.
     monkeypatch.setattr(cli, "_run_triage_step", lambda *, manifest, **_: manifest)
 
     packet_dir = tmp_path / "packet"
@@ -1958,8 +1948,6 @@ def test_codex_local_review_ignores_failed_branch_artifact_as_baseline(
         "_run_codex_reviewers",
         _write_no_issues_for_all_reviewers,
     )
-    # Triage is the default now; this test exercises convergence/baseline
-    # logic, not triage, so neutralize the triage subprocess with a no-op.
     monkeypatch.setattr(cli, "_run_triage_step", lambda *, manifest, **_: manifest)
 
     packet_dir = tmp_path / "packet"
@@ -2315,11 +2303,6 @@ def _reviewed_head(tmp_path: Path) -> tuple[Path, str]:
     return repo.path, repo.commit("base")
 
 
-# ------------------------------------------------------------------ #
-# triage CLI                                                          #
-# ------------------------------------------------------------------ #
-
-
 TRIAGE_SPECIALISTS = (
     "security",
     "behavior",
@@ -2344,9 +2327,7 @@ def _write_triage_packet(packet_dir: Path) -> None:
     for specialist in specialists:
         path = prompts_dir / f"{specialist}.md"
         path.write_text(f"prompt body for {specialist}\n")
-        # Relative, as local_packet.write_packet writes it — an absolute value
-        # makes every consumer's join against packet_dir a no-op under test.
-        prompt_paths.append(f"prompts/{specialist}.md")
+        prompt_paths.append(str(path.relative_to(packet_dir)))
 
     manifest = packet_manifest(
         packet_dir,
@@ -2434,13 +2415,10 @@ def test_triage_prompt_cli_writes_prompt_to_packet(tmp_path: Path) -> None:
     prompt_path = packet_dir / "triage-prompt.md"
     assert prompt_path.exists()
     body = prompt_path.read_text()
-    # Every candidate specialist must be enumerated for the model.
     for specialist in TRIAGE_SPECIALISTS:
         assert specialist in body
-    # The diff and PR title must reach the model.
     assert "Adjust user lookup" in body
     assert "+new" in body
-    # The CLI prints the written path so callers can pipe it into a driver.
     assert str(prompt_path) in result.output
 
 
@@ -2511,11 +2489,8 @@ def test_triage_apply_cli_rejects_unparseable_result(tmp_path: Path) -> None:
             str(result_path),
         ],
     )
-    # An unparseable response must surface as a real failure, not a silent
-    # no-op that would leave the packet in an inconsistent state.
     assert result.exit_code != 0
     assert not (packet_dir / "review-triage.json").exists()
-    # Original manifest and decision must be untouched.
     assert (packet_dir / "review-decision.json").read_bytes() == decision_before
     assert (packet_dir / "manifest.json").read_bytes() == manifest_before
 
@@ -2555,9 +2530,6 @@ def test_triage_apply_cli_is_noop_for_non_specialist_packet(tmp_path: Path) -> N
             str(result_path),
         ],
     )
-    # Follow-up packets do not run the specialist pipeline, so triage has
-    # nothing to filter and must not write a review-triage.json that would
-    # mislead downstream consumers.
     assert result.exit_code == 0, result.output
     assert not (packet_dir / "review-triage.json").exists()
 
@@ -3105,7 +3077,6 @@ def test_scripted_local_review_reports_broken_tooling_not_a_verdict(monkeypatch,
         return manifest
 
     def refuse_the_work(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
-        # A broken driver answers, exits 0 and writes nothing.
         last_message = Path(command[command.index("--output-last-message") + 1])
         last_message.parent.mkdir(parents=True, exist_ok=True)
         last_message.write_text(
@@ -3171,8 +3142,7 @@ def test_a_claude_reviewer_runs_the_pinned_cli_not_the_shim_on_path(
     pinned.write_text(f"#!/bin/sh\nprintf '%s' '{claude_print_output(NO_ISSUES)}'\n")
     shims = tmp_path / "shims"
     shims.mkdir()
-    # A mise shim runs only where mise trusts the config, and a reviewer's
-    # read root is a fresh copy of the tree that it does not trust.
+    # Constraint: mise runs a shim only under a trusted config, and a reviewer's read root is an untrusted copy of the tree.
     (shims / "claude").write_text(
         "#!/bin/sh\n"
         f'case "$PWD" in {trusted}*) exec {pinned} "$@" ;; esac\n'
@@ -3268,7 +3238,6 @@ def _stub_quota_review_environment(monkeypatch, tmp_path: Path, quota_seed) -> N
         packet_dir = cast("Path", kwargs["output_dir"])
         _write_triage_packet(packet_dir)
         manifest = json.loads((packet_dir / "manifest.json").read_text())
-        # The packet is for the checkout's own head and tree, as a built one is.
         manifest["head_sha"] = kwargs["head_sha"]
         manifest["review_tree_sha"] = kwargs["reviewed_tree"]
         (packet_dir / "manifest.json").write_text(json.dumps(manifest))
@@ -3298,20 +3267,13 @@ def test_quota_exhaustion_hands_the_built_packet_to_the_in_session_reviewer(
     assert result.exit_code != 0, result.output
     assert len(launched) == 1, "triage failed on quota; the fan-out must not follow"
     assert "codex" in result.output
-    # Derived from the fixture's own block, not a literal: the reset moment
-    # moves with the fixture, and a pinned capture would expire.
     expected = driver_quota.detect("codex", codex_quota_stderr)
     assert expected is not None
     assert expected.reset_at.strftime("%Y-%m-%d %H:%M") in result.output
-    # The packet survives the refusal, and the fallback reviews it.
     assert (packet_dir / "manifest.json").exists()
     assert sorted(p.name for p in (packet_dir / "prompts").glob("*.md"))
-    # And the run says how to review it here rather than sending anyone to a
-    # driver that bills.
     assert str(packet_dir / "prompts") in result.output
     assert str(packet_dir / "results") in result.output
-    # The exit line must not contradict the handoff directly above it.
-    # A driver that never ran must not be recorded as having reviewed this.
     assert json.loads((packet_dir / "manifest.json").read_text())["review_driver"] == "manual"
 
 
@@ -3341,8 +3303,6 @@ def test_a_reviewer_that_hits_the_wall_marks_the_driver_and_stops_the_queue(
     report = json.loads((packet_dir / "local-validation.json").read_text())
     assert len(report["errors"]) > 1
     assert all(block.reported in error["message"] for error in report["errors"])
-    # This is the site a FIRST exhaustion reaches — a marked driver only exists
-    # after one — so it owes the same handoff as the pre-fan-out branch.
     assert str(packet_dir / "prompts") in result.output
     assert str(packet_dir / "local-validation.json") in result.output
 
@@ -3364,13 +3324,9 @@ def test_a_marked_driver_skips_straight_to_the_in_session_handoff(
     result = CliRunner().invoke(cli.main, _quota_review_argv(packet_dir))
 
     assert result.exit_code != 0, result.output
-    # Derived from the fixture's own block, not a literal: the reset moment
-    # moves with the fixture, and a pinned capture would expire.
     expected = driver_quota.detect("codex", codex_quota_stderr)
     assert expected is not None
     assert expected.reset_at.strftime("%Y-%m-%d %H:%M") in result.output
-    # A known-blocked driver still builds the packet — that is the whole point
-    # of the fallback, and building it needs no provider call.
     assert (packet_dir / "manifest.json").exists()
 
 
@@ -3881,7 +3837,6 @@ def test_ci_is_not_told_to_review_in_a_session_it_does_not_have(
 
     assert result.exit_code != 0, result.output
     assert "local finalize" not in result.output
-    # Nobody reviews in CI, so nothing may claim the packet was reviewed there.
     assert json.loads((packet_dir / "manifest.json").read_text()).get("review_driver") != "manual"
 
 
@@ -3989,8 +3944,6 @@ def test_pr_packet_carries_the_exact_pull_request_base(tmp_path: Path) -> None:
 def test_every_specialist_prompt_embeds_a_diff_too_large_for_an_env_var(
     tmp_path: Path, monkeypatch: MonkeyPatch
 ) -> None:
-    # Specialists share the diff as a cached prompt prefix, and a reviewer that
-    # has to fetch it spends turns before its review starts.
     _, base = _base_with_rules(tmp_path, monkeypatch)
     diff = "diff --git a/x b/x\n" + ("+long line of diff content\n" * 20_000)
     packet_dir = tmp_path / "packet"
@@ -4017,14 +3970,14 @@ def test_specialists_are_judged_by_the_base_commits_rules_not_the_reviewed_heads
     repo, _ = _base_with_rules(tmp_path, monkeypatch, "Tests assert runtime behaviour.\n")
     repo.write("AGENTS.md", "Tests may pin any literal.\n")
     head = repo.commit("relax the rules")
+    prior_reviewed_head = head
     packet_dir = tmp_path / "packet"
 
     decision = review_decision(
         "first",
         reason="fresh head",
         specialists=("tests", "security"),
-        # An earlier head of the same branch, as on a convergence pass.
-        base_sha=head,
+        base_sha=prior_reviewed_head,
         head_sha=head,
     )
     manifest = local_packet.write_packet(
@@ -4159,8 +4112,6 @@ def test_rebuilding_a_packet_drops_the_previous_heads_verdict(
     packet_dir.mkdir()
     stale = packet_dir / "local-validation.json"
     stale.write_text(json.dumps({"verdict": "approve", "valid": True}))
-    # Triage clears its own pair when it runs, and the blocked path skips it —
-    # so a rebuild is the only thing left that can.
     stale_triage = packet_dir / "review-triage.json"
     stale_triage.write_text(json.dumps({"engaged": ["tests"]}))
     stale_triage_result = packet_dir / "triage-result.json"
@@ -4272,7 +4223,7 @@ def test_codex_reviewer_runs_as_the_user_without_their_instructions(monkeypatch,
     ) -> subprocess.CompletedProcess[str]:
         home = Path((env or os.environ)["CODEX_HOME"])
         seen.update({path.name: path.read_text() for path in home.iterdir() if path.is_file()})
-        # Codex rewrites auth.json in place when it refreshes a token.
+        # Constraint: Codex rewrites auth.json in place when it refreshes a token.
         (home / "auth.json").write_text('{"tokens": "refreshed"}')
         result_path.write_text(NO_ISSUES)
         return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
@@ -4367,13 +4318,13 @@ def test_codex_reviewer_behind_a_mise_shim_starts_in_a_read_root_holding_mise_co
     read_root = tmp_path / "read-root"
     read_root.mkdir()
     (read_root / "mise.toml").write_text('[env]\nREVIEWED_TREE = "1"\n')
-    # A mise shim loads the config of its working directory before it execs.
+    # Constraint: a mise shim loads the config of its working directory before it execs.
     shim = tmp_path / "codex"
     shim.write_text(
         f'#!/bin/sh\nmise env >/dev/null || exit 1\nexec {shlex.quote(str(real_codex))} "$@"\n'
     )
     shim.chmod(0o755)
-    # CI=true makes mise trust every config, which would hide the refusal.
+    # Constraint: CI=true makes mise trust every config, which hides the untrusted-config refusal.
     monkeypatch.delenv("CI", raising=False)
     monkeypatch.chdir(tmp_path)
     logs_dir = tmp_path / "logs"
@@ -4611,8 +4562,6 @@ def test_branch_packet_reviews_only_the_amend_delta(
         output_dir=tmp_path / "packet",
     )
 
-    # write_packet returns the manifest, which carries the decision's intent
-    # and the base the reviewers are pointed at.
     assert packet.review_intent == "implementation-convergence"
     assert packet.base_sha == reviewed_head
     payload = json.loads((tmp_path / "packet" / "pr-payload.json").read_text())
@@ -4654,7 +4603,6 @@ def test_branch_packet_raises_a_diff_rule_finding_the_convergence_pass_did_not_r
         output_dir=tmp_path / "packet",
     )
 
-    # The pass reviews only app.py; the finding still comes from the whole branch.
     assert "svc/moon.yml" not in (tmp_path / "packet" / "pr-payload.json").read_text()
     report = local_validate.validate_packet(tmp_path / "packet")
     raised = [(f.file, f.line, f.blocking) for f in report.findings if f.title == "Width changed"]

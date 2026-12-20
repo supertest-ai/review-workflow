@@ -75,7 +75,6 @@ class _Outcome(BaseModel):
     verdict: ReviewVerdict | None
     errors: list[ValidationIssue]
     warnings: list[ValidationIssue]
-    # A packet with no reviewers to run records no results or findings at all.
     missing_results: list[str] = []
     malformed_results: list[str] = []
     findings: list[extract_result.NormalizedFinding] = []
@@ -96,7 +95,6 @@ class ValidationReport(_PacketIdentity, _Outcome):
     dismissal_count: int
     valid: bool
     review_run: ReviewRun | None = None
-    # Specialists this pass did not run, each with the reason.
     skipped_specialists: dict[str, str] = {}
 
 
@@ -219,10 +217,6 @@ def validate_packet(
         report.skipped_specialists = skipped
     report = _apply_dismissals(report, dismissals=dismissals, packet_dir=packet_dir)
     if evidence_incomplete(report):
-        # Broken machinery is not a review outcome. A packet that lost its
-        # reviewer output has nothing to say about the diff, so it says
-        # nothing: callers branching on ``verdict`` must fall through to the
-        # errors instead of hunting for findings that were never produced.
         report.verdict = None
     report.valid = report.verdict == "approve"
     return report
@@ -261,8 +255,6 @@ def _read_results(
     for specialist in specialists:
         result_path = results_dir / f"{specialist}.json"
         is_command = specialist in command_specialists
-        # A clarity result is best-effort: its absence or refusal is reported
-        # but leaves the packet complete.
         advisory = not is_command and specialist_of(specialist) == CLARITY
         issues = read.warnings if advisory else read.errors
         if not result_path.exists():
@@ -582,10 +574,6 @@ def _apply_dismissals(
 
     report.dismissed_findings = dismissed_findings
     report.dismissal_count = len(dismissed_findings)
-    # Dismissing every blocking finding turns a changes-requested packet back
-    # into an approval. Broken-evidence packets are not re-decided here — the
-    # caller drops their verdict outright. A follow-up's findings come only
-    # from command specialists, and its threads still decide its verdict.
     if (
         report.status == "complete"
         and not report.blocking_count
@@ -722,7 +710,6 @@ def _parse_specialist_result(
         answer = answer_model.model_validate_json(result)
     except ValidationError as exc:
         return parsed("unparseable", reason=_schema_errors(exc))
-    # A refusal wins over findings: an unverified pass is worse than no verdict.
     if answer.cannot_review is not None:
         return parsed("cannot_review", reason=answer.cannot_review)
     prior = decision.prior_review_context if decision is not None else None
@@ -781,7 +768,6 @@ def _invalid_report(
     message: str,
     path: Path,
 ) -> ValidationReport:
-    # No manifest could be read, so every identity field is unknown.
     return ValidationReport(
         schema_version=2,
         source="local",
@@ -829,14 +815,7 @@ def _specialists_from_manifest(manifest: PacketManifest) -> list[str]:
     return specialists
 
 
-# Log paths that record each reviewer's refusal diagnostics, most specific
-# first. Codex writes its closing message via ``--output-last-message`` and its
-# launch failures to stderr. A reviewer that never started leaves only stderr.
-# Claude writes its diagnostics to stderr because its stdout is the result
-# file. Antigravity writes non-structured responses to last-message.md and
-# launch errors to stderr. Command specialists write launch and runtime errors
-# to command-logs. The dispatcher clears these logs per run so no diagnostic
-# quotes an earlier pass.
+# Constraint: Codex and Antigravity write a refusal to last-message.md and launch failures to stderr, so each last-message.md is read first.
 _REVIEWER_LOG_FILES = (
     "codex-logs/{specialist}.last-message.md",
     "codex-logs/{specialist}.stderr.log",
@@ -854,7 +833,7 @@ def reviewer_log_excerpt(path: Path) -> str:
 
     if not path.exists():
         return ""
-    # The cause is at the end: Codex opens stderr with its banner and the echoed prompt.
+    # Constraint: Codex opens stderr with its banner and the echoed prompt, so the cause is at the end.
     text = " ".join(_ANSI_ESCAPE.sub("", path.read_text()).split())
     return text[-_REVIEWER_LOG_EXCERPT_CHARS:].strip()
 

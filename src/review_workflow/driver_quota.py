@@ -36,8 +36,6 @@ from pydantic import BaseModel
 
 from review_workflow.git_environment import clean_git_env
 
-# Environment variable that relocates the state directory. Set it to review
-# against a driver you have deliberately marked, or to isolate a test run.
 STATE_DIR_ENV = "REVIEW_DRIVER_QUOTA_DIR"
 
 UNREPORTED_RESET_COOLDOWN = timedelta(hours=1)
@@ -50,10 +48,7 @@ ponytail: fixed window; make it per-provider if one starts reporting resets
 in a shape :func:`_reported_reset` cannot read.
 """
 
-# The providers' own words for "you have no quota left", lowercased and with
-# apostrophes normalised. Deliberately whole phrases rather than the bare
-# "usage limit": these run over reviewer output, and a reviewer reading code
-# about quotas writes that fragment in prose.
+# Constraint: reviewers write "usage limit" in prose about quota code, so each marker is a provider's whole phrase.
 _QUOTA_MARKERS = (
     "you've hit your usage limit",
     "usage limit reached",
@@ -66,23 +61,15 @@ _QUOTA_MARKERS = (
     "quotaresetdelay",
     "quotaresettimestamp",
 )
-# Claude names the window that ran out: "You've hit your 5-hour limit".
-_HIT_LIMIT = re.compile(r"you've hit your [\w -]*limit")
-# "Resets in" only counts when paired with a quota cue on the same line, so
-# unrelated output mentioning a reset window cannot quarantine a driver.
+_CLAUDE_HIT_LIMIT = re.compile(r"you've hit your [\w -]*limit")
 _QUOTA_RESET_CUES = ("quota", "rate limit", "usage limit")
 
-# ``try again at Sep 7th, 2026 7:56 PM.`` — Codex's absolute form.
-_RESET_AT = re.compile(r"try again at\s+([^.\n]+)", re.IGNORECASE)
-# ``Try again in 4 hours 30 minutes.`` or ``Resets in 45 minutes.`` — the
-# relative form used for the rolling plan windows.
+_CODEX_RESET_AT = re.compile(r"try again at\s+([^.\n]+)", re.IGNORECASE)
 _RESET_IN = re.compile(
     r"(?:try again|resets) in\s+(?:(\d+)\s*hours?)?\s*(?:(\d+)\s*minutes?)?",
     re.IGNORECASE,
 )
-# ``Resets in 108h18m46s`` and ``quotaResetDelay=180s`` — Antigravity's
-# compact duration.
-_RESET_DURATION = re.compile(
+_ANTIGRAVITY_RESET_DURATION = re.compile(
     r"(?:resets in|quotaresetdelay\W*)\s*(?:(\d+)h)?(?:(\d+)m(?!in))?(?:(\d+(?:\.\d+)?)s)?",
     re.IGNORECASE,
 )
@@ -90,15 +77,12 @@ _RESET_TIMESTAMP = re.compile(
     r"quotaresettimestamp\W*(\d{4}-\d{2}-\d{2}T[\d:.]+(?:Z|[+-]\d{2}:?\d{2}))",
     re.IGNORECASE,
 )
-# ``resets 4:30pm (UTC)`` or ``resets Sep 9, 10am (Europe/London)`` — Claude's
-# clock form, in the zone it names.
-_RESET_CLOCK = re.compile(
+_CLAUDE_RESET_CLOCK = re.compile(
     r"resets\s+(?:([a-z]{3})\s+(\d{1,2}),?\s+)?(\d{1,2})(?::(\d{2}))?\s*([ap]m)"
     r"(?:\s*\(([^)]+)\))?",
     re.IGNORECASE,
 )
-# Codex renders "You\u2019ve" with a typographic apostrophe; the markers are
-# written with the plain one, so one is folded onto the other before matching.
+# Constraint: Codex writes its quota messages with a typographic apostrophe, and the markers use the plain one.
 _CURLY_APOSTROPHE = "\u2019"
 _ORDINAL = re.compile(r"(\d+)(?:st|nd|rd|th)\b", re.IGNORECASE)
 _ABSOLUTE_FORMATS = ("%b %d, %Y %I:%M %p", "%B %d, %Y %I:%M %p", "%Y-%m-%d %H:%M")
@@ -248,7 +232,6 @@ def active_block(
 
     path = state_path(driver, state_dir=state_dir)
     try:
-        # A ValidationError is a ValueError, so a malformed mark is discarded too.
         data = QuotaMark.model_validate_json(path.read_text())
         reset_at = datetime.fromisoformat(data.reset_at)
     except (OSError, ValueError):
@@ -304,7 +287,9 @@ def _quota_line(text: str) -> str | None:
     for raw in text.splitlines():
         line = " ".join(raw.split())
         haystack = line.replace(_CURLY_APOSTROPHE, "'").lower()
-        if any(marker in haystack for marker in _QUOTA_MARKERS) or _HIT_LIMIT.search(haystack):
+        if any(marker in haystack for marker in _QUOTA_MARKERS) or _CLAUDE_HIT_LIMIT.search(
+            haystack
+        ):
             return line
         if "resets in" in haystack and any(cue in haystack for cue in _QUOTA_RESET_CUES):
             return line
@@ -312,19 +297,18 @@ def _quota_line(text: str) -> str | None:
 
 
 def _reported_reset(line: str, *, now: datetime) -> datetime | None:
-    duration = _RESET_DURATION.search(line)
+    duration = _ANTIGRAVITY_RESET_DURATION.search(line)
     if duration and any(duration.groups()):
         hours, minutes, seconds = (float(part or 0) for part in duration.groups())
         return now + timedelta(hours=hours, minutes=minutes, seconds=seconds)
     timestamp = _RESET_TIMESTAMP.search(line)
-    clock = _RESET_CLOCK.search(line)
+    clock = _CLAUDE_RESET_CLOCK.search(line)
     try:
         if timestamp:
             return datetime.fromisoformat(timestamp.group(1))
         if clock:
             return _next_clock_time(clock, now=now)
     except ValueError:
-        # A month or day no calendar has: the reset is unreadable, not absent.
         return None
     relative = _RESET_IN.search(line)
     if relative and (relative.group(1) or relative.group(2)):
@@ -332,14 +316,13 @@ def _reported_reset(line: str, *, now: datetime) -> datetime | None:
             hours=int(relative.group(1) or 0),
             minutes=int(relative.group(2) or 0),
         )
-    absolute = _RESET_AT.search(line)
+    absolute = _CODEX_RESET_AT.search(line)
     if absolute is None:
         return None
     stamp = _ORDINAL.sub(r"\1", absolute.group(1).strip())
     for fmt in _ABSOLUTE_FORMATS:
         try:
-            # Providers report in the machine's own local time, so a naive
-            # parse localised here is the value the operator was shown.
+            # Constraint: providers print an absolute reset time in the machine's local time zone.
             return datetime.strptime(stamp, fmt).astimezone()
         except ValueError:
             continue

@@ -36,7 +36,6 @@ Before assigning medium or high, name the escaped failure and weigh its likeliho
 
 A finding that the diff breaks a rule in the repository rules blocks at any severity unless the review intent contract makes it advisory. Keep its severity honest and set its `rule` (see the result format), because each break is cheap on its own and the cost accumulates across every PR that copies it."""
 
-# The instruction block each specialist reviewer receives, keyed by concern name.
 SPECIALIST_INSTRUCTIONS: dict[str, str] = {
     "security": """Focus exclusively on security in the changed code:
 - Endpoints that trust client-supplied org/tenant IDs without server-side verification.
@@ -283,7 +282,6 @@ def _truncate(value: str, limit: int) -> str:
     return value[:limit] + f"\n\n[... truncated; {len(value) - limit} chars omitted]"
 
 
-# The RULES bullets every specialist receives after the shared ones.
 REVIEW_RULES = """- Speculative hardening is not a finding: a guard against an input, caller or
   misuse that nothing in this repository produces, or flexibility nothing
   requires.
@@ -305,7 +303,6 @@ class RepositoryRules:
     """The rules a review answers to: the AGENTS.md files over the change and the repository's prompt text."""
 
     agents_md: str = ""
-    # Each AGENTS.md between the root and a changed file, by path.
     scoped_agents_md: Mapping[str, str] = field(default_factory=dict)
     review_rules: str = REVIEW_RULES
     rule_field: str = RULE_FIELD
@@ -625,9 +622,6 @@ def _prior_findings_summary(decision: ReviewDecisionRecord) -> str:
     still_open: list[PriorFinding] = []
     for item in context.findings:
         (declined if item.disposition == "declined" else still_open).append(item)
-    # Truncate each disposition on its own budget. Under one shared limit a
-    # round carrying five dismissals renders no open finding at all, and an
-    # unresolved prior finding is the first thing convergence may block on.
     groups = (_prior_findings_group(still_open), _prior_findings_group(declined))
     return "; ".join(group for group in groups if group) or "none"
 

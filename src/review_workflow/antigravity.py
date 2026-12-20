@@ -31,10 +31,7 @@ if TYPE_CHECKING:
 TESTED_AGY_VERSION = "1.5.27"
 """The only :code:`agy` CLI version whose confinement has been proven."""
 
-# Passed via --settings on every review call to deny shell, write, and URL tools
-# and confine file reads to the wrapper workspace. A deny rule beats every allow
-# rule, so MCP is not denied outright: `request-review` refuses any MCP tool the
-# allow list does not name, because a headless run has nobody to approve it.
+# Constraint: agy lets a deny rule beat every allow rule, so MCP stays allowed and `request-review` refuses any MCP tool the allow list omits.
 SETTINGS: dict[str, object] = {
     "agentMode": "",
     "toolPermission": "request-review",
@@ -91,8 +88,7 @@ class AntigravitySessionResult:
 TOKEN_FILE = Path(".gemini") / "antigravity-cli" / "antigravity-oauth-token"
 """Where :code:`agy` keeps its sign-in under :code:`HOME` on Linux, relative to :code:`HOME`."""
 
-# Undocumented: agy 1.5.27 then keeps its sign-in only in TOKEN_FILE and opens no D-Bus
-# connection, which nicely denies a review anyway. Recheck it when bumping TESTED_AGY_VERSION.
+# Constraint: agy's undocumented file token storage keeps the sign-in in TOKEN_FILE, not D-Bus, which nicely blocks for a review; recheck it per agy version.
 _FILE_TOKEN_STORAGE = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"
 _DISABLE_AUTO_UPDATE = "AGY_CLI_DISABLE_AUTO_UPDATE"
 
@@ -358,7 +354,7 @@ def install_tree_tools(home: Path, tree: Path) -> None:
     config.parent.mkdir(parents=True)
     server = {
         "command": sys.executable,
-        # -I keeps the server from importing anything out of its working directory.
+        # Constraint: agy chooses the server's working directory, and -I stops Python importing modules from it.
         "args": ["-I", "-m", tree_tools.__name__, str(tree)],
     }
     config.write_text(json.dumps({"mcpServers": {tree_tools.SERVER_NAME: server}}))
@@ -392,7 +388,7 @@ def preflight(agy_bin: str, *, expected_version: str = TESTED_AGY_VERSION) -> No
                 "bumping TESTED_AGY_VERSION."
             )
 
-        # Missing auth causes `agy` review runs to hang for 60s; `agy models` fails fast.
+        # Constraint: a review run with no sign-in hangs for 60 s in agy, while `agy models` fails fast.
         try:
             auth_run = run_agy(
                 [agy_bin, "models"],

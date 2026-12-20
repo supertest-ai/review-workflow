@@ -59,7 +59,7 @@ class GhCommandError(subprocess.CalledProcessError):
 
 _GH_ENV_ALLOWLIST = frozenset(
     {
-        # scripts/gh.sh uses these to select and enforce the agent's App identity.
+        # Constraint: scripts/gh.sh reads these to select and enforce the agent's App identity.
         "AGENT_IDENTITY_KEY_DIR",
         "AI_AGENT",
         "ANTIGRAVITY_AGENT",
@@ -94,8 +94,7 @@ def clean_gh_env() -> dict[str, str]:
         if (key in _GH_ENV_ALLOWLIST or key.startswith(("GH_", "LC_", "XDG_")))
         and not is_authenticated_proxy(key, value)
     }
-    # A repository without scripts/gh.sh has no gh-env.sh to keep a forced TTY
-    # (GH_FORCE_TTY) from colouring parsed output.
+    # Constraint: gh colours output under a forced TTY, and a repository without scripts/gh.sh has no gh-env.sh to stop it.
     env["NO_COLOR"] = "1"
     return env
 
@@ -117,7 +116,7 @@ def gh_bytes(
     input_bytes: bytes | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     """Run the GitHub CLI for raw output, optionally returning a non-zero result to the caller."""
-    # Subprocess traceback frames contain the environment, including the CLI token.
+    # Constraint: subprocess traceback frames carry the environment, which includes the gh token.
     try:
         if input_bytes is None:
             result = subprocess.run(
@@ -181,8 +180,7 @@ def gh(
 
 
 def _requires_gh_wrapper(repo_root: Path) -> bool:
-    # Read with stdlib tomllib rather than routing.py so contract.py stays
-    # importable under system python3 before the package venv exists.
+    # Constraint: scripts/ci-review-cache-recovery.sh imports this module through classify with a bare python3 that lacks the pydantic routing.py needs.
     config_path = repo_root / ".review-workflow.toml"
     if not config_path.is_file():
         return False
@@ -192,7 +190,7 @@ def _requires_gh_wrapper(repo_root: Path) -> bool:
 
 
 def _gh_command(cwd: Path | None, timeout_seconds: float | None) -> list[str]:
-    """How to invoke :code:`gh` for the repository the review runs in.
+    """The :code:`gh` command line for the repository the review runs in.
 
     A repository that ships :code:`scripts/gh.sh` is always called through it.
     A repository with :code:`[gh] require_wrapper = true` in

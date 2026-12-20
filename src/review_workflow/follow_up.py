@@ -90,7 +90,7 @@ class ThreadComment(BaseModel):
 
 
 class HeadEvidence(BaseModel):
-    """What the current head shows where a thread points."""
+    """The current head's code at the location a thread points to."""
 
     kind: Literal["unavailable", "bounded_trace", "local_excerpt"]
     flow_sensitive: bool
@@ -151,7 +151,7 @@ class ReviewDeltaUnavailable(BaseModel):
 
 
 class ReviewDeltaAvailable(BaseModel):
-    """What changed since the prior reviewed head."""
+    """The changes since the prior reviewed head."""
 
     available: Literal[True]
     base_sha: str
@@ -245,10 +245,7 @@ def _thread_is_blocking(first: dict[str, Any]) -> bool:
     blocking = finding_comment_blocking(body)
     if blocking is not None:
         return blocking
-    # Compatibility evidence: unresolved GitHub threads emitted before the
-    # explicit marker rollout still coexist with marker-aware follow-up runs.
-    # Remove this fallback and its legacy-P3 test once every such PR is closed
-    # or has received a marker-aware full review; that is the cleanup stage.
+    # Constraint: open PRs still hold review threads posted before the blocking marker; remove this fallback and its legacy-P3 test once none remain.
     return not (LEGACY_P3_BADGE_RE.search(body) or "Architectural opinion:" in body)
 
 
@@ -265,12 +262,8 @@ def _thread_items(
             continue
         comments = thread.get("comments", {}).get("nodes", [])
         comments = comments if isinstance(comments, list) else []
-        # An advisory thread nobody answered carries no more weight than when it
-        # was written, so it stays skipped. One that was replied to is a
-        # different thing: a reply is how a person says "this one does matter",
-        # and dropping the thread before reading past its first comment made
-        # that escalation invisible to the only reader it was aimed at.
-        if not _thread_is_blocking(first) and len(comments) <= 1:
+        has_reply = len(comments) > 1
+        if not _thread_is_blocking(first) and not has_reply:
             continue
         item_id = f"T{len(items) + 1}"
         visible_comments: list[ThreadComment] = []
@@ -565,7 +558,7 @@ def _build_follow_up_context(context: ReviewContext) -> FollowUpContext:
             ]
         )
     )
-    # A local follow-up judges a head that is not pushed yet.
+    # Constraint: a local follow-up reviews a head that is not pushed yet, so GitHub's headRefOid is stale.
     pr.head_ref_oid = context.head_sha
     diff = _pr_diff(pr_number, repo, pr)
     review_delta = _review_delta_since_prior_review(context)
@@ -688,12 +681,7 @@ def _pr_diff(pr_number: int, repo: str, pr: PrSummary) -> str:
     if not (base_ref and base_oid and head_oid):
         return run_gh(["pr", "diff", str(pr_number), "--repo", repo])
 
-    # Fetch without ``--depth``. Supplying a depth against a full checkout
-    # creates ``.git/shallow`` and silently makes every linked worktree
-    # shallow, which in turn forces Moon's affected checks to run every lane.
-    # The exact base OID refspec covers a base branch that advanced after the
-    # PR opened; ``+`` allows non-fast-forward updates and ``--no-tags`` avoids
-    # unrelated tag traffic.
+    # Constraint: `git fetch --depth` in a full checkout writes .git/shallow, which makes every linked worktree shallow and Moon's affected checks run every lane.
     run_git(
         [
             "fetch",
@@ -704,8 +692,7 @@ def _pr_diff(pr_number: int, repo: str, pr: PrSummary) -> str:
             f"+refs/pull/{pr_number}/head:refs/remotes/pull/{pr_number}/head",
         ]
     )
-    # Three-dot diff: head against merge-base(base, head). Matches
-    # ``gh pr diff`` and GitHub's "Files changed" tab semantics.
+    # Constraint: the three-dot diff matches `gh pr diff` and GitHub's Files changed tab.
     return run_git(["diff", "--no-ext-diff", "--no-color", f"{base_oid}...{head_oid}"])
 
 
@@ -828,10 +815,6 @@ def _summary_body(
         "",
         f"## Follow-up review - {state}, {verdict}",
     ]
-    # The same section the first-round renderer emits. A follow-up round is
-    # still a review, and the profile is what its verdict is weighed against —
-    # dropping it here left every round after the first arguing about severity
-    # with the standard missing from the page.
     profile_lines = risk_profile_bullets(context.risk_profile)
     if profile_lines:
         lines.extend(["", "### Risk profile", "", *profile_lines])
@@ -1015,11 +998,7 @@ def post_follow_up(context: ReviewContext, follow_up_context_path: Path, result_
     pr_number = env("PR_NUMBER")
     follow_up_context = FollowUpContext.model_validate_json(follow_up_context_path.read_text())
     result = FollowUpAnswer.model_validate_json(result_path.read_text())
-    # The context the workflow writes carries no risk profile, so the section
-    # the summary renders for it was never reachable in production. The
-    # first-round renderer reads the profile off the PR body at this same
-    # point; a follow-up round is weighed against the same standard, so it
-    # reads it the same way rather than requiring the context to grow a field.
+    # Constraint: the CI workflow writes the review context without a risk profile, so the profile comes from the PR body.
     if not context.risk_profile:
         profile = load_pr_risk_profile(repository, pr_number)
         if profile:

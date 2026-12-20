@@ -173,8 +173,6 @@ def test_failed_artifact_falls_back_to_canonical_specialists_when_config_is_inva
 
     assert plan is not None
     specialists = plan.decision.specialists
-    # The config named nobody the workflow knows how to run. Dropping those
-    # names must not leave an empty roster, which would silence the review.
     assert "legacy-reviewer" not in specialists
     assert specialists
 
@@ -309,7 +307,6 @@ def test_amended_head_plans_a_delta_review_end_to_end(tmp_path: Path, monkeypatc
         prior_bot_inline_comments=0,
         prior_bot_pr_comments=0,
         latest_bot_activity="2026-09-07T08:00:00+00:00",
-        # The production resolver, so this pins what the CLI actually wires.
         anchor_resolver=lambda candidate: cli._resolve_local_anchor(
             candidate=candidate,
             prior=_approved_artifact(reviewed_head),
@@ -321,17 +318,12 @@ def test_amended_head_plans_a_delta_review_end_to_end(tmp_path: Path, monkeypatc
     )
 
     assert plan is not None
-    # The amended head is reviewed against what was actually reviewed before,
-    # not against the branch point.
     assert plan.review_base_sha == reviewed_head
     changed, _ = cli._load_local_diff(
         reviewed_head, amended_head, head_sha=amended_head, commits_from=reviewed_head
     )
     assert [f.filename for f in changed] == ["amended.py"]
-    # Convergence, not discovery: without the anchor the planner returns None
-    # and the caller reviews the branch from its base as a first review.
     assert plan.decision.review_intent == "implementation-convergence"
-    # The retained mechanical subject does not buy the amend a free pass.
     assert plan.decision.mode != "no_review"
 
 
@@ -645,8 +637,6 @@ def test_a_rebase_with_no_matching_patches_loses_its_baseline(
         head=rebased_head,
         tree=rebased_tree,
     )
-    # A prior read against a base this one does not descend from fails a
-    # different check, and the cause it records has to say which.
     repo.run("switch", "-c", "abandoned-base", old_base)
     repo.write("abandoned.txt", "abandoned\n")
     abandoned_base = repo.commit("an abandoned base")
@@ -666,7 +656,6 @@ def test_a_rebase_with_no_matching_patches_loses_its_baseline(
 
     assert plan is None
     assert diverged_plan is None
-    # Each cause reaches the operator as its own reason.
     prior = _tree_prior(
         tree=reviewed_tree, branch_base=old_base, completed_at="2026-10-13T08:00:00+00:00"
     )
@@ -706,7 +695,5 @@ def test_an_unchanged_base_converges_on_the_tree_that_was_reviewed(
     )
 
     assert plan is not None
-    # Bounded to what the last pass read, so the delta is the fix and nothing
-    # the branch already had reviewed.
     assert plan.review_base_sha == reviewed_tree
     assert [item.filename for item in plan.decision.files] == ["reviewed.py"]

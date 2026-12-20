@@ -25,9 +25,7 @@ DEFAULT_FULL_SPECIALISTS: tuple[str, ...] = (
     "clarity",
 )
 
-# Packs changed files into budgeted prompts named ``clarity--<n>``.
 CLARITY = "clarity"
-# Convergence-only reviewer for local re-reviews under escape-hatch thresholds.
 DELTA = "delta"
 RESERVED_COMMAND_SPECIALIST_NAMES: frozenset[str] = frozenset(DEFAULT_FULL_SPECIALISTS) | {
     DELTA,
@@ -158,9 +156,7 @@ class LocalConvergenceConfig(_Config):
     """The :code:`[local_convergence]` table."""
 
     full_specialists: tuple[str, ...] = DEFAULT_FULL_SPECIALISTS
-    # Accepted while pre-cutover branch merge bases still carry default_specialists
-    # in .review-workflow.toml. Remove in a cleanup PR once every open PR merges
-    # past this cutover.
+    # Constraint: merge bases of open PRs may still set default_specialists in .review-workflow.toml; remove it once none do.
     default_specialists: tuple[str, ...] = ()
     light_specialists: tuple[str, ...] = LocalConvergenceRouting.light_specialists
     escape_hatches: EscapeHatchesConfig = EscapeHatchesConfig()

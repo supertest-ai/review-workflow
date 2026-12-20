@@ -640,7 +640,7 @@ def test_refinalize_with_saved_summary_from_cache_records_no_spend_and_preserves
     )
     saved = summary.model_copy(update={"review_run": fresh_run})
 
-    # A cache hit restores local-summary.json (carrying saved.review_run) without usage.json.
+    # Constraint: moon caches local-summary.json but not usage.json, so a cache hit restores the summary alone.
     restored_packet = tmp_path / "restored"
     restored_packet.mkdir()
     restored_run = run_artifact.write_review_run(

@@ -640,7 +640,6 @@ def test_post_summary_submits_request_changes_on_changes_requested(monkeypatch, 
 
     assert summary.verdict == "changes-requested"
     assert summary.blocking_count == 1
-    # Should call /pulls/<n>/reviews POST with REQUEST_CHANGES
     review_post_calls = [
         c
         for c in calls
@@ -650,7 +649,6 @@ def test_post_summary_submits_request_changes_on_changes_requested(monkeypatch, 
         and "event=REQUEST_CHANGES" in c
     ]
     assert review_post_calls, f"expected REQUEST_CHANGES PR Review, got {calls}"
-    # MUST NOT submit the success commit status on changes-requested
     success_status_calls = [
         c
         for c in calls
@@ -708,12 +706,9 @@ def test_post_summary_follow_up_comment_verdict_matches_formal_review(
     assert comment_calls, "expected a pr comment call"
     body = comment_calls[-1][comment_calls[-1].index("--body") + 1]
     assert classify._latest_review_verdict(({"body": body},)) == "changes-requested"
-    # The open thread must be surfaced so the changes-requested comment is
-    # actionable (the convergence signal).
     assert "CLAUDE.md:150" in body
     assert "Still broken." in body
 
-    # And the formal PR Review must agree: REQUEST_CHANGES, not approval status.
     review_post_calls = [
         c
         for c in calls

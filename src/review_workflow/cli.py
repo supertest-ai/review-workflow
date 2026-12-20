@@ -71,25 +71,6 @@ from review_workflow.routing import (
     specialist_of,
 )
 
-# ===========================================================================
-# Exit code contract, in one sentence:
-#   0 = the review ran; non-zero = it didn't.
-# The verdict (approve / changes-requested) is NOT here. It lives in the
-# packet, and every consumer already reads it there. A second channel for one
-# fact only drifts from the first.
-# Codes 11-13 and 15 all mean "the review tooling broke", never "the review
-# found problems". A packet that reports no verdict at all is in this band by
-# construction, and 13 outranks 11: it names the cause rather than the missing
-# evidence that cause produced. 15 outranks 13 for the same reason: a driver
-# with no quota left explains WHY the machinery produced nothing. Unlike the
-# rest of the band, rerunning cannot help until the provider resets. 15 is
-# also the one code in the band that still leaves a usable artifact: the
-# packet needed no driver, so a verdict is reachable without one.
-# ``EXIT_MEANINGS`` below is the single source: the ``--help`` epilog and the
-# line every non-zero exit prints on the way out are both generated from it, so
-# neither can go stale. That includes the exits Click owns (usage errors, and
-# :class:`click.ClickException`) — see :class:`_NamedExitGroup`.
-# ===========================================================================
 EXIT_SUCCESS = 0
 EXIT_COMMAND_FAILED = 1
 EXIT_USAGE_ERROR = 2
@@ -102,10 +83,6 @@ EXIT_INTERRUPTED = 130
 
 EXIT_MEANINGS: dict[int, str] = {
     EXIT_SUCCESS: "the review ran — read the verdict from the packet, not from here",
-    # Every ``click.ClickException`` lands here, and their causes differ: bad
-    # input, an unresolvable ref, an unavailable ``gh``. The seam cannot tell
-    # them apart, so this names the OUTCOME; the ``Error:`` line above it names
-    # the incident.
     EXIT_COMMAND_FAILED: "the command stopped before doing its job — see the error above",
     EXIT_USAGE_ERROR: "usage error — bad CLI arguments, nothing ran",
     EXIT_EVIDENCE_INCOMPLETE: (
@@ -130,7 +107,7 @@ def _exit_code_epilog() -> str:
     """Render the contract for :code:`--help`, straight from :data:`EXIT_MEANINGS`."""
 
     lines = "\n".join(f"  {code:<4}{meaning}" for code, meaning in sorted(EXIT_MEANINGS.items()))
-    # Leading \b keeps Click from rewrapping the table into a paragraph.
+    # Constraint: Click rewraps an epilog into a paragraph unless it starts with \b.
     return f"\b\nExit codes:\n{lines}"
 
 
@@ -185,8 +162,6 @@ class _NamedExitGroup(click.Group):
         complete_var: str | None = None,
         standalone_mode: bool = True,
         windows_expand_args: bool = True,
-        # Mirrors ``click.Command.main`` exactly; narrowing either annotation
-        # makes this an invalid override.
         **extra: Any,  # noqa: ANN401
     ) -> Any:  # noqa: ANN401
         """Run the CLI in non-standalone mode, then own the exit ourselves.
@@ -213,13 +188,7 @@ class _NamedExitGroup(click.Group):
                 _echo_exit_meaning(exc.exit_code)
             sys.exit(exc.exit_code)
         except click.exceptions.Abort:
-            # Reachable, and load-bearing: Click re-raises Abort in
-            # non-standalone mode (``if not standalone_mode: raise``) and only
-            # echoes "Aborted!" and exits 1 in standalone mode, so the interrupt
-            # reaches us here rather than being consumed above.
-            # Click exits 1 on an interrupt, which would give code 1 a second
-            # meaning that ``--help`` could not state. 130 is the conventional
-            # SIGINT code and keeps one meaning per code.
+            # Constraint: non-standalone Click re-raises Abort instead of exiting 1.
             click.echo("Aborted!", err=True)
             _echo_exit_meaning(EXIT_INTERRUPTED)
             sys.exit(EXIT_INTERRUPTED)
@@ -590,16 +559,12 @@ def _apply_local_convergence_context(
     no_baseline: list[str] = []
     plan = planning.plan_local_review_from_artifact(
         artifact=prior,
-        # A pull request reviews its pushed head. Reviewers comment on that
-        # commit and the verdict attaches to it, and nothing uncommitted can be
-        # in it.
         reviewed_oid=head_sha,
         diff_loader=lambda anchor, reviewed: _load_local_diff(
             anchor,
             reviewed,
             head_sha=reviewed,
-            # The prior's own head, because a tree anchor is no commit and
-            # ``git log`` cannot walk from one.
+            # Constraint: git log cannot walk from a tree, and the anchor may be one.
             commits_from=(prior.head_sha or anchor) if prior else anchor,
         ),
         routing_loader=lambda: _local_convergence_routing(
@@ -634,8 +599,6 @@ def _apply_local_convergence_context(
     return _record_no_baseline(decision, no_baseline, prior), None
 
 
-# Keyed by ``baseline_miss_cause``. ``no_prior_review`` is absent: it is
-# reported only when there is no prior at all, which returns before the lookup.
 _NO_BASELINE_PROSE = {
     "prior_names_no_head": "the last recorded review names no reviewed head",
     "prior_reviewed_this_head": "the last recorded review at {head} already covered this head",
@@ -671,8 +634,6 @@ def _record_no_baseline(
     """Say why this pass rediscovered the whole diff instead of converging."""
 
     if not reasons or decision.mode == "no_review":
-        # Nothing was reviewed because nothing changed. That decision owns its
-        # own reason, and no baseline would have altered it.
         return decision
     reason = reasons[0]
     decision.baseline_miss_cause = reason
@@ -684,9 +645,6 @@ def _record_no_baseline(
         verdict=prior.verdict,
         completed_at=prior.completed_at,
     )
-    # The classifier decided `first` without knowing a prior existed, so its
-    # prose says none was found while the record beside it names one. Both the
-    # run report and the prompt header read this line.
     decision.reason = _NO_BASELINE_PROSE[reason].format(head=(prior.head_sha or "unknown")[:12])
     return decision
 
@@ -718,11 +676,7 @@ def _write_branch_local_packet(
         diff_loader=lambda anchor, reviewed: _load_local_diff(
             anchor,
             reviewed,
-            # Commits are the branch's own, so they come from the checkout's
-            # head rather than from the diff endpoints: a tree has no history,
-            # and the anchor on a convergence pass is the tree a prior pass
-            # read. The commits that pass had not seen start at the head it was
-            # taken on.
+            # Constraint: git cannot walk history from a tree.
             head_sha=head_sha,
             commits_from=(prior.head_sha or base_sha) if prior else base_sha,
         ),
@@ -807,11 +761,6 @@ def _write_branch_local_packet(
         payload = local_packet.PrPayload(
             pr=follow_up.PrSummary(
                 title=f"Local branch review: {branch}",
-                # A local branch has no pull-request body. Both the specialist
-                # and triage prompts render this field as REVIEW DESCRIPTION. Without the commit messages a reviewer
-                # cannot tell a deliberate deletion from an accidental one.
-                # Staged work has no commit, so a first pass on it renders the
-                # endpoints alone and the diff carries the whole account.
                 body=_git_output(["log", "--reverse", "--format=%B", f"{base_sha}..{head_sha}"])
                 or f"Base: {review_base_sha}\nTree: {reviewed_tree}",
                 baseRefName=review_base_sha,
@@ -839,8 +788,6 @@ def _load_local_diff(
     commits_from: str,
 ) -> tuple[tuple[ReviewChangedFile, ...], tuple[ReviewCommit, ...]]:
     if base_sha == reviewed_tree:
-        # An anchor equal to what is being reviewed: nothing differs, and
-        # commits carrying content already read are not a change to read.
         return (), ()
     return (
         _local_changed_files(base_sha=base_sha, reviewed_tree=reviewed_tree),
@@ -895,16 +842,16 @@ def _resolve_local_anchor(
     if prior_base and prior_base != base_sha and (anchor is None or anchor.established_by_replay):
         return _rebased_review(prior_base, candidate, base_sha, reviewed_oid, on_no_baseline)
     if anchor is not None and anchor.established_by_replay:
-        # Older commit-only packets need a unique old branch base even when
-        # replay succeeds, because replay does not attest to the new blobs.
         old_bases = _git_output(["merge-base", "--all", candidate, base_sha]).splitlines()
         if len(old_bases) != 1:
             return None
         return _rebased_review(old_bases[0], candidate, base_sha, reviewed_oid, on_no_baseline)
     if anchor is not None and anchor.in_history and _is_orphaned_base(base_sha, anchor.sha):
-        # Main merged into the branch: the reviewed head is still in history.
         return _rebased_review(prior_base, candidate, base_sha, reviewed_oid, on_no_baseline)
     return anchor
+
+
+_GIT_NOT_AN_ANCESTOR_EXIT = 1
 
 
 def _rebased_review(
@@ -923,9 +870,10 @@ def _rebased_review(
     try:
         follow_up.run_git(["merge-base", "--is-ancestor", old_base, base])
     except subprocess.CalledProcessError as error:
-        # Exit 1 is git's answer "not an ancestor"; above 1 it could not answer.
         on_no_baseline(
-            "rebase_base_not_descendant" if error.returncode == 1 else "rebase_compare_failed"
+            "rebase_base_not_descendant"
+            if error.returncode == _GIT_NOT_AN_ANCESTOR_EXIT
+            else "rebase_compare_failed"
         )
         return None
     except (OSError, RuntimeError):
@@ -1026,7 +974,7 @@ def _patch_identity(patch: bytes) -> tuple[bytes, tuple[bytes, ...]]:
     ids = result.splitlines()
     if len(ids) != 1:
         raise ValueError("Expected a patch ID for exactly one file")
-    # Patch IDs ignore hunk offsets, including a move to identical context.
+    # Constraint: git patch-id ignores hunk offsets.
     offsets = tuple(
         line.split(b" @@", 1)[0] for line in patch.split(b"\n") if line.startswith(b"@@ ")
     )
@@ -1131,10 +1079,7 @@ def _local_commits_since(*, base_sha: str, head_sha: str) -> tuple[ReviewCommit,
 def _local_convergence_routing(
     *, branch_base: str | None, reviewed: str
 ) -> LocalConvergenceRouting:
-    # Read routing from the branch merge base, never from the working tree or a
-    # prior reviewed commit on the same branch, so unmerged changes cannot relax
-    # their own review. Without a branch base or a config file at it, fall back
-    # to package defaults.
+    # Constraint: unmerged changes must not relax their own review.
     if branch_base is None:
         return LocalConvergenceRouting()
     config = _git_output(["show", f"{branch_base}:.review-workflow.toml"])
@@ -1228,7 +1173,7 @@ def _choose_rung(
 
     harness = bool(os.environ.get("HARNESS_AGENT_DRIVER"))
     if harness and exclude:
-        # The harness names the Codex model it runs, so ladder failover does not apply.
+        # Constraint: the agent harness runs only the Codex model it names.
         return None, None
     blocks: list[driver_quota.QuotaBlock] = []
 
@@ -1241,7 +1186,6 @@ def _choose_rung(
             blocks=blocks,
         )
 
-    # The harness reviews in Codex's place, with the model it names.
     rung, notes = ladder.first_usable(
         models.preferred,
         driver=driver or ("codex" if harness else None),
@@ -1393,10 +1337,6 @@ def _hand_off_to_in_session_review(
         _echo_driver_quota_block(block)
     click.echo("", err=True)
     if manifest.review_origin != "ci":
-        # The driver stamped earlier never finished this packet, and
-        # the attribution rides into local-validation.json, the run ledger, and
-        # the summary's "Final pass" line. The manual reviewer completing the
-        # packet owns the review.
         manifest.review_driver = "manual"
         _stamp_manifest_rung(manifest, packet_dir, None)
     if manifest.review_origin == "ci":
@@ -1724,19 +1664,10 @@ def _finalize_local_review(
         markdown_output.unlink(missing_ok=True)
     report = decline_failure or local_validate.validate_packet(packet_dir, dismissals=dismissals)
     validation_payload = report.model_dump_json(indent=2, exclude_unset=True)
-    # The packet directory is normally the caller's own; a mistyped
-    # --packet-dir would otherwise crash here on the first write, exiting
-    # outside the documented band instead of reporting the missing manifest
-    # the validation report already describes.
     validation_json.parent.mkdir(parents=True, exist_ok=True)
     validation_json.write_text(validation_payload)
 
     if local_validate.evidence_incomplete(report):
-        # The ledger records EVERY local review attempt, including the ones
-        # that produced no evidence. Without it, a broken run would leave no
-        # record at all. It gets no summary, so nothing downstream can
-        # mistake it for a review; the validation report it is built from
-        # carries a null verdict.
         review_run = run_artifact.write_review_run(
             packet_dir=packet_dir,
             summary=report,
@@ -1757,8 +1688,6 @@ def _finalize_local_review(
     review_run = summary.review_run
     assert review_run is not None, "write_summary records the run it summarizes"
     _publish_review_run(review_run)
-    # Findings are not a failure: the review ran. ``summary.valid`` (the
-    # verdict) is carried by the packet alone — see the exit code contract.
     return FinalizeResult(report=report, summary=summary, exit_code=EXIT_SUCCESS)
 
 
@@ -1903,9 +1832,6 @@ def local_validate_command(
     if json_output is not None:
         json_output.write_text(payload)
     click.echo(payload)
-    # ``valid`` tracks the VERDICT (approve), not the evidence. Only a packet
-    # that lost its evidence is a failure here; a complete changes-requested
-    # packet is a review that ran, and exits 0 like any other.
     if local_validate.evidence_incomplete(report):
         _exit(EXIT_EVIDENCE_INCOMPLETE, detail=_validation_pointer(json_output))
 
@@ -2036,10 +1962,10 @@ def _resolve_post_head_sha(
             return candidate
         resolved = _git_output(["rev-parse", "--verify", f"{candidate}^{{commit}}"]).strip()
         return resolved or candidate
-    # Head-only packets (produced without review_tree_sha) keep their recorded head
-    # unless the caller explicitly overrides --head, so advancing HEAD never stamps
-    # an unreviewed commit.
-    if manifest is not None and not manifest.review_tree_sha and manifest.head_sha:
+    keeps_recorded_head = (
+        manifest is not None and not manifest.review_tree_sha and bool(manifest.head_sha)
+    )
+    if keeps_recorded_head:
         return None
     return _git_output(["rev-parse", "--verify", "HEAD^{commit}"]).strip() or None
 
@@ -2624,9 +2550,6 @@ def _execute_scripted_local_review(
     known_pr_head_sha: str | None = None,
     antigravity_bin: str = "agy",
 ) -> local_summary.LocalSummary | None:
-    # A run with no usable rung cannot review. Note it now, so nothing below
-    # pays to rediscover it, but keep going: building the packet needs no
-    # driver, and the fallback reviews the packet.
     models = _load_ladder()
     rung, quota_block = _choose_rung(
         models,
@@ -2641,9 +2564,6 @@ def _execute_scripted_local_review(
     resolved_pr = pr_number
     target: ReviewTarget
     if tree_sha_arg is not None or head_sha_arg is not None:
-        # Cacheable task mode: caller passed explicit --tree/--base. If a PR
-        # number is also available, keep that PR identity so prior review
-        # comments/statuses can drive follow-up/no-op classification.
         local_head = _git_output(["rev-parse", "HEAD"]).strip()
         if head_sha_arg is not None and local_head and local_head != head_sha_arg:
             raise click.ClickException(
@@ -2662,15 +2582,6 @@ def _execute_scripted_local_review(
             target = PrTarget(pr_number=resolved_pr, head_sha=remote_head, base_ref=base_ref)
         else:
             resolved_base_sha = _resolve_base_sha(base_ref)
-            # Key the convergence baseline on the branch (head-independent),
-            # not on the (base, head) pair. The pair is unique per commit, so a
-            # diff-<base>-<head> target_id makes every fix-iteration a fresh
-            # `mode: first` full review — the baseline lookup
-            # (latest_artifact_for_target) never finds the prior review in this
-            # branch's lineage, so convergence (delta-only re-review against
-            # the last reviewed head) can never engage. A detached HEAD with no
-            # PR falls back to the diff-keyed id, so no prior is found and the
-            # review runs full.
             branch_name = _git_output(["branch", "--show-current"]).strip()
             if branch_name:
                 target = BranchTarget(
@@ -2712,10 +2623,6 @@ def _execute_scripted_local_review(
             head_sha = local_head
 
     if resolved_pr is not None:
-        # A pull-request review answers for the pushed head, and the verdict is
-        # published against that commit. Staged work sits on top of it and
-        # nobody else can see it, so reviewing it here would attest to a tree
-        # the pull request does not carry.
         pushed_tree = _git_output(["rev-parse", f"{head_sha}^{{tree}}"]).strip()
         if pushed_tree and pushed_tree != reviewed_tree:
             raise click.ClickException(
@@ -2740,10 +2647,6 @@ def _execute_scripted_local_review(
         packet_dir=packet_dir,
         driver_is_blocked=rung is None,
     )
-    # Run command specialists before triage and before any driver handoff.
-    # Under GITHUB_ACTIONS=true, _run_command_specialists stops before model
-    # calls start. Local runs write command results before any model driver
-    # check so in-session finalization still has them.
     command_exit = _run_command_specialists(
         manifest=manifest,
         packet_dir=packet_dir,
@@ -2766,7 +2669,6 @@ def _execute_scripted_local_review(
             dismissals=dismiss_finding,
         )
         _exit(command_exit, detail=_validation_pointer(validation_json))
-    # Neither the handoff nor a packet with no reviewers launches a driver.
     if rung is not None and manifest.kind != "none":
         claude_bin, codex_bin, antigravity_bin = _prepare_driver_bins(
             rung.driver,
@@ -2791,22 +2693,9 @@ def _execute_scripted_local_review(
         )
     elif triage_enabled and rung is not None:
         click.echo("triage skipped: packet kind is not specialist.")
-    # Stamp cache-neutral producer provenance into the packet so a later CI
-    # cache hit can report the producing driver and execution environment.
-    # Coverage stays nondeterministic because triage is a model call and the
-    # driver is out of the Moon cache key, so the manifest and triage audit
-    # record the producing driver. This runs after triage so triage's
-    # manifest rewrite cannot drop the attribution, and mid-run failover
-    # restamps on each rung switch.
     manifest.review_origin = "ci" if os.environ.get("GITHUB_ACTIONS") == "true" else "local"
     _stamp_manifest_rung(manifest, packet_dir, rung)
-    # A `none` packet has no reviewers to run, so the driver's quota is
-    # irrelevant to it: it validates to approve on its own. Refusing the one
-    # case that provably needs no driver would be the wrong place to stop.
     if (rung is None or quota_block is not None) and manifest.kind != "none":
-        # Triage was skipped or never completed, so the packet still carries
-        # the full routed specialist set — broader coverage than a triaged
-        # run, which is the safe direction to fail in.
         _hand_off_to_in_session_review(block=quota_block, manifest=manifest, packet_dir=packet_dir)
     if rung is None:
         review_exit = 0
@@ -2831,21 +2720,8 @@ def _execute_scripted_local_review(
         dismissals=dismiss_finding,
     )
     summary = result.summary
-    # A reviewer failure (13) or trust violation (12) is the CAUSE; the
-    # finalizer's evidence-incomplete (11) is only its downstream symptom. Report
-    # the cause, so "the review tooling broke" never reads as "the review has
-    # something to say".
     exit_code = review_exit or result.exit_code
     if exit_code:
-        # A driver that ran out of quota mid-fan-out leaves the same wreckage
-        # as broken machinery. It is marked by now, so name the real cause —
-        # and the packet is still on disk, so offer the same fallback.
-        #
-        # Never over a trust violation, though: that exit means a reviewer
-        # edited tracked source, so the packet is exactly what we refuse to
-        # trust. Handing it on would turn "output not trusted" into an
-        # instruction to finalize it. The validation pointer rides along
-        # either way — the partial results and their errors are still there.
         quota_block = (
             None
             if exit_code == EXIT_TRUST_VIOLATION or rung is None
@@ -2982,8 +2858,6 @@ def _execute_local_follow_up(
     )
     tried_rungs: set[ladder.Rung] = {rung} if rung is not None else set()
     if rung is None:
-        # Not the in-session handoff: its recipe ends in `local finalize`,
-        # which writes the ledger this pass must stay out of.
         if quota_block is not None:
             _echo_driver_quota_block(quota_block)
         _exit(EXIT_DRIVER_QUOTA_EXHAUSTED)
@@ -3100,8 +2974,6 @@ def _record_command_specialist_failure(
 def _claude_oauth_token(repo_cwd: Path) -> str | None:
     """The subscription OAuth token Claude reviewers run with, if one is configured."""
 
-    # Read only for reviewer subprocesses so ambient workers in the same shell
-    # do not inherit it.
     if token := os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"):
         return token
     token_dir = os.environ.get("AGENT_IDENTITY_KEY_DIR") or (
@@ -3160,8 +3032,7 @@ def _command_specialist_env(
         "REVIEW_PREFERRED": preferred,
         "REVIEW_LIGHT_PREFERRED": light_preferred,
     }
-    # The credentials the built-in reviewers authenticate with, and nothing
-    # else: the key directory itself also holds the GitHub identity.
+    # Constraint: the agent identity key directory also holds the GitHub identity.
     if oauth_token := _claude_oauth_token(cwd):
         env["CLAUDE_CODE_OAUTH_TOKEN"] = oauth_token
     if codex_home := os.environ.get("CODEX_HOME"):
@@ -3582,8 +3453,7 @@ def _run_codex_reviewers(
         list(tasks) if tasks is not None else _scripted_review_tasks(manifest, packet_dir)
     )
     if os.environ.get("HARNESS_AGENT_DRIVER"):
-        # The harness runs only the Codex model it declares. Skipping clarity loses its
-        # model-judged findings; the wh-clauses repo policy still gates the patterned ones.
+        # Constraint: the agent harness runs only the Codex model it names.
         resolved_tasks = [task for task in resolved_tasks if specialist_of(task.name) != CLARITY]
     if not resolved_tasks:
         click.echo("No Codex reviewer needed for this review.")
@@ -3804,10 +3674,6 @@ def _reviewer_read_root(manifest: local_packet.PacketManifest, *, repo: Path) ->
     """
     with tempfile.TemporaryDirectory(prefix="review-read-root-") as tree:
         if manifest.kind == "specialist":
-            # The reviewed tree, not the head: staged work is reviewed on the
-            # commit it will sit on top of, so a read root built from that
-            # commit would show the specialist the files as they were before
-            # the change it is reviewing.
             _extract_tree(
                 manifest.review_tree_sha or manifest.head_sha,
                 repo=repo,
@@ -3822,7 +3688,7 @@ def _ignore_mise_config(environment: dict[str, str], read_root: Path) -> dict[st
     root = str(read_root.resolve())
     return {
         **environment,
-        # Trusting the reviewed tree's mise config would load its tools and environment.
+        # Constraint: mise loads tools and environment from any config it trusts.
         "MISE_IGNORED_CONFIG_PATHS": os.pathsep.join(filter(None, (ignored, root))),
     }
 
@@ -3906,10 +3772,6 @@ def _run_triage_step(
         click.echo("triage skipped: no specialist candidates.")
         return manifest
 
-    # write_packet clears these on every rebuild, so the only stale copies
-    # reachable here belong to an earlier triage over the SAME packet. Clear
-    # them anyway: the "did the subprocess write a result?" check below would
-    # otherwise accept a previous attempt's answer for this run.
     triage_prompt = packet_dir / "triage-prompt.md"
     triage_result = packet_dir / "triage-result.json"
     triage_audit = packet_dir / "review-triage.json"
@@ -3937,10 +3799,6 @@ def _run_triage_step(
         schema=json.dumps(triage_module.TriageAnswer.model_json_schema()),
     )
     click.echo(f"Running 1 {review_driver} triage step.")
-    # Snapshot worktree state around the triage subprocess. Triage runs
-    # with the same sandbox as reviewers, so it can edit tracked files;
-    # the reviewer dispatcher's snapshot runs AFTER triage and would
-    # silently baseline any triage edits as expected state.
     tracked_state_before = _tracked_worktree_state(cwd)
     if review_driver == "claude":
         result = _run_claude_review_task(
@@ -4011,16 +3869,8 @@ def _run_triage_step(
     if audit is None:
         click.echo("triage produced no audit payload; falling back.")
         return manifest
-    # Record which driver made this coverage decision. Triage is an LLM call
-    # run with review_driver, and the driver is out of the cache key, so the
-    # engaged/skipped set in this audit is driver-dependent — surface which
-    # driver produced it rather than leaving the choice unattributed.
     audit.driver = review_driver
     if not audit.engaged:
-        # Triage had candidates to decide on and engaged none. Fall back loud to
-        # the unfiltered set even when fixed specialists would still run, because
-        # an all-skipped candidate verdict is more often a triage misfire than a
-        # real signal to skip every candidate.
         triage_audit.write_text(audit.model_dump_json(indent=2, exclude_unset=True))
         click.echo("triage engaged no specialists; falling back to unfiltered specialist set.")
         return manifest
@@ -4126,8 +3976,7 @@ def _codex_reviewer_home() -> Iterator[Path]:
     try:
         for name in ("auth.json", "config.toml"):
             if (user_home / name).exists():
-                # Linked, not copied: a token refresh rotates the refresh token,
-                # and a copy would leave the user's own login holding a spent one.
+                # Constraint: a Codex token refresh rotates the refresh token in place.
                 (home / name).symlink_to(user_home / name)
         yield home
     finally:
@@ -4158,7 +4007,6 @@ def _driver_bins(review_driver: str, *, claude_bin: str, codex_bin: str) -> tupl
 
     if review_driver == "claude":
         return _pinned_driver_bin(claude_bin), codex_bin
-    # A harness driver runs in Codex's place, so Codex never launches.
     if os.environ.get("HARNESS_AGENT_DRIVER"):
         return claude_bin, codex_bin
     return claude_bin, _pinned_driver_bin(codex_bin)
@@ -4171,8 +4019,7 @@ def _pinned_driver_bin(bin_name: str) -> str:
         return bin_name
     package_root = Path(__file__).resolve().parents[2]
     if (package_root / "mise.toml").is_file():
-        # Asked here, in the checkout that trusts the pin: on PATH, a mise shim
-        # would resolve in the reviewer's read root, whose config mise refuses.
+        # Constraint: a mise shim resolves in the reviewer's read root, whose config mise refuses.
         command = ["mise", "-C", str(package_root), "which", bin_name]
         try:
             return subprocess.run(
@@ -4181,23 +4028,26 @@ def _pinned_driver_bin(bin_name: str) -> str:
         except (OSError, subprocess.CalledProcessError) as exc:
             detail = getattr(exc, "stderr", None) or exc
             raise click.ClickException(f"`{shlex.join(command)}` failed: {detail}") from exc
+    return _driver_bin_outside_mise_shims(bin_name)
 
-    # Wheel installs (for example via uvx) ship no mise.toml beside the package.
-    # A shim must never be returned: it resolves in the reviewer's read root,
-    # whose config mise refuses as untrusted.
+
+def _driver_bin_outside_mise_shims(bin_name: str) -> str:
     shim_dirs: set[Path] = set()
     mise = shutil.which("mise")
     if mise:
-        # A neutral cwd, so no project config decides what mise resolves.
-        with tempfile.TemporaryDirectory(prefix="review-driver-mise-") as mise_cwd:
+        with tempfile.TemporaryDirectory(prefix="review-driver-mise-") as neutral_cwd:
             resolved = subprocess.run(
-                [mise, "which", bin_name], cwd=mise_cwd, check=False, capture_output=True, text=True
+                [mise, "which", bin_name],
+                cwd=neutral_cwd,
+                check=False,
+                capture_output=True,
+                text=True,
             )
             if resolved.returncode == 0 and resolved.stdout.strip():
                 return resolved.stdout.strip()
             doctor = subprocess.run(
                 [mise, "doctor", "--json"],
-                cwd=mise_cwd,
+                cwd=neutral_cwd,
                 check=False,
                 capture_output=True,
                 text=True,
@@ -4231,14 +4081,14 @@ def _pinned_driver_bin(bin_name: str) -> str:
 def _codex_executable_dir(codex_bin: str) -> str | None:
     """The directory of the native binary :code:`codex_bin` runs as, or :data:`None`."""
 
-    # Asked of Codex, not resolved on PATH: npm's codex is a launcher.
+    # Constraint: npm's codex is a launcher, not the native binary.
     try:
         try:
             output = subprocess.check_output(
                 [codex_bin, "doctor", "--json"], text=True, stderr=subprocess.DEVNULL, timeout=60
             )
         except subprocess.CalledProcessError as failed:
-            # A failing check elsewhere, such as the network, still reports the install.
+            # Constraint: a failing codex doctor check still reports the install.
             output = failed.output
         report = json.loads(output)
         return str(Path(report["checks"]["installation"]["details"]["current executable"]).parent)
@@ -4284,7 +4134,7 @@ def _run_codex_review_task(
     name = task.name
     prompt_path = task.prompt_path
     result_path = task.result_path
-    # Absolute: Codex resolves the path against its own working directory, the read root.
+    # Constraint: Codex resolves relative paths against the read root.
     last_message_path = (logs_dir / f"{name}.last-message.md").resolve()
     schema_path = (logs_dir / f"{name}.schema.json").resolve()
     schema_path.write_text(task.schema)
@@ -4355,13 +4205,8 @@ def _run_codex_review_task(
         command = [driver_bin, "--request", str(request_path)]
         subprocess_input = None
     else:
-        # A named permission profile, not --sandbox: the built-in sandbox modes
-        # restrict writes only and leave the whole disk readable. This profile
-        # reads system binaries and the read root, and writes nothing; Codex
-        # itself writes the last message. macOS still lets any sandbox read /tmp.
-        # On Linux the sandbox starts every shell command through Codex's own
-        # binary, which :minimal omits when it is installed under the home
-        # directory; without that grant no command starts.
+        # Constraint: Codex's --sandbox modes restrict only writes, never reads.
+        # Constraint: on Linux, Codex runs shell commands through its own binary, outside :minimal.
         readable = '":minimal"="read", ":workspace_roots"={"."="read"}'
         executable_dir = _codex_executable_dir(codex_bin)
         if executable_dir:
@@ -4372,8 +4217,7 @@ def _run_codex_review_task(
             "--cd",
             str(read_root),
             "--skip-git-repo-check",
-            # Codex reports its token split only in its NDJSON event stream;
-            # --output-last-message still writes the final structured answer.
+            # Constraint: Codex reports token usage only in its --json event stream.
             "--json",
             "-c",
             'default_permissions="review"',
@@ -4391,7 +4235,7 @@ def _run_codex_review_task(
         if reasoning_effort:
             command.extend(["-c", f"model_reasoning_effort={reasoning_effort}"])
         command.extend(["--model", codex_model])
-        # A fresh home would install enabled plugins from the linked config.
+        # Constraint: Codex installs the linked config's enabled plugins into a fresh home.
         command.extend(["--disable", "plugins", "-"])
         subprocess_input = prompt
         environment = _ignore_mise_config(
@@ -4432,8 +4276,7 @@ def _run_codex_review_task(
         (logs_dir / f"{name}.stderr.log").write_text(completed.stderr)
         if not driver_bin and completed.returncode == 0 and last_message_path.exists():
             message = last_message_path.read_text()
-            # The schema binds the model's answer. A run Codex could not complete
-            # leaves Codex's own account here instead, which is no result.
+            # Constraint: an incomplete Codex run writes its own non-JSON account here.
             try:
                 json.loads(message)
             except json.JSONDecodeError:
@@ -4447,9 +4290,7 @@ def _run_codex_review_task(
         name=name,
         returncode=completed.returncode,
         result_path=result_path,
-        # stdout trails the two the reviewer uses to explain itself, so the
-        # quoted excerpt is unchanged; it is here because a driver's refusal
-        # is not guaranteed to pick a stream.
+        # Constraint: a driver's refusal may land on stdout or stderr.
         reason_paths=(
             last_message_path,
             logs_dir / f"{name}.stderr.log",
@@ -4522,9 +4363,6 @@ def _reviewer_outcome(
             exit_code = EXIT_SUBPROCESS_FAILURE
     quota_block = False
     if exit_code != 0:
-        # Only a reviewer that failed can have hit its quota. A reviewer that
-        # answered may have been reading code about quotas, and must never
-        # take its own driver out of commission.
         quota_block = _note_driver_quota(driver, reason_paths)
     return ReviewerOutcome(
         name=name,
@@ -4573,9 +4411,7 @@ def _run_claude_review_task(
     if read_root is None:
         tools = ["--tools", ""]
     else:
-        # dontAsk refuses every call that would need approval, and a read
-        # outside the working directory is one. Running out of turns exits
-        # non-zero with no result, which validation reports.
+        # Constraint: Claude's dontAsk refuses reads outside the working directory.
         tools = [
             "--tools",
             "Read,Glob,Grep",
@@ -4589,16 +4425,10 @@ def _run_claude_review_task(
         claude_bin,
         *tools,
         "--no-session-persistence",
-        # No setting source at all. The working directory is PR-controlled, and
-        # its .claude/settings.json can declare hooks that run shell commands
-        # with the review job's tokens. The user source carries one person's
-        # CLAUDE.md, whose instructions can push an answer off its contract.
+        # Constraint: Claude setting sources load PR-controlled hooks and personal CLAUDE.md files.
         "--setting-sources",
         "",
-        # No --mcp-config accompanies this, so the reviewer loads no MCP server
-        # at all. Without it the child reads the project's .mcp.json and starts
-        # every server there, whose startup shells out to the repo's env loader
-        # and resolves each 1Password reference in .env.local.
+        # Constraint: Claude otherwise starts every .mcp.json server, resolving 1Password secrets.
         "--strict-mcp-config",
     ]
     command.extend(["--model", claude_model])
@@ -4609,14 +4439,14 @@ def _run_claude_review_task(
     _discard_stale_task_logs(logs_dir, name)
     click.echo(f"[{name}] reviewer started", err=False)
     _start = _time.monotonic()
-    # Auto memory is one person's notes, and no setting source turns it off.
+    # Constraint: only this variable turns off Claude's auto memory, the local user's personal notes.
     environment = {**os.environ, "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
     if read_root is not None:
         environment = _ignore_mise_config(environment, read_root)
     oauth_token = _claude_oauth_token(repo_cwd)
     if oauth_token:
         environment["CLAUDE_CODE_OAUTH_TOKEN"] = oauth_token
-        # -p always prefers an API key, which bills per call.
+        # Constraint: claude -p prefers ANTHROPIC_API_KEY, which bills per call.
         environment.pop("ANTHROPIC_API_KEY", None)
     try:
         attempts = _claude_answer(command, prompt, cwd=cwd, env=environment, name=name)
@@ -4642,9 +4472,6 @@ def _run_claude_review_task(
     completed = attempts[-1]
     (logs_dir / f"{name}.stdout.log").write_text(completed.stdout)
     (logs_dir / f"{name}.stderr.log").write_text(completed.stderr)
-    # Only write a result the reviewer actually produced. Leaving the file
-    # absent puts a run with no answer on the same missing-result path as
-    # Codex, where the driver's own reason is quoted.
     answer = _claude_structured_output(completed.stdout)
     if completed.returncode == 0 and answer is not None:
         result_path.write_text(json.dumps(answer, indent=2))
@@ -4792,12 +4619,8 @@ def _run_antigravity_review_task(
     return outcome, parsed.model
 
 
-# An architecture review of a few hundred lines runs to tens of turns; hitting
-# the cap ends the review with no verdict.
 _READING_REVIEWER_MAX_TURNS = 60
 
-# Clarity adds a reviewer per changed file, so a large change would otherwise
-# start dozens of agent processes at once.
 MAX_PARALLEL_REVIEWERS = 12
 
 
@@ -5054,9 +4877,6 @@ def triage_apply(*, packet_dir: Path, result_path: Path | None) -> None:
     manifest_path = packet_dir / "manifest.json"
     manifest = local_packet.PacketManifest.model_validate_json(manifest_path.read_text())
     if manifest.kind != "specialist":
-        # Follow-up and no-review packets do not fan out specialists, so
-        # triage is structurally inapplicable. Exit cleanly so callers can
-        # wire triage unconditionally without branching on packet kind.
         click.echo(f"triage is a no-op for kind={manifest.kind!r}")
         return
 
@@ -5162,8 +4982,7 @@ def _prefetch_pr_payload(
     *, repo: str, pr_number: int, head_sha: str, diff: str | None = None
 ) -> local_packet.PrPayload:
     rest = json.loads(run_gh(["api", f"repos/{repo}/pulls/{pr_number}"]))
-    # The packet keeps the field names gh pr view gave it; readers of a
-    # pr-payload.json already written depend on them.
+    # Constraint: written and cached pr-payload.json files use gh pr view's field names.
     pr = follow_up.PrSummary(
         title=rest["title"],
         body=rest.get("body") or "",
@@ -5429,9 +5248,6 @@ def required_evaluate(
     timeout_seconds: int,
     poll_seconds: int,
 ) -> None:
-    # The gate prints its own reason as it decides. Its rejection gets a code of
-    # its own rather than borrowing 1, which would give that code a second
-    # meaning the contract could not state.
     if required_module.gate(
         repository=repo,
         pr_number=pr_number,
@@ -5512,10 +5328,6 @@ def _context_payload(
         target_type=target_type or ("pr" if pr_number is not None else None),
         branch=branch,
         base_sha=base_sha,
-        # The merge base this pass was taken against, which `base_sha` stops
-        # being as soon as a convergence pass anchors on what was reviewed
-        # before. The next pass compares it to decide whether that anchor still
-        # bounds the branch's own work.
         branch_base_sha=branch_base_sha,
         review_tree_sha=review_tree_sha,
         head_sha=head_sha,

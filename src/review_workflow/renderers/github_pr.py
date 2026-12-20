@@ -86,13 +86,6 @@ def build_summary(
     follow_up_needs_full_review: tuple[DecidedThread, ...] = (),
 ) -> str:
     blocking_count = sum(1 for finding in findings if finding.blocking)
-    # ``verdict`` is the authoritative packet verdict when the caller supplies
-    # it (the local-post path passes ``summary["verdict"]``). Follow-up packets
-    # carry no findings, so a findings-only recompute would always read
-    # ``approve`` even when open threads make the real verdict
-    # changes-requested — the contradiction the formal PR Review then exposes
-    # (#2368). Fall back to the findings/synthesis recompute only when no
-    # authoritative verdict is given.
     if verdict is None:
         verdict = "changes-requested" if blocking_count or missing or unparseable else "approve"
         if synthesis and synthesis.get("verdict") == "changes-requested":
@@ -479,10 +472,7 @@ def comment_position(
     matching_sides = {candidate.side for candidate in matching}
     if len(matching_sides) == 1:
         return matching[0]
-    # Fallback: when sides remain ambiguous, prefer RIGHT (the post-change
-    # line). Reviewers cite NEW line numbers in their findings, so RIGHT is
-    # almost always the intended side. Better to inline-comment on the new
-    # line than gracefully degrade to a text-list note.
+    # Constraint: reviewers cite post-change line numbers, which GitHub calls the RIGHT side.
     right_candidates = [c for c in candidates if c.side == "RIGHT"]
     if right_candidates:
         return right_candidates[0]

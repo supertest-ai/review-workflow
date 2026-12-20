@@ -166,7 +166,6 @@ def test_security_symlinked_ledger_file_and_ancestor_dir_cannot_spoof_approval(
         is False
     )
 
-    # A symlinked directory inside the ledger, leading to a forged run, is rejected too.
     (target_dir / run_artifact.PACKET_ARTIFACT_NAME).unlink()
     (ledger_root / "pr-48" / tree_sha).rename(tmp_path / "moved-aside")
     (ledger_root / "pr-48" / tree_sha).symlink_to(forged.parent.parent)
