@@ -692,6 +692,40 @@ def _ledger_entry(run: ReviewRun, path: Path) -> LedgerEntry:
     )
 
 
+def recorded_declines(
+    *, target: object, branch: str | None, ledger_root: Path
+) -> list[tuple[str, DismissedFinding]]:
+    """Every decline recorded against a review target, each with the tree or head it answered.
+
+    A branch target's base is part of its key, so a rebase starts a new one; the declines of
+    every target recorded for the branch are its declines. An unreadable record is skipped.
+    """
+
+    paths = (
+        sorted(ledger_root.glob(f"pr-*/*/*/{PACKET_ARTIFACT_NAME}"))
+        if branch
+        else _target_entry_paths(target, ledger_root)
+    )
+    reviewed_dirs: set[Path] = set()
+    for path in paths:
+        if branch:
+            try:
+                run = ReviewRun.model_validate_json(path.read_text())
+            except (OSError, ValidationError):
+                continue
+            if run.target_type != "branch" or run.branch != branch:
+                continue
+        reviewed_dirs.add(reviewed_oid_dir_for(path))
+    declines: list[tuple[str, DismissedFinding]] = []
+    for reviewed_dir in sorted(reviewed_dirs):
+        try:
+            answers = load_dispositions(reviewed_dir)
+        except (OSError, ValidationError, UnicodeError):
+            continue
+        declines.extend((reviewed_dir.name, item) for item in answers if item.rationale.strip())
+    return declines
+
+
 def reviewed_oid_dir_for(ledger_artifact_path: Path) -> Path:
     """The directory of what a run reviewed, holding one of its run artifacts."""
 

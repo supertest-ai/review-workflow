@@ -3197,7 +3197,16 @@ def _run_command_specialists(
             codex_bin=codex_bin,
             antigravity_bin=antigravity_bin,
         )
+        declines = run_artifact.recorded_declines(
+            target=manifest.target_id or manifest.pr_number,
+            branch=manifest.branch if manifest.target_type == "branch" else None,
+            ledger_root=run_artifact.ledger_root_for(cwd),
+        )
         for name in names:
+            declines_path = Path(diff_dir) / f"{name}.declines.json"
+            declines_path.write_text(
+                json.dumps({"declines": _command_declines(declines, name)}), encoding="utf-8"
+            )
             spec = specs.get(name)
             if spec is None:
                 _record_command_specialist_failure(
@@ -3213,7 +3222,7 @@ def _run_command_specialists(
                 command=spec.command,
                 reviewed_tree=reviewed_tree,
                 cwd=cwd,
-                env=env,
+                env={**env, "REVIEW_DECLINES_PATH": str(declines_path)},
                 results_dir=results_dir,
                 logs_dir=logs_dir,
             ):
@@ -3227,6 +3236,27 @@ def _run_command_specialists(
         )
         return EXIT_TRUST_VIOLATION
     return EXIT_SUBPROCESS_FAILURE if failed else 0
+
+
+def _command_declines(
+    declines: list[tuple[str, run_artifact.DismissedFinding]], name: str
+) -> list[dict[str, object]]:
+    """The declines of one command specialist's findings, as REVIEW_DECLINES_PATH lists them."""
+
+    return [
+        {
+            "reviewed": reviewed,
+            "id": item.id,
+            "file": item.finding.file,
+            "line": item.finding.line,
+            "priority": item.finding.priority,
+            "title": item.finding.title,
+            "issue": item.finding.issue,
+            "rationale": item.rationale,
+        }
+        for reviewed, item in declines
+        if item.finding.specialist == name
+    ]
 
 
 def _task_has_valid_result(task: ReviewTask, manifest: local_packet.PacketManifest) -> bool:

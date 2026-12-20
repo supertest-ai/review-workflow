@@ -52,6 +52,14 @@ prompts, and driver settings:
 - `[prompts]` — repository-specific review rules, specialist overrides, and triage concerns.
 - `[gh]` — set `require_wrapper = true` to require `scripts/gh.sh` instead of bare `gh`.
 - `[claude]` — set `token_dir` to read `claude-oauth-token` for Claude reviewers.
+- `[[command_specialists]]` — repo-owned review commands (`name`, `paths`, `command`). Each
+  prints a `SpecialistAnswer` JSON object to stdout and gets `REVIEW_BASE_SHA`,
+  `REVIEW_TREE_SHA`, `REVIEW_DIFF_PATH`, `REVIEW_PREFERRED`, `REVIEW_LIGHT_PREFERRED`, and
+  `REVIEW_DECLINES_PATH`. That last file lists the author's earlier declines of this command's
+  findings on the same PR or branch, for the command to read:
+  `{"declines": [{"reviewed", "id", "file", "line", "priority", "title", "issue", "rationale"}]}`,
+  where `reviewed` is the tree or head the decline answered. Listing a decline changes nothing
+  about what blocks; only the command's own answer does.
 
 ## Development
 

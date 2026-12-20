@@ -267,7 +267,9 @@ from pathlib import Path
 cwd = Path.cwd().resolve()
 (cwd / "scratch-from-command.txt").write_text("isolated", encoding="utf-8")
 diff_path = Path(os.environ["REVIEW_DIFF_PATH"])
+declines = json.loads(Path(os.environ["REVIEW_DECLINES_PATH"]).read_text(encoding="utf-8"))
 payload = {{
+    "declines": declines,
     "cwd": str(cwd),
     "has_git": (cwd / ".git").exists(),
     "has_untracked_secret": (cwd / ".env").exists(),
@@ -332,13 +334,20 @@ print(json.dumps({{
     prior_manifest = json.loads((prior_packet / "manifest.json").read_text())
     for path in prior_manifest["prompt_paths"]:
         (prior_packet / "results" / f"{(prior_packet / path).stem}.json").write_text(NO_ISSUES)
-    (prior_packet / "results" / "system-map.json").write_text(NO_ISSUES)
+    drift = finding("src/app.py", 1, "medium", "Pass 4 duplicates the merge step.")
+    (prior_packet / "results" / "system-map.json").write_text(
+        json.dumps({"cannot_review": None, "findings": [drift.model_dump()]})
+    )
     assert (
         CliRunner()
         .invoke(cli.main, ["local", "finalize", "--packet-dir", str(prior_packet)])
         .exit_code
         == 0
     )
+    [declined] = json.loads((prior_packet / "local-summary.json").read_text())["findings"]
+    decline = ["local", "decline", "--packet-dir", str(prior_packet), "--finding", declined["id"]]
+    reason = "The merge step and pass 4 cover disjoint events."
+    assert CliRunner().invoke(cli.main, [*decline, "--reason", reason]).exit_code == 0
 
     repo.write("README.md", "# Repo\n\nSecond commit.\n")
     second_head = repo.commit("docs: second commit")
@@ -368,6 +377,8 @@ print(json.dumps({{
 
     assert result.exit_code == 0, result.output
     observed = json.loads(record_file.read_text(encoding="utf-8"))
+    [seen] = observed["declines"]["declines"]
+    assert (seen["id"], seen["reviewed"], seen["rationale"]) == (declined["id"], first_tree, reason)
     assert observed["has_git"] is False
     assert observed["has_untracked_secret"] is False
     assert not (repo.path / "scratch-from-command.txt").exists()
@@ -380,6 +391,7 @@ print(json.dumps({{
         "HOME",
         "PATH",
         "REVIEW_BASE_SHA",
+        "REVIEW_DECLINES_PATH",
         "REVIEW_DIFF_PATH",
         "REVIEW_LIGHT_PREFERRED",
         "REVIEW_PREFERRED",
