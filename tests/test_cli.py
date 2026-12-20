@@ -4375,6 +4375,7 @@ def test_codex_reviewer_behind_a_mise_shim_starts_in_a_read_root_holding_mise_co
     shim.chmod(0o755)
     # CI=true makes mise trust every config, which would hide the refusal.
     monkeypatch.delenv("CI", raising=False)
+    monkeypatch.chdir(tmp_path)
     logs_dir = tmp_path / "logs"
     logs_dir.mkdir()
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "user-home"))
