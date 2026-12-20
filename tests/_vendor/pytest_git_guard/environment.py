@@ -12,9 +12,6 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
     from pathlib import Path
 
-# Variables that can redirect repository discovery, object storage, refs, the
-# index, or configuration away from a subprocess's cwd. Their presence at
-# pytest startup is always a caller bug.
 REDIRECTING_GIT_ENV_KEYS = (
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -33,9 +30,6 @@ REDIRECTING_GIT_ENV_KEYS = (
     "GIT_CONFIG_COUNT",
 )
 
-# Additional process controls that a hermetic fixture must neutralize. These
-# are not startup errors because developers legitimately set some of them in a
-# normal shell, but tests must not inherit them.
 SANDBOXED_GIT_ENV_KEYS = (
     *REDIRECTING_GIT_ENV_KEYS,
     "GIT_CONFIG_NOSYSTEM",

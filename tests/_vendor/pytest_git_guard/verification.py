@@ -27,8 +27,6 @@ def verify_command(repo_root: Path, command: list[str]) -> int:
     with ExitStack() as stack:
         temporary = stack.enter_context(tempfile.TemporaryDirectory(prefix="pytest-git-guard-"))
         hostile = HostileGitEnvironment.create(Path(temporary) / "hostile")
-        # ExitStack runs every callback even if an earlier verifier fails, so
-        # sentinel damage can never suppress the hosting-checkout assertion.
         stack.callback(fingerprint.verify)
         stack.callback(hostile.verify)
         result = subprocess.run(

@@ -57,12 +57,6 @@ from pathlib import Path
 
 from pytest_git_guard.environment import git_tool_env
 
-# ``user.*`` earns its place alongside the repository-shape keys because a write
-# there is invisible in every other channel this fingerprint watches — the
-# working tree, the index and the refs are all untouched — while every later
-# commit in the checkout silently carries somebody else's name. Matching it costs
-# nothing on the hot path: the filter runs only once the config bytes have
-# already moved.
 _SAFETY_KEYS = frozenset(
     {
         "core.bare",
@@ -74,9 +68,7 @@ _SAFETY_KEYS = frozenset(
     }
 )
 
-# (size, mtime_ns, inode). Git writes refs and config atomically via temp file
-# plus rename, so the inode alone changes on any rewrite — no content hashing,
-# and no cost proportional to file size.
+# Constraint: git rewrites refs and config by temp file and rename, so the inode changes on every rewrite.
 StatTriple = tuple[int, int, int]
 
 
@@ -101,17 +93,10 @@ def _stat(path: Path) -> StatTriple | None:
     return (info.st_size, info.st_mtime_ns, info.st_ino)
 
 
-# Git keeps these ref namespaces in the worktree's OWN git dir; everything else
-# — branches, tags, remotes, stash — is common storage shared by every worktree
-# of the repo. ``refs/worktree/*`` is the namespace ``scripts/wt-stash.sh``
-# writes to, which is why it must be covered.
+# Constraint: git keeps these ref namespaces in each worktree's own git dir, and scripts/wt-stash.sh writes refs/worktree.
 _PER_WORKTREE_REF_NAMESPACES = ("worktree", "bisect", "rewritten")
 
-# The one shared ref a session may never touch. A bare ``git stash`` writes here
-# and there is exactly one across the whole repo, so a stray one can strand or
-# clobber another worktree's in-progress work — the hazard wt-stash.sh exists
-# for. Watching it means a sibling's violation can redden us, which is a false
-# positive only in the sense that somebody really did break the rule.
+# Constraint: git keeps one refs/stash, shared by every worktree of the repo.
 _STASH_REF = "refs/stash"
 
 
@@ -252,7 +237,7 @@ def _read_staged_signature(checkout: Path) -> str | None:
 def _staged_baseline(checkout: Path) -> str | None:
     """The staged signature as of session start. Memoised — captured once.
 
-    Comparing against session start (rather than per-test capture) is what keeps
+    Comparing against session start (rather than per-test capture) keeps
     the hot path free: a per-test baseline would mean paying :code:`ls-files` on
     every test, which is the cost this whole module exists to avoid.
     """

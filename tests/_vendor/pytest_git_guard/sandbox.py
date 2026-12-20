@@ -25,7 +25,6 @@ def _contained(path: Path, root: Path, *, label: str) -> Path:
     return resolved
 
 
-# One `git init` per process per bare-ness, keyed by `bare`.
 _TEMPLATES: dict[bool, Path] = {}
 
 
@@ -38,7 +37,7 @@ def _initialized_template(bare: bool) -> Path:
     which is ~2ms of pure Python.
 
     The template lives under :code:`TMPDIR`, where :func:`pytest.TempPathFactory`
-    also puts :code:`tmp_path`. That is what makes the copy sound rather than
+    also puts :code:`tmp_path`. That makes the copy sound rather than
     merely fast: :code:`core.filemode`, :code:`core.ignorecase` and
     :code:`core.precomposeunicode` are probed at init time, so a template built
     on a different filesystem from its sandboxes could carry the wrong answers.
@@ -49,10 +48,7 @@ def _initialized_template(bare: bool) -> Path:
         return cached
     holder = Path(tempfile.mkdtemp(prefix="pytest-git-guard-template-")).resolve()
     atexit.register(shutil.rmtree, holder, ignore_errors=True)
-    # Built under the sandbox environment for the holder itself, so the system
-    # and user gitconfig cannot reach the template any more than they reach a
-    # sandbox — including GIT_TEMPLATE_DIR, which keeps git's own sample hooks
-    # out of every repository copied from this one.
+    # Constraint: git init reads the caller's gitconfig and GIT_TEMPLATE_DIR, so the template builds under the sandbox environment.
     env = sandbox_git_env(holder)
     path = holder / "repo"
     command = [git_binary(), "init", "--quiet", "--initial-branch=main"]
@@ -89,10 +85,6 @@ class GitSandbox:
             raise ValueError("repository path must stay beneath sandbox root, not equal it")
         env = sandbox_git_env(root, environ)
         path.parent.mkdir(parents=True, exist_ok=True)
-        # `dirs_exist_ok` because the repository path is routinely one the
-        # caller already holds — a `tmp_path`, or a tree a script under test
-        # populated before initializing it. The `git init` this copy replaced
-        # accepted an existing directory, and callers depend on that.
         shutil.copytree(_initialized_template(bare), path, symlinks=True, dirs_exist_ok=True)
         sandbox = cls(root=root, path=path, env=env, expected_bare=bare)
         sandbox.verify()
