@@ -26,12 +26,6 @@ def test_a_rendered_declaration_reads_back_with_the_values_it_was_given() -> Non
 
 
 def test_an_inexact_value_is_refused_before_it_reaches_a_pull_request() -> None:
-    """A short SHA renders nothing: CI would read the result as malformed.
-
-    There it costs a required job with no finding to act on, so the producer
-    is the place that has to fail.
-    """
-
     with pytest.raises(ValueError):
         required_marker.render(head="abc123", tree=TREE, base=BASE, task="1234abcd", packet=PACKET)
 
@@ -52,20 +46,11 @@ def test_a_body_with_no_declaration_is_not_an_error() -> None:
     ],
 )
 def test_a_body_that_disagrees_with_itself_is_refused(body: str) -> None:
-    """One packet is required, so a body offering a choice is not a declaration."""
-
     with pytest.raises(ValueError):
         required_marker.parse(body)
 
 
 def test_the_shell_entrypoint_runs_on_a_bare_interpreter(tmp_path: Path) -> None:
-    """The CI scripts call this as a script, with no virtualenv to import from.
-
-    Running it with the source tree on :code:`PYTHONPATH` and nothing else is what
-    those callers do, so a dependency added to this module would fail here
-    rather than on a runner.
-    """
-
     body = tmp_path / "body.md"
     body.write_text(f"## Review\n\n{_rendered()}\n")
     env = {

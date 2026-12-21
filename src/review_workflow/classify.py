@@ -24,7 +24,6 @@ if TYPE_CHECKING:
 
 ReviewMode = Literal["first", "follow_up", "escalated", "no_review", "ignored_event"]
 ReviewIntent = Literal["implementation-discovery", "implementation-convergence"]
-"""The reason a review runs, either discovering findings on a fresh head or converging on a fix."""
 ReviewVerdict = Literal["approve", "changes-requested"]
 AuthorityStatus = Literal["absent", "valid", "invalid"]
 EscalationTrigger = Literal[
@@ -116,8 +115,6 @@ class ReviewCommit:
 
 @dataclass(frozen=True)
 class LocalReview:
-    """The newest trusted local review comment for a head."""
-
     verdict: ReviewVerdict
     head_sha: str
     created_at: str
@@ -135,8 +132,6 @@ class AuthorityCandidateMetadata:
 
 @dataclass(frozen=True)
 class AuthorityVerification:
-    """Whether the original PR carries exact authenticated local-review authority."""
-
     status: AuthorityStatus
     reason: str
     candidates: tuple[AuthorityCandidateMetadata, ...] = ()
@@ -483,16 +478,6 @@ def classify_local_convergence(
     routing: LocalConvergenceRouting | None = None,
     anchor_in_history: bool = True,
 ) -> ReviewDecision:
-    """Classify a local review-loop continuation from a prior local review.
-
-    :param anchor_in_history: whether the anchor is a commit this branch still
-        contains. It is not after an amend, and then the commit subjects are
-        not evidence about the delta: :code:`git commit --amend` keeps the
-        subject of the commit being rewritten, so a message describing the
-        reviewed work is retained by a commit whose new content nobody has
-        read. Message-based suppression is withheld in that case.
-    """
-
     from review_workflow.routing import LocalConvergenceRouting
 
     routing = routing or LocalConvergenceRouting()
@@ -1117,19 +1102,13 @@ def _base_sha_for_latest_review(
 class ReviewAnchor:
     """The commit a review diffs against, and how this history came to hold it.
 
-    Both facts beyond the SHA are things only the resolver knows, and neither
-    survives being re-derived from the SHA downstream.
-
-    :param in_history: whether this branch still contains the anchor. An
-        amended one is deliberately absent, and a classifier reasoning from
-        commit messages needs to know: an amend keeps the subject of the commit
-        it rewrote, so those messages describe work already reviewed rather
-        than the change being classified.
-    :param established_by_replay: whether the reviewed series was replayed onto
-        this history and reproduced it. The replay separates an anchor equal
-        to the head — every commit on the branch proved to carry reviewed
-        content — from a caller simply handing back the head, which proves
-        nothing and must still be reviewed in full.
+    Attrs:
+        in_history: whether this branch still contains the anchor. An amended
+            anchor is not in history, though its commit message still
+            describes the reviewed work.
+        established_by_replay: whether replaying the reviewed series onto this
+            history reproduced it. Without that, an anchor equal to the head
+            SHA is not a usable baseline, so the whole change is reviewed.
     """
 
     sha: str
@@ -1144,27 +1123,6 @@ def resolve_review_anchor(
     known_commits: set[str] | None = None,
     allow_orphaned_anchor: bool = False,
 ) -> ReviewAnchor | None:
-    """The commit a review may diff against, given what it last reviewed.
-
-    Four outcomes: the candidate is still in this history and is used as-is; it
-    was amended in place and the caller can diff an orphan, so the orphan is
-    used; it was orphaned by a rebase but this history replays from what was
-    reviewed, so the replayed commit is used; or none holds and the caller must
-    review in full.
-
-    :param allow_orphaned_anchor: whether the caller can diff against a commit
-        this history no longer contains. Callers that ask git for the diff can;
-        the GitHub classifier cannot, because it locates the base inside an
-        API-supplied commit list and reads a base it does not find as nothing
-        having changed — which would hand a stale verdict to amended code.
-
-    Public because the answer does not depend on where the candidate came
-    from. A pull request reads it from GitHub review anchors and a local
-    branch reads it from the run ledger, but "is this still the history I
-    reviewed" is one question — and when only one caller asked it, the other
-    diffed against orphaned commits without noticing.
-    """
-
     if not candidate_sha:
         return None
     if known_commits is None:
@@ -1180,18 +1138,6 @@ def resolve_review_anchor(
 
 
 def _is_amended_in_place(candidate_sha: str, commits: tuple[ReviewCommit, ...]) -> bool:
-    """Whether this history rewrote the candidate without moving its base.
-
-    An author amends to answer a review finding, and an amend leaves the base
-    alone. The unchanged base makes the orphan a sound thing to diff against. The reviewer read the candidate's whole net diff from that base,
-    so the current head is that content plus the difference between the two
-    heads, and nothing can hide between them.
-
-    A moved base means a rebase instead, and there the orphan is not sound:
-    diffing against it would report everything :code:`main` landed in the
-    meantime as the author's own work. Those keep the replay.
-    """
-
     if not commits or not FULL_COMMIT_SHA_RE.fullmatch(candidate_sha):
         return False
     first_commit = commits[0].oid
@@ -1209,31 +1155,6 @@ def _replayed_rebase_anchor(
     reviewed_sha: str,
     commits: tuple[ReviewCommit, ...],
 ) -> str | None:
-    """Map an orphaned review SHA onto the rebased commit carrying its content.
-
-    A force-push may replace every commit object while preserving what the
-    reviewer read. Replaying the historical patches onto the current base and
-    requiring each resulting tree to equal its rebased counterpart proves that,
-    and proves it more exactly than comparing the patches themselves:
-    :code:`git patch-id` hashes context lines, so a rebase across a main commit
-    inside the reviewed hunk's own context window mints a different ID for an
-    unchanged result, and it ignores hunk positions, so the same edit applied
-    somewhere else collides.
-
-    The whole reviewed series has to replay, not a prefix of it. A review
-    attests to the net diff of the head it read, never to the intermediate
-    trees along the way: if one reviewed commit adds something a later one
-    takes back out, that content was never in what the reviewer saw. Anchoring
-    on the earlier commit after a conflict resurrected it would leave it behind
-    the convergence diff, approved by a review that never contained it.
-
-    Any missing object, merge commit, amended patch, reorder, dropped commit,
-    or hand-resolved conflict fails the replay and returns no anchor, so the
-    caller keeps the existing full-review fallback. An empty commit is the one
-    commit with no patch that does not fail: it changed nothing, so replaying
-    it is a no-op.
-    """
-
     if not commits or not FULL_COMMIT_SHA_RE.fullmatch(reviewed_sha):
         return None
     current_tip = commits[-1].oid
@@ -1271,24 +1192,6 @@ def _replayed_series_matches(
     historical_commits: tuple[str, ...],
     current_commits: tuple[str, ...],
 ) -> bool:
-    """Whether the historical patches reproduce these current commits exactly.
-
-    Each historical patch is applied to a scratch index seeded with the current
-    base, and the tree it writes must equal the current commit's own. The
-    three-way apply absorbs context that moved underneath the patch; the tree
-    comparison refuses anything the author actually changed, whitespace
-    included, because a differing byte is a differing blob.
-
-    Two kinds of commit yield no patch, and only one is a no-op. An empty
-    commit has none because it changed nothing, so replaying it changes
-    nothing either and the tree comparison after it still decides. A merge has
-    none because the combined diff is suppressed, and it proves nothing: the
-    series being replayed is :code:`rev-list` output, so its side parent's
-    commits were applied on the way here, and skipping the merge would leave
-    their content in the index while the reviewed head's tree never held it.
-    Merges fail, whatever their own tree says.
-    """
-
     if not historical_commits or len(historical_commits) != len(current_commits):
         return False
     current_base = _git_output_or_none(["rev-parse", f"{current_commits[0]}^"])
@@ -1350,20 +1253,6 @@ def _replayed_series_matches(
 
 
 def _is_empty_commit(commit_sha: str) -> bool:
-    """Whether this commit changed nothing, the way a claim commit does.
-
-    Exactly one parent, and a tree identical to it. Both conditions are
-    load-bearing, and the parent count is the subtle one: a merge whose tree
-    equals its first parent's still changed nothing *itself*, but the series
-    being replayed is :code:`rev-list` output, which also carries the commits
-    from its side parent. Those get applied, so skipping the merge leaves their
-    content in the index while the reviewed head's tree never held it. A
-    rewritten series that kept that content would then match an index nobody
-    reviewed. A merge is never empty here, whatever its tree says.
-
-    A root commit has no parent to be unchanged against, and is not empty.
-    """
-
     parents = _git_output_or_none(["rev-list", "--parents", "-n", "1", commit_sha])
     if parents is None:
         return False
@@ -1502,8 +1391,6 @@ def verify_pr_native_authority(
     comments: list[dict[str, Any]] | None = None,
     timeout_seconds: float | None = None,
 ) -> AuthorityVerification:
-    """Verify one exact local-review authority record on its original PR."""
-
     candidates = (
         [
             comment
@@ -1568,8 +1455,6 @@ def verify_declared_pr_native_authority(
     body: str | None = None,
     comments: list[dict[str, Any]] | None = None,
 ) -> AuthorityVerification:
-    """Verify the PR authority bound to its required packet declaration."""
-
     if body is None:
         payload = (
             cast(

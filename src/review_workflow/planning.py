@@ -23,13 +23,10 @@ if TYPE_CHECKING:
 DiffLoader = Callable[[str, str], tuple[tuple[ReviewChangedFile, ...], tuple[ReviewCommit, ...]]]
 RoutingLoader = Callable[[], LocalConvergenceRouting]
 NoBaselineReporter = Callable[[str], None]
-"""Told why a recorded prior cannot bound this pass."""
 
 
 @dataclass(frozen=True)
 class RebasedReview:
-    """The current branch patches that differ from the prior's patches."""
-
     base_sha: str
     files: tuple[ReviewChangedFile, ...]
     diff: str
@@ -37,7 +34,6 @@ class RebasedReview:
 
 
 AnchorResolver = Callable[[str], ReviewAnchor | RebasedReview | None]
-"""Resolve the reviewed object to a usable anchor or a bounded rebase diff."""
 
 
 @dataclass(frozen=True)
@@ -60,18 +56,6 @@ def plan_local_review_from_artifact(
     anchor_resolver: AnchorResolver | None = None,
     on_no_baseline: NoBaselineReporter | None = None,
 ) -> LocalReviewPlan | None:
-    """Build a local review continuation plan from a prior local artifact.
-
-    :param reviewed_oid: the object this pass reviews. A local branch pass reads
-        a tree because a commit records the index. A pull-request pass reads
-        the pushed head. The prior artifact names its own counterpart so the
-        two are compared directly.
-
-    Approved artifacts are trusted approval baselines. Failed artifacts are only
-    context: they may bound the next convergence review and carry prior
-    findings, but they must never allow a no-review approval.
-    """
-
     if artifact is None:
         return _no_baseline(on_no_baseline, "no_prior_review")
     head_sha = reviewed_oid
@@ -107,7 +91,7 @@ def plan_local_review_from_artifact(
         files, commits = diff_loader(base_sha, head_sha)
 
     routing = routing_loader()
-    prior_anchor = artifact.reviewed_oid if rebased_diff is not None else base_sha
+    classified_base_sha = artifact.reviewed_oid if isinstance(resolved, RebasedReview) else base_sha
     if artifact.failed:
         latest_bot_activity = artifact.completed_at or latest_bot_activity or ""
     decision = ReviewDecisionRecord.from_decision(
@@ -116,7 +100,7 @@ def plan_local_review_from_artifact(
             prior_bot_pr_comments=prior_bot_pr_comments,
             latest_bot_verdict=_review_verdict(artifact.verdict),
             latest_bot_activity=latest_bot_activity,
-            base_sha=prior_anchor,
+            base_sha=classified_base_sha,
             head_sha=head_sha,
             files=files,
             commits_since_review=commits,
@@ -146,7 +130,7 @@ def plan_local_review_from_artifact(
             decision.mode = "escalated"
             decision.review_intent = "implementation-convergence"
             decision.reason = (
-                f"local review loop continuing from failed local review at {prior_anchor[:12]}; "
+                f"local review loop continuing from failed local review at {classified_base_sha[:12]}; "
                 f"running targeted specialists: {', '.join(selected)}"
             )
             decision.specialists = list(selected)
@@ -199,8 +183,6 @@ def _prior_findings(artifact: LedgerEntry) -> list[PriorFinding]:
 
 
 def declined_prior_findings(dispositions: Iterable[DismissedFinding]) -> list[PriorFinding]:
-    """Carry recorded author responses into a review packet."""
-
     findings: list[PriorFinding] = []
     seen: set[str] = set()
     for item in dispositions:

@@ -99,26 +99,15 @@ EXIT_MEANINGS: dict[int, str] = {
     ),
     EXIT_INTERRUPTED: "interrupted (Ctrl-C or EOF) — nothing ran to completion",
 }
-"""One line per exit code, and the only place they are spelled out. The
-:code:`--help` epilog and every failure path render from this mapping."""
 
 
 def _exit_code_epilog() -> str:
-    """Render the contract for :code:`--help`, straight from :data:`EXIT_MEANINGS`."""
-
     lines = "\n".join(f"  {code:<4}{meaning}" for code, meaning in sorted(EXIT_MEANINGS.items()))
     # Constraint: Click rewraps an epilog into a paragraph unless it starts with \b.
     return f"\b\nExit codes:\n{lines}"
 
 
 class _NamedExit(click.ClickException):
-    """A failure that names its own exit code, plus where to read the evidence.
-
-    Carrying it as a :class:`click.ClickException` rather than
-    :class:`click.exceptions.Exit` lets :class:`_NamedExitGroup` render the
-    meaning in one place for both our codes and Click's own.
-    """
-
     def __init__(self, code: int, detail: str | None = None) -> None:
         super().__init__(EXIT_MEANINGS[code])
         self.exit_code = code
@@ -129,9 +118,6 @@ class _NamedExit(click.ClickException):
 
 
 def _echo_exit_meaning(code: int, *, detail: str | None = None) -> None:
-    """Print the code's meaning at the point of contact, so a reader gets it
-    without knowing to go look anywhere."""
-
     meaning = EXIT_MEANINGS.get(code)
     if meaning is None:
         return
@@ -146,15 +132,6 @@ def _exit(code: int, *, detail: str | None = None) -> NoReturn:
 
 
 class _NamedExitGroup(click.Group):
-    """Make every exit this CLI owns describe itself.
-
-    Click handles usage errors (2) and :class:`click.ClickException` (1)
-    internally and exits before returning, so :code:`standalone_mode=False` is the
-    only seam that sees them. A bare :class:`SystemExit` raised inside a command
-    passes through untouched; every code the contract covers is raised through
-    :func:`_exit` instead.
-    """
-
     def main(
         self,
         args: Sequence[str] | None = None,
@@ -164,13 +141,6 @@ class _NamedExitGroup(click.Group):
         windows_expand_args: bool = True,
         **extra: Any,  # noqa: ANN401
     ) -> Any:  # noqa: ANN401
-        """Run the CLI in non-standalone mode, then own the exit ourselves.
-
-        Non-standalone is the only mode in which Click hands back its own
-        usage/config failures instead of exiting on them. That lets
-        :func:`_echo_exit_meaning` reach exits 1 and 2.
-        """
-
         forwarded = {
             "args": args,
             "prog_name": prog_name,
@@ -202,12 +172,12 @@ class _NamedExitGroup(click.Group):
     cls=_NamedExitGroup,
     context_settings={"help_option_names": ["-h", "--help"]},
     epilog=_exit_code_epilog(),
+    help="Review workflow automation for agent PR reviews.",
 )
-def main() -> None:
-    """Review workflow automation for agent PR reviews."""
+def main() -> None: ...
 
 
-@main.command()
+@main.command(help="Classify a PR review run and write workflow context artifacts.")
 @click.option("--repo", required=True)
 @click.option("--repo-owner", required=True)
 @click.option("--repo-name", required=True)
@@ -248,8 +218,6 @@ def prepare(
     follow_up_plan_output: Path,
     github_output: Path | None,
 ) -> None:
-    """Classify a PR review run and write workflow context artifacts."""
-
     decision = ReviewDecisionRecord.from_decision(
         classify_review_from_github(
             repo,
@@ -299,32 +267,35 @@ def prepare(
     click.echo(decision.model_dump_json(indent=2, exclude_unset=True))
 
 
-@main.command("prefetch-pr")
+@main.command(
+    "prefetch-pr",
+    help=(
+        "Fetch PR metadata and diff into the compact payload file.\n"
+        "\n"
+        "Uses the same diff-fetching fallback as the follow-up review path:\n"
+        "when the PR's base/head OIDs are available, fetch the refs locally\n"
+        "and :code:`git diff` between them. :code:`gh pr diff` is only used as a\n"
+        "fallback when OIDs aren't available — it has an implicit upstream\n"
+        "size cap that rejects very large diffs (for example, large subtree\n"
+        "deletions). The cap doesn't apply to local git."
+    ),
+)
 @click.option("--repo", required=True)
 @click.option("--pr", "pr_number", required=True, type=int)
 @click.option("--head", "head_sha", required=True)
 @click.option("--output", type=click.Path(path_type=Path), default=Path("pr-payload.json"))
 def prefetch_pr(*, repo: str, pr_number: int, head_sha: str, output: Path) -> None:
-    """Fetch PR metadata and diff into the compact payload file.
-
-    Uses the same diff-fetching fallback as the follow-up review path:
-    when the PR's base/head OIDs are available, fetch the refs locally
-    and :code:`git diff` between them. :code:`gh pr diff` is only used as a
-    fallback when OIDs aren't available — it has an implicit upstream
-    size cap that rejects very large diffs (for example, large subtree
-    deletions). The cap doesn't apply to local git.
-    """
-
     payload = _prefetch_pr_payload(repo=repo, pr_number=pr_number, head_sha=head_sha)
     output.write_text(payload.model_dump_json(indent=2))
 
 
-@main.group()
-def packet() -> None:
-    """Build shared review packet layouts from prepared artifacts."""
+@main.group(help="Build shared review packet layouts from prepared artifacts.")
+def packet() -> None: ...
 
 
-@packet.command("build")
+@packet.command(
+    "build", help="Write the package-owned packet directory for local or remote execution."
+)
 @click.option("--context", "context_path", required=True, type=click.Path(path_type=Path))
 @click.option("--decision", "decision_path", required=True, type=click.Path(path_type=Path))
 @click.option("--pr-payload", type=click.Path(path_type=Path), default=None)
@@ -336,8 +307,6 @@ def packet_build(
     pr_payload: Path | None,
     output_dir: Path,
 ) -> None:
-    """Write the package-owned packet directory for local or remote execution."""
-
     context = local_packet.ReviewContext.model_validate_json(context_path.read_text())
     decision = ReviewDecisionRecord.model_validate_json(decision_path.read_text())
     payload: local_packet.PrPayload | None = None
@@ -353,12 +322,11 @@ def packet_build(
     click.echo(manifest.model_dump_json(indent=2, exclude_unset=True))
 
 
-@main.group()
-def local() -> None:
-    """Converge local reviews on a branch, then post and check approval on a PR."""
+@main.group(help="Converge local reviews on a branch, then post and check approval on a PR.")
+def local() -> None: ...
 
 
-@local.command("packet")
+@local.command("packet", help="Write an LLM-friendly packet for a local agent-controlled review.")
 @click.option("--repo", required=True)
 @click.option("--repo-owner", default="")
 @click.option("--repo-name", default="")
@@ -386,8 +354,6 @@ def local_packet_command(
     event_action: str,
     output_dir: Path | None,
 ) -> None:
-    """Write an LLM-friendly packet for a local agent-controlled review."""
-
     resolved_head = head_sha or _pr_head_sha(repo, pr_number)
     packet_dir = output_dir or _default_local_review_dir(
         repo=repo,
@@ -409,7 +375,7 @@ def local_packet_command(
     click.echo(manifest.model_dump_json(indent=2, exclude_unset=True))
 
 
-@local.command("run-commands")
+@local.command("run-commands", help="Run the command specialists listed in a packet's manifest.")
 @click.option(
     "--packet-dir",
     type=click.Path(path_type=Path),
@@ -434,8 +400,6 @@ def local_run_commands_command(
     codex_bin: str,
     antigravity_bin: str,
 ) -> None:
-    """Run the command specialists listed in a packet's manifest."""
-
     manifest = _load_packet_manifest(packet_dir)
     if manifest is None:
         raise click.ClickException(f"Missing or invalid manifest.json in {packet_dir}.")
@@ -545,12 +509,6 @@ def _apply_local_convergence_context(
     base_ref: str,
     branch_base: str | None = None,
 ) -> tuple[ReviewDecisionRecord, str | None]:
-    """Continue a pull request's review from the last head reviewed locally.
-
-    :param base_ref: what this branch grew from, resolved only if a recorded
-        prior turns up.
-    """
-
     if decision.mode != "first":
         return decision, None
     prior = run_artifact.latest_artifact_for_pr(
@@ -631,8 +589,6 @@ def _record_no_baseline(
     reasons: list[str],
     prior: run_artifact.LedgerEntry | None,
 ) -> ReviewDecisionRecord:
-    """Say why this pass rediscovered the whole diff instead of converging."""
-
     if not reasons or decision.mode == "no_review":
         return decision
     reason = reasons[0]
@@ -804,25 +760,6 @@ def _resolve_local_anchor(
     reviewed_oid: str,
     on_no_baseline: planning.NoBaselineReporter,
 ) -> classify.ReviewAnchor | planning.RebasedReview | None:
-    """Resolve the anchor for a local review, in whatever this pass reviews.
-
-    A pass that recorded a tree is answered in trees. One is sound to diff
-    against exactly when it was read against the base this pass reads: both are
-    whole trees, so their difference is everything that changed since that
-    review and nothing else. Once the base has moved, that difference also
-    carries whatever the base branch landed, which is not this branch's work.
-    Compare the branch's patches per file when both branch bases are known.
-
-    :code:`in_history` is false for a tree anchor because no tree is a commit
-    here. That withholds commit-message suppression in
-    :func:`review_workflow.classify.classify_local_convergence`, which is right
-    for a stronger reason than an amend's: staged work has no commit at all, so
-    no message describes it.
-
-    A commit replay can recover the old base for a commit-only entry. File
-    reuse still requires matching the patch and reviewed blob.
-    """
-
     if not candidate:
         return None
     prior_tree = (prior.review_tree_sha if prior else None) or ""
@@ -982,15 +919,6 @@ def _patch_identity(patch: bytes) -> tuple[bytes, tuple[bytes, ...]]:
 
 
 def _is_orphaned_base(base_sha: str, head_sha: str) -> bool:
-    """Whether git says the base is definitively not an ancestor of the head.
-
-    :code:`merge-base --is-ancestor` exits 1 for that answer and above 1 for a
-    question it could not answer — an unreadable object, no repository. Only
-    the definitive answer changes the comparison; anything else keeps the
-    symmetric diff every caller has always got, because switching on a failed
-    query would silently re-scope a review.
-    """
-
     try:
         follow_up.run_git(["merge-base", "--is-ancestor", base_sha, head_sha])
     except subprocess.CalledProcessError as error:
@@ -1001,14 +929,6 @@ def _is_orphaned_base(base_sha: str, head_sha: str) -> bool:
 
 
 def _local_changed_files(*, base_sha: str, reviewed_tree: str) -> tuple[ReviewChangedFile, ...]:
-    """The files that differ between the base and the reviewed tree.
-
-    Two endpoints, not a range: a tree has no history for a range to walk. The
-    base is already the merge base this branch grew from, so comparing the two
-    directly reports the branch's own work and nothing the base branch landed
-    meanwhile.
-    """
-
     numstat = _git_output(["diff", "--numstat", "--find-renames", base_sha, reviewed_tree])
     statuses = _git_output(["diff", "--name-status", "--find-renames", base_sha, reviewed_tree])
     status_lines = statuses.splitlines()
@@ -1055,15 +975,6 @@ def _local_changed_files(*, base_sha: str, reviewed_tree: str) -> tuple[ReviewCh
 
 
 def _local_commits_since(*, base_sha: str, head_sha: str) -> tuple[ReviewCommit, ...]:
-    """The commits this branch added since the base, oldest first.
-
-    The order is the contract, not a presentation choice. The replay walks a
-    series against its counterpart by position and reads the last entry as the
-    tip, and the pull-request classifier finds its base by scanning forward.
-    Both are oldest-first, the order the GitHub API hands them. :code:`git log`
-    defaults to newest-first, so this asks for the other one.
-    """
-
     output = _git_output(
         ["log", "--reverse", "--format=%H%x00%s%x00%cI", f"{base_sha}..{head_sha}"],
     )
@@ -1097,13 +1008,6 @@ def _git_output(args: list[str]) -> str:
 
 
 def _note_driver_quota(driver: str, log_paths: tuple[Path, ...]) -> bool:
-    """Mark :code:`driver` out of commission if its own output says it is out of quota.
-
-    Reads each log whole. The provider's line lands after unrelated startup
-    noise, so the excerpt that reaches an error message routinely misses it.
-    A missed line makes quota exhaustion look like a concurrency bug.
-    """
-
     for path in log_paths:
         try:
             text = path.read_text()
@@ -1165,12 +1069,6 @@ def _choose_rung(
     antigravity_bin: str,
     exclude: Collection[ladder.Rung] = (),
 ) -> tuple[ladder.Rung | None, driver_quota.QuotaBlock | None]:
-    """The run's rung, else :data:`None` and the first quota mark that ruled a rung out.
-
-    The run's rung is the first :code:`preferred` rung on :code:`driver` whose
-    CLI is installed and whose driver carries no quota mark.
-    """
-
     harness = bool(os.environ.get("HARNESS_AGENT_DRIVER"))
     if harness and exclude:
         # Constraint: the agent harness runs only the Codex model it names.
@@ -1207,8 +1105,6 @@ def _stamp_manifest_rung(
     packet_dir: Path,
     rung: ladder.Rung | None,
 ) -> None:
-    """Record :code:`rung`'s driver, model and effort on :code:`manifest` and persist it."""
-
     if rung is None:
         manifest.review_model = None
         manifest.review_effort = None
@@ -1235,17 +1131,6 @@ def _acquire_local_packet(
     packet_dir: Path,
     driver_is_blocked: bool,
 ) -> local_packet.PacketManifest:
-    """Build the review packet, or reuse the one already sitting there.
-
-    Reuse only matters while the driver is blocked, and then it matters a lot:
-    the standard invocation writes to a fixed :code:`./.review/run`, and
-    :func:`~review_workflow.local_packet.write_packet` opens by removing
-    :code:`results/`. A second run between the handoff and :code:`local finalize`
-    would silently delete every hand-written result and reprint the same
-    recipe. A packet for a DIFFERENT tree is never reused. Rebuilding clears
-    results that belong to code nobody is reviewing.
-    """
-
     reusable = (
         _packet_already_built_for(packet_dir, reviewed_tree=reviewed_tree)
         if driver_is_blocked
@@ -1290,13 +1175,6 @@ def _acquire_local_packet(
 def _packet_already_built_for(
     packet_dir: Path, *, reviewed_tree: str
 ) -> local_packet.PacketManifest | None:
-    """The packet sitting at :code:`packet_dir` for this tree, or :data:`None`.
-
-    Only ever used to AVOID rebuilding. A packet for a different tree is not
-    reusable and must be rebuilt. Rebuilding clears results that belong to code
-    nobody is reviewing.
-    """
-
     try:
         manifest = local_packet.PacketManifest.model_validate_json(
             (packet_dir / "manifest.json").read_text()
@@ -1315,24 +1193,6 @@ def _hand_off_to_in_session_review(
     packet_dir: Path,
     detail: str | None = None,
 ) -> NoReturn:
-    """Give the built packet to the session that is already running, and stop.
-
-    A run with no usable rung cannot review, but nothing about the
-    PACKET needed it — routing, prompts, and the diff are all computed
-    locally. Throwing that away to report a failure wastes the expensive half
-    of the run and leaves the review undone until the provider resets.
-
-    So the run ends by naming the manual path: the reviewers this packet still
-    expects, the result contract it carries, and a finalize call that writes
-    the same artifacts a driver run would have. Model execution stays in the
-    session that invoked this, which is already paid for, so the fallback
-    costs no additional provider spend.
-
-    On CI there is no such session to hand to, so that context gets the
-    guidance that is true there instead: the packet is unreachable once the
-    runner is gone, and the lane simply has no verdict.
-    """
-
     if block is not None:
         _echo_driver_quota_block(block)
     click.echo("", err=True)
@@ -1352,15 +1212,6 @@ def _hand_off_to_in_session_review(
 
 
 def _echo_in_session_recipe(*, manifest: local_packet.PacketManifest, packet_dir: Path) -> None:
-    """Spell out the manual path over an already-built packet.
-
-    Every pair below comes from :func:`_scripted_review_tasks` — the same
-    resolution the driver run would have used, so the reviewer is pointed at
-    exactly the files :code:`local finalize` will look for, including a follow-up
-    packet's single JSON result. Deriving it a second time here would let the
-    handoff promise a set that finalize disagrees with.
-    """
-
     tasks = _scripted_review_tasks(manifest, packet_dir)
     contract = manifest.result_contract.strip()
     click.echo(
@@ -1395,12 +1246,6 @@ def _echo_in_session_recipe(*, manifest: local_packet.PacketManifest, packet_dir
 
 
 def _recorded_branch_base(base: str, *, head_sha: str) -> str | None:
-    """The merge base to record beside a packet, or :data:`None` if git cannot say.
-
-    The next pass compares it to decide whether the tree this one read still
-    bounds the branch's own work. Each caller decides what :data:`None` means.
-    """
-
     try:
         return _resolve_base_sha(base, head_sha=head_sha)
     except click.ClickException:
@@ -1408,11 +1253,6 @@ def _recorded_branch_base(base: str, *, head_sha: str) -> str | None:
 
 
 def _resolve_base_sha(base: str, *, head_sha: str = "HEAD") -> str:
-    """Resolve a base ref to a concrete SHA.
-
-    Accepts already-resolved SHAs (returned as-is) and refs like
-    :code:`origin/main` (resolved against the head being reviewed).
-    """
     base = base.strip()
     if not base:
         raise click.ClickException("--base must be a ref or SHA, got empty string")
@@ -1470,7 +1310,7 @@ def _github_file_status(raw_status: str) -> str:
     return "modified"
 
 
-@local.command("summarize")
+@local.command("summarize", help="Summarize local reviewer result files for a packet.")
 @click.option(
     "--packet-dir",
     type=click.Path(path_type=Path),
@@ -1502,8 +1342,6 @@ def local_summarize_command(
     markdown_output: Path | None,
     output_format: str,
 ) -> None:
-    """Summarize local reviewer result files for a packet."""
-
     summary = local_summary.write_summary(
         packet_dir=packet_dir,
         json_output=json_output,
@@ -1516,7 +1354,18 @@ def local_summarize_command(
         click.echo(str(summary.markdown).rstrip())
 
 
-@local.command("finalize")
+@local.command(
+    "finalize",
+    help=(
+        "Validate, summarize, and record a complete local review attempt.\n"
+        "\n"
+        "The output paths default into the packet rather than to :data:`None`. Left\n"
+        "unset they wrote nothing at all, so the flagless form this repository\n"
+        "documents — and every manual review that followed it — produced a verdict\n"
+        "on stdout and no :code:`local-summary.md`, which is the file the playbooks\n"
+        "then send the reader to open."
+    ),
+)
 @click.option(
     "--packet-dir",
     type=click.Path(path_type=Path),
@@ -1563,15 +1412,6 @@ def local_finalize_command(
     output_format: str,
     dismiss_finding: tuple[local_validate.Dismissal, ...],
 ) -> None:
-    """Validate, summarize, and record a complete local review attempt.
-
-    The output paths default into the packet rather than to :data:`None`. Left
-    unset they wrote nothing at all, so the flagless form this repository
-    documents — and every manual review that followed it — produced a verdict
-    on stdout and no :code:`local-summary.md`, which is the file the playbooks
-    then send the reader to open.
-    """
-
     validation_json = validation_json or packet_dir / "local-validation.json"
     result = _finalize_local_review(
         packet_dir=packet_dir,
@@ -1592,8 +1432,6 @@ def local_finalize_command(
 
 @dataclass(frozen=True)
 class PrTarget:
-    """A local review of a pull request's pushed head."""
-
     pr_number: int
     head_sha: str
     base_ref: str
@@ -1601,8 +1439,6 @@ class PrTarget:
 
 @dataclass(frozen=True)
 class BranchTarget:
-    """A local review of a branch with no open pull request."""
-
     branch: str
     target_id: str
     base_sha: str
@@ -1613,8 +1449,6 @@ ReviewTarget = PrTarget | BranchTarget
 
 @dataclass(frozen=True)
 class ReviewTask:
-    """One reviewer subprocess to run: its prompt, where it answers, and the answer's schema."""
-
     name: str
     prompt_path: Path
     result_path: Path
@@ -1623,8 +1457,6 @@ class ReviewTask:
 
 @dataclass(frozen=True)
 class ReviewerOutcome:
-    """The exit and spend telemetry of one reviewer subprocess."""
-
     name: str
     exit_code: int
     result_path: Path
@@ -1633,8 +1465,6 @@ class ReviewerOutcome:
 
 @dataclass(frozen=True)
 class FinalizeResult:
-    """A finalized packet: its validation report, its summary when it has evidence, and the exit."""
-
     report: local_validate.ValidationReport
     summary: local_summary.LocalSummary | None
     exit_code: int
@@ -1648,12 +1478,6 @@ def _finalize_local_review(
     markdown_output: Path | None = None,
     dismissals: tuple[local_validate.Dismissal, ...] = (),
 ) -> FinalizeResult:
-    """Validate a packet and write the artifacts a reader is sent to open.
-
-    Unset output paths resolve into the packet, so the flagless invocation this
-    repository documents writes :code:`local-summary.md` as well as the verdict.
-    """
-
     validation_json = validation_json or packet_dir / "local-validation.json"
     json_output = json_output or packet_dir / "local-summary.json"
     markdown_output = markdown_output or packet_dir / "local-summary.md"
@@ -1697,12 +1521,6 @@ def _publish_review_run(
     prefix: str = "review-runs",
     name: str | None = None,
 ) -> None:
-    """Send one local record to the run-report sink; a pass restored from cache never reaches here.
-
-    Never in CI: there the checkout is a pull request's head, and the uploader
-    would be its code running with the job's credentials. A local pass already
-    runs its own checkout's review code.
-    """
     if os.environ.get("GITHUB_ACTIONS") == "true":
         return
     uploader = _review_run_uploader()
@@ -1733,7 +1551,14 @@ def _parse_dismissal_options(values: tuple[str, ...]) -> tuple[local_validate.Di
     return tuple(dismissals)
 
 
-@local.command("decline")
+@local.command(
+    "decline",
+    help=(
+        "Record why a finding was not acted on, for the next convergence round.\n"
+        "\n"
+        "The packet and its verdict are updated only when it is finalized again."
+    ),
+)
 @click.option(
     "--packet-dir",
     type=click.Path(path_type=Path),
@@ -1743,11 +1568,6 @@ def _parse_dismissal_options(values: tuple[str, ...]) -> tuple[local_validate.Di
 @click.option("--finding", "finding_id", required=True, help="Finding id from the packet summary.")
 @click.option("--reason", required=True, help="Why this finding is not being acted on.")
 def local_decline_command(*, packet_dir: Path, finding_id: str, reason: str) -> None:
-    """Record why a finding was not acted on, for the next convergence round.
-
-    The packet and its verdict are updated only when it is finalized again.
-    """
-
     try:
         artifact = run_artifact.ReviewRun.model_validate_json(
             (packet_dir / run_artifact.PACKET_ARTIFACT_NAME).read_text()
@@ -1805,7 +1625,9 @@ def local_decline_command(*, packet_dir: Path, finding_id: str, reason: str) -> 
     )
 
 
-@local.command("validate")
+@local.command(
+    "validate", help="Validate local packet/result artifacts before trusting a review verdict."
+)
 @click.option(
     "--packet-dir",
     type=click.Path(path_type=Path),
@@ -1823,8 +1645,6 @@ def local_validate_command(
     packet_dir: Path,
     json_output: Path | None,
 ) -> None:
-    """Validate local packet/result artifacts before trusting a review verdict."""
-
     report = local_validate.validate_packet(
         packet_dir, dismissals=local_summary.packet_dismissals(packet_dir)
     )
@@ -1836,7 +1656,7 @@ def local_validate_command(
         _exit(EXIT_EVIDENCE_INCOMPLETE, detail=_validation_pointer(json_output))
 
 
-@local.command("post")
+@local.command("post", help="Post the local packet summary to the PR.")
 @click.option(
     "--packet-dir",
     type=click.Path(path_type=Path),
@@ -1893,8 +1713,6 @@ def local_post_command(
     from_cache: bool,
     cache_hash: str | None,
 ) -> None:
-    """Post the local packet summary to the PR."""
-
     if not packet_dir.is_dir():
         raise click.ClickException(
             f"Packet directory {packet_dir} not found; run `review-workflow local run` first."
@@ -1923,8 +1741,6 @@ def local_post_command(
 
 @contextlib.contextmanager
 def _packet_dir_lock(packet_dir: Path) -> Iterator[None]:
-    """Serialize concurrent runs and publications sharing a fixed packet directory."""
-
     resolved = packet_dir.resolve()
     lock_path = resolved.parent / f"{resolved.name}.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2045,7 +1861,16 @@ def _local_run_next_step_hint(
     return None
 
 
-@local.command("run")
+@local.command(
+    "run",
+    help=(
+        "Run one local review pass against staged or committed branch changes (or a PR with --pr).\n"
+        "\n"
+        "Prefer branch mode (omit --pr) while iterating: fix findings, stage or\n"
+        "commit locally, and rerun until approved, then push once and publish with\n"
+        "review-workflow local post --pr <number>."
+    ),
+)
 @click.option(
     "--repo", default=None, help="Repository owner/name. Defaults to git remote origin or gh."
 )
@@ -2146,13 +1971,6 @@ def local_run_command(
     markdown_output: Path | None,
     dismiss_finding: tuple[local_validate.Dismissal, ...],
 ) -> None:
-    """Run one local review pass against staged or committed branch changes (or a PR with --pr).
-
-    Prefer branch mode (omit --pr) while iterating: fix findings, stage or
-    commit locally, and rerun until approved, then push once and publish with
-    review-workflow local post --pr <number>.
-    """
-
     resolved_repo = resolve_repository(repo)
     resolved = _resolve_local_run_or_fail(
         driver=review_driver,
@@ -2205,7 +2023,10 @@ def local_run_command(
         click.echo(hint)
 
 
-@local.command("resolve")
+@local.command(
+    "resolve",
+    help="Resolve local review inputs (driver filter, base, tree, head) for thin wrapper scripts.",
+)
 @click.option("--repo", default=None, help="Repository owner/name override.")
 @click.option("--pr", "pr_number", type=int, default=None, help="Pull request number.")
 @click.option("--base", "base_ref", default=None, help="Base ref or commit SHA.")
@@ -2240,8 +2061,6 @@ def local_resolve_command(
     triage_enabled: bool,
     output_format: str,
 ) -> None:
-    """Resolve local review inputs (driver filter, base, tree, head) for thin wrapper scripts."""
-
     resolved = _resolve_local_run_or_fail(
         driver=review_driver,
         repo=resolve_repository(repo),
@@ -2286,7 +2105,9 @@ def _resolve_local_run_or_fail(
         raise click.ClickException(str(exc)) from exc
 
 
-@local.command("check-approval")
+@local.command(
+    "check-approval", help="Verify an approving local review exists in the clone's review ledger."
+)
 @click.option(
     "--pr",
     "pr_number",
@@ -2313,8 +2134,6 @@ def local_check_approval_command(
     base_ref: str | None,
     as_json: bool,
 ) -> None:
-    """Verify an approving local review exists in the clone's review ledger."""
-
     try:
         repo_root = local_run.git_repo_root()
         head_sha, tree_sha, base_sha = _resolve_approval_target(
@@ -2390,12 +2209,11 @@ def _resolve_approval_target(
     return head_sha, tree_sha, base_sha
 
 
-@main.group()
-def scripted() -> None:
-    """Drive local reviews through scripted local reviewer subprocesses."""
+@main.group(help="Drive local reviews through scripted local reviewer subprocesses.")
+def scripted() -> None: ...
 
 
-@scripted.command("local-review")
+@scripted.command("local-review", help="Run one local review pass using scripted local reviewers.")
 @click.option("--repo", default=None, help="Repository owner/name. Defaults to gh repo view.")
 @click.option(
     "--pr", "pr_number", type=int, default=None, help="PR number. Defaults to gh pr view."
@@ -2508,8 +2326,6 @@ def scripted_local_review_command(
     markdown_output: Path | None,
     dismiss_finding: tuple[local_validate.Dismissal, ...],
 ) -> None:
-    """Run one local review pass using scripted local reviewers."""
-
     _execute_scripted_local_review(
         repo=repo,
         pr_number=pr_number,
@@ -2738,7 +2554,15 @@ def _execute_scripted_local_review(
     return summary
 
 
-@scripted.command("local-follow-up")
+@scripted.command(
+    "local-follow-up",
+    help=(
+        "Judge whether committed HEAD, pushed or not, addresses the PR's open review threads.\n"
+        "\n"
+        "The verdict is never written to the review ledger: the next local review\n"
+        "would read an approval there as a reviewed diff, and this pass reads threads."
+    ),
+)
 @click.option("--repo", default=None, help="Repository owner/name. Defaults to gh repo view.")
 @click.option("--pr", "pr_number", type=int, required=True)
 @click.option(
@@ -2773,12 +2597,6 @@ def scripted_local_follow_up_command(
     antigravity_bin: str,
     output_dir: Path | None,
 ) -> None:
-    """Judge whether committed HEAD, pushed or not, addresses the PR's open review threads.
-
-    The verdict is never written to the review ledger: the next local review
-    would read an approval there as a reviewed diff, and this pass reads threads.
-    """
-
     _execute_local_follow_up(
         repo=repo,
         pr_number=pr_number,
@@ -2899,9 +2717,8 @@ def _execute_local_follow_up(
     click.echo(str(summary.markdown).rstrip())
 
 
-@main.group(hidden=True)
-def codex() -> None:
-    """Deprecated alias for scripted commands."""
+@main.group(hidden=True, help="Deprecated alias for scripted commands.")
+def codex() -> None: ...
 
 
 codex.add_command(scripted_local_review_command, "local-review")
@@ -2960,7 +2777,6 @@ def _finalize_and_echo_scripted_review(
 
 
 COMMAND_SPECIALIST_TIMEOUT_SECONDS = 300
-"""Maximum wall-clock runtime for one command specialist execution."""
 
 
 def _record_command_specialist_failure(
@@ -2972,8 +2788,6 @@ def _record_command_specialist_failure(
 
 
 def _claude_oauth_token(repo_cwd: Path) -> str | None:
-    """The subscription OAuth token Claude reviewers run with, if one is configured."""
-
     if token := os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"):
         return token
     token_dir = os.environ.get("AGENT_IDENTITY_KEY_DIR") or (
@@ -3126,8 +2940,6 @@ def _run_command_specialists(
     codex_bin: str,
     antigravity_bin: str,
 ) -> int:
-    """Execute the packet's command specialists in isolated extracts of the reviewed tree."""
-
     names = tuple(manifest.command_specialists)
     if not names:
         return 0
@@ -3250,8 +3062,6 @@ def _run_command_specialists(
 def _command_declines(
     declines: list[tuple[str, run_artifact.DismissedFinding]], name: str
 ) -> list[dict[str, object]]:
-    """The declines of one command specialist's findings, as REVIEW_DECLINES_PATH lists them."""
-
     return [
         {
             "reviewed": reviewed,
@@ -3269,8 +3079,6 @@ def _command_declines(
 
 
 def _task_has_valid_result(task: ReviewTask, manifest: local_packet.PacketManifest) -> bool:
-    """True when :code:`task.result_path` holds a schema-valid answer, including :code:`cannot_review`."""
-
     if not task.result_path.is_file():
         return False
     try:
@@ -3304,8 +3112,6 @@ def _run_triage_with_failover(
     str,
     str,
 ]:
-    """Run triage, advancing to the next usable rung when the active driver hits quota."""
-
     active: ladder.Rung | None = rung
     while active is not None:
         tracked_before = _tracked_worktree_state(cwd)
@@ -3365,8 +3171,6 @@ def _run_reviewers_with_failover(
     sequential: bool,
     cwd: Path,
 ) -> tuple[int, ladder.Rung]:
-    """Run reviewers, advancing across the ladder on quota marks to finish only missing tasks."""
-
     all_tasks = _scripted_review_tasks(manifest, packet_dir)
     pending: list[ReviewTask] | None = None
     active = rung
@@ -3433,8 +3237,6 @@ def _run_scripted_reviewers(
     cwd: Path,
     tasks: Sequence[ReviewTask] | None = None,
 ) -> int:
-    """Run the packet's reviewers on :code:`rung`, and clarity on :code:`light`."""
-
     if rung.driver == "claude":
         return _run_claude_reviewers(
             manifest=manifest,
@@ -3706,11 +3508,6 @@ def _run_antigravity_reviewers(
 
 @contextlib.contextmanager
 def _reviewer_read_root(manifest: local_packet.PacketManifest, *, repo: Path) -> Iterator[Path]:
-    """A temporary directory holding what a reviewer may read.
-
-    Specialists get the reviewed head's tracked files; every other packet gets
-    an empty directory, because its prompt is complete.
-    """
     with tempfile.TemporaryDirectory(prefix="review-read-root-") as tree:
         if manifest.kind == "specialist":
             _extract_tree(
@@ -3722,7 +3519,6 @@ def _reviewer_read_root(manifest: local_packet.PacketManifest, *, repo: Path) ->
 
 
 def _ignore_mise_config(environment: dict[str, str], read_root: Path) -> dict[str, str]:
-    """:code:`environment` with mise told to ignore every config file under :code:`read_root`."""
     ignored = environment.get("MISE_IGNORED_CONFIG_PATHS")
     root = str(read_root.resolve())
     return {
@@ -3733,12 +3529,6 @@ def _ignore_mise_config(environment: dict[str, str], read_root: Path) -> dict[st
 
 
 def _extract_tree(revision: str, *, repo: Path, destination: Path) -> None:
-    """Write the tracked files of :code:`revision` to :code:`destination`.
-
-    This directory is everything a Claude specialist can read. The checkout
-    itself also holds :code:`.env*` files, :code:`.git/config` credentials and other
-    ignored state that untrusted PR text could ask the reviewer to quote.
-    """
     archive = subprocess.Popen(
         ["git", "archive", revision], cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE
     )
@@ -3781,14 +3571,6 @@ def _run_triage_step(
     cwd: Path,
     antigravity_bin: str = "agy",
 ) -> local_packet.PacketManifest:
-    """Run a single triage subprocess and apply the result to :code:`manifest`.
-
-    Returns the manifest the caller should hand to the reviewer dispatcher.
-    On any failure the original manifest is returned so the run falls back
-    to the unfiltered specialist set — triage is a token-saving
-    optimization, not a precondition for review.
-    """
-
     packet_dir = Path(manifest.output_dir)
     if manifest.kind != "specialist":
         click.echo("triage skipped: packet kind is not specialist.")
@@ -3934,10 +3716,6 @@ def _run_triage_step(
 def _scripted_review_tasks(
     manifest: local_packet.PacketManifest, packet_dir: Path
 ) -> list[ReviewTask]:
-    """Resolve task paths from the manifest, prepending :code:`packet_dir` when
-    stored paths are relative. Manifests store paths relative to packet_dir
-    so cached outputs survive cross-machine restoration; :code:`packet_dir / abs`
-    returns :code:`abs` so older absolute-path manifests still work."""
     kind = manifest.kind
     results_dir = packet_dir / manifest.results_dir
     prompt_paths = [packet_dir / path for path in manifest.prompt_paths]
@@ -3966,16 +3744,6 @@ def _scripted_review_tasks(
 
 
 def _discard_stale_task_logs(logs_dir: Path, name: str) -> None:
-    """Drop this task's logs from any earlier pass over the same packet dir.
-
-    :code:`.review/run` is reused run over run, so a previous pass's last-message
-    would otherwise be read as this pass's diagnosis. All drivers' directories
-    are cleared, not just the active one: the driver is cache-neutral, so the
-    same packet dir legitimately sees passes from different drivers, and the log
-    reader checks Codex's last-message first. Scoped to the one task, because
-    triage and the reviewers share a directory within a run.
-    """
-
     packet_dir = logs_dir.parent
     for driver_logs in ("codex-logs", "claude-logs", "antigravity-logs"):
         for suffix in ("last-message.md", "stdout.log", "stderr.log"):
@@ -3983,14 +3751,6 @@ def _discard_stale_task_logs(logs_dir: Path, name: str) -> None:
 
 
 def _empty_result_reason(result_path: Path, reason_paths: tuple[Path, ...]) -> str | None:
-    """Why a reviewer that exited 0 still left no usable result, or :data:`None`.
-
-    A driver can refuse the work and exit 0 — a missing vendored binary, a
-    denied sandbox. Left to aggregation that reads as a
-    :code:`changes-requested` verdict over an empty packet, so catch it here,
-    where the driver's own explanation is still at hand.
-    """
-
     if result_path.exists() and result_path.read_text().strip():
         return None
     for path in reason_paths:
@@ -4002,13 +3762,6 @@ def _empty_result_reason(result_path: Path, reason_paths: tuple[Path, ...]) -> s
 
 @contextlib.contextmanager
 def _codex_reviewer_home() -> Iterator[Path]:
-    """A Codex home holding only the user's credentials and config.
-
-    Codex prepends the AGENTS.md in its home to every session, and no setting
-    turns that off. That file is one person's working instructions, not the
-    repository's, and can send a reviewer after files its sandbox cannot read.
-    """
-
     user_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
     scratch = tempfile.TemporaryDirectory(prefix="review-codex-home-")
     home = Path(scratch.name)
@@ -4042,8 +3795,6 @@ def _prepare_driver_bins(
 
 
 def _driver_bins(review_driver: str, *, claude_bin: str, codex_bin: str) -> tuple[str, str]:
-    """:code:`claude_bin` and :code:`codex_bin`, with the one this review launches pinned."""
-
     if review_driver == "claude":
         return _pinned_driver_bin(claude_bin), codex_bin
     if os.environ.get("HARNESS_AGENT_DRIVER"):
@@ -4052,8 +3803,6 @@ def _driver_bins(review_driver: str, *, claude_bin: str, codex_bin: str) -> tupl
 
 
 def _pinned_driver_bin(bin_name: str) -> str:
-    """The absolute path of :code:`bin_name` at this package's pin, unless it is one already."""
-
     if Path(bin_name).is_absolute():
         return bin_name
     package_root = Path(__file__).resolve().parents[2]
@@ -4118,8 +3867,6 @@ def _driver_bin_outside_mise_shims(bin_name: str) -> str:
 
 @functools.cache
 def _codex_executable_dir(codex_bin: str) -> str | None:
-    """The directory of the native binary :code:`codex_bin` runs as, or :data:`None`."""
-
     # Constraint: npm's codex is a launcher, not the native binary.
     try:
         try:
@@ -4150,7 +3897,6 @@ def _run_codex_review_task(
     logs_dir: Path,
     reasoning_effort: str | None = None,
 ) -> ReviewerOutcome:
-    """Run one Codex reviewer that may read files under :code:`read_root` and nothing else."""
     driver_bin = os.environ.get("HARNESS_AGENT_DRIVER")
     effective_model = (
         (os.environ.get("HARNESS_CODEX_MODEL") or codex_model) if driver_bin else codex_model
@@ -4352,13 +4098,6 @@ def _stopped_by_quota(
     effort: str | None,
     logs_dir: Path,
 ) -> ReviewerOutcome | None:
-    """The outcome of a task whose driver is already out of quota, or :data:`None` to launch it.
-
-    A driver can run out mid-run, so each task reads the mark as it launches.
-    A stopped task ends as one that hit the quota itself: no result, and the
-    provider's own line on stderr, where validation quotes it.
-    """
-
     block = driver_quota.active_block(driver, state_dir=driver_quota.state_dir())
     if block is None:
         return None
@@ -4429,10 +4168,6 @@ def _run_claude_review_task(
     read_root: Path | None = None,
     effort: str | None = None,
 ) -> ReviewerOutcome:
-    """Run one Claude reviewer; with :code:`read_root` it may read files under it and nothing else.
-
-    Without :code:`read_root` the reviewer has no tools and answers from its prompt.
-    """
     if (
         stopped := _stopped_by_quota(
             task,
@@ -4545,8 +4280,6 @@ def _run_antigravity_review_task(
     logs_dir: Path,
     has_tree: bool,
 ) -> tuple[ReviewerOutcome, str | None]:
-    """Run one confined :code:`agy` reviewer inside *wrapper_dir*."""
-
     if (
         stopped := _stopped_by_quota(
             task,
@@ -4664,11 +4397,6 @@ MAX_PARALLEL_REVIEWERS = 12
 
 
 def _claude_structured_output(stdout: str) -> object | None:
-    """The schema-valid answer in :code:`claude -p --output-format json` output, or :data:`None`.
-
-    A run that ends without one, such as on a tool call the driver cannot
-    serve (#4720), has no :code:`structured_output` field.
-    """
     try:
         envelope = json.loads(stdout)
     except json.JSONDecodeError:
@@ -4799,7 +4527,6 @@ def _codex_usage(stdout: str) -> tuple[run_artifact.TokenUsage, float | None]:
 def _claude_answer(
     command: list[str], prompt: str, *, cwd: Path, env: dict[str, str], name: str
 ) -> tuple[subprocess.CompletedProcess[str], ...]:
-    """Run the reviewer, and once more if it ended cleanly with no result and quota left."""
     completed = subprocess.run(
         command, input=prompt, text=True, capture_output=True, cwd=cwd, env=env, check=False
     )
@@ -4844,19 +4571,21 @@ files. Answer with the JSON object its result contract asks for.
 """
 
 
-@main.group()
-def triage() -> None:
-    """Decide which specialist reviewers to engage on a packet's diff.
+@main.group(
+    help=(
+        "Decide which specialist reviewers to engage on a packet's diff.\n"
+        "\n"
+        "The packet's classification step picks every specialist for first and\n"
+        "escalated reviews. Triage narrows that set with a single cheap model\n"
+        "call before reviewers fan out, on the principle that engagement is a\n"
+        "semantic question and crude path-based proxies miss the high-value\n"
+        "catches."
+    )
+)
+def triage() -> None: ...
 
-    The packet's classification step picks every specialist for first and
-    escalated reviews. Triage narrows that set with a single cheap model
-    call before reviewers fan out, on the principle that engagement is a
-    semantic question and crude path-based proxies miss the high-value
-    catches.
-    """
 
-
-@triage.command("prompt")
+@triage.command("prompt", help="Build the triage prompt for a packet and write it to disk.")
 @click.option(
     "--packet-dir",
     type=click.Path(path_type=Path),
@@ -4870,8 +4599,6 @@ def triage() -> None:
     help="Where to write the triage prompt (defaults to <packet-dir>/triage-prompt.md).",
 )
 def triage_prompt(*, packet_dir: Path, output: Path | None) -> None:
-    """Build the triage prompt for a packet and write it to disk."""
-
     context = local_packet.ReviewContext.model_validate_json(
         (packet_dir / "review-context.json").read_text()
     )
@@ -4896,7 +4623,9 @@ def triage_prompt(*, packet_dir: Path, output: Path | None) -> None:
     click.echo(str(target))
 
 
-@triage.command("apply")
+@triage.command(
+    "apply", help="Apply a triage response to a packet: filter specialists, write audit."
+)
 @click.option(
     "--packet-dir",
     type=click.Path(path_type=Path),
@@ -4911,8 +4640,6 @@ def triage_prompt(*, packet_dir: Path, output: Path | None) -> None:
     help="Triage response file (defaults to <packet-dir>/triage-result.json).",
 )
 def triage_apply(*, packet_dir: Path, result_path: Path | None) -> None:
-    """Apply a triage response to a packet: filter specialists, write audit."""
-
     manifest_path = packet_dir / "manifest.json"
     manifest = local_packet.PacketManifest.model_validate_json(manifest_path.read_text())
     if manifest.kind != "specialist":
@@ -4950,12 +4677,11 @@ def triage_apply(*, packet_dir: Path, result_path: Path | None) -> None:
     click.echo(f"engaged={list(audit.engaged)} skipped={list(audit.skipped)}")
 
 
-@main.group()
-def render() -> None:
-    """Render review reports to local or remote surfaces."""
+@main.group(help="Render review reports to local or remote surfaces.")
+def render() -> None: ...
 
 
-@render.command("markdown")
+@render.command("markdown", help="Render a local review packet as Markdown.")
 @click.option(
     "--packet-dir",
     type=click.Path(path_type=Path),
@@ -4963,12 +4689,10 @@ def render() -> None:
     help="Review run directory produced by local packet or scripted local-review.",
 )
 def render_markdown(*, packet_dir: Path) -> None:
-    """Render a local review packet as Markdown."""
-
     click.echo(str(local_summary.summarize_packet(packet_dir).markdown).rstrip())
 
 
-@render.command("github-pr")
+@render.command("github-pr", help="Render a local review packet to the GitHub PR surface.")
 @click.option(
     "--packet-dir",
     type=click.Path(path_type=Path),
@@ -4976,8 +4700,6 @@ def render_markdown(*, packet_dir: Path) -> None:
     help="Review run directory produced by local packet or scripted local-review.",
 )
 def render_github_pr(*, packet_dir: Path) -> None:
-    """Render a local review packet to the GitHub PR surface."""
-
     try:
         summary = local_summary.post_summary(packet_dir, ledger_root=_ledger_root())
     except ValueError as exc:
@@ -4988,12 +4710,11 @@ def render_github_pr(*, packet_dir: Path) -> None:
     )
 
 
-@main.group()
-def breadcrumb() -> None:
-    """Publish small PR-visible review workflow breadcrumbs."""
+@main.group(help="Publish small PR-visible review workflow breadcrumbs.")
+def breadcrumb() -> None: ...
 
 
-@breadcrumb.command("remote-skip")
+@breadcrumb.command("remote-skip", help="Post why the remote review skipped a current-head run.")
 @click.option("--repo", required=True)
 @click.option("--pr", "pr_number", required=True, type=int)
 @click.option("--head", "head_sha", required=True)
@@ -5005,8 +4726,6 @@ def breadcrumb_remote_skip(
     head_sha: str,
     reason: str,
 ) -> None:
-    """Post why the remote review skipped a current-head run."""
-
     result = breadcrumbs.post_remote_skip_record(
         repo=repo,
         pr_number=pr_number,
@@ -5068,24 +4787,10 @@ def _resolve_branch_review_target(*, repo: str, base_ref: str) -> ReviewTarget:
 
 
 def _unstaged_tracked_changes() -> list[str]:
-    """Tracked paths whose worktree content differs from the index.
-
-    A review covers the index, so an edit left unstaged is content the packet
-    does not attest to while sitting in the same files it does. Refusing names
-    the one action that makes the two agree.
-    """
-
     return [line for line in _git_output(["diff", "--name-only"]).splitlines() if line]
 
 
 def _reviewed_tree(tree_sha_arg: str | None) -> str:
-    """The tree this pass reviews, or a refusal naming what to do about it.
-
-    One place answers it for every caller shape, because the two refusals
-    belong to the same question. The files on disk have to match the index,
-    and a caller naming a tree has to name that one.
-    """
-
     unstaged_paths = _unstaged_tracked_changes()
     if unstaged_paths:
         preview = ", ".join(unstaged_paths[:5])
@@ -5104,14 +4809,6 @@ def _reviewed_tree(tree_sha_arg: str | None) -> str:
 
 
 def _index_tree_sha() -> str:
-    """The tree the index describes, which is the tree a commit would record.
-
-    :code:`git write-tree` writes that tree object and prints its id, leaving
-    the index alone. With nothing staged it is :code:`HEAD^{tree}`, so review
-    of a committed head and review of staged work reach one key by one path.
-    An index with unmerged entries has no tree, and git says so.
-    """
-
     try:
         return follow_up.run_git(["write-tree"]).strip()
     except (RuntimeError, subprocess.CalledProcessError) as exc:
@@ -5122,7 +4819,6 @@ def _index_tree_sha() -> str:
 
 
 def _current_branch_pr(*, repo: str, branch: str) -> dict[str, object] | None:
-    """The branch's open PR, else its newest; :code:`gh pr view <branch>` chose the same."""
     owner = repo.split("/", 1)[0]
     try:
         pulls = json.loads(
@@ -5177,9 +4873,8 @@ def _repo_parts(repo: str, *, repo_owner: str, repo_name: str) -> tuple[str, str
     return repo_owner or owner, repo_name or name
 
 
-@main.group()
-def prompt() -> None:
-    """Generate model prompts."""
+@main.group(help="Generate model prompts.")
+def prompt() -> None: ...
 
 
 @prompt.command("specialist")
@@ -5202,9 +4897,8 @@ def prompt_specialist(
     output.write_text(prompt_module.specialist_prompt(context, specialist, payload, rules))
 
 
-@main.group("follow-up")
-def follow_up_group() -> None:
-    """Prepare, run, and publish bounded follow-up reviews."""
+@main.group("follow-up", help="Prepare, run, and publish bounded follow-up reviews.")
+def follow_up_group() -> None: ...
 
 
 @follow_up_group.command("plan")
@@ -5268,9 +4962,8 @@ def follow_up_post(
     )
 
 
-@main.group()
-def required() -> None:
-    """Evaluate required review state."""
+@main.group(help="Evaluate required review state.")
+def required() -> None: ...
 
 
 @required.command("evaluate")
@@ -5298,7 +4991,14 @@ def required_evaluate(
         _exit(EXIT_GATE_UNSATISFIED)
 
 
-@main.command("antigravity-qualify")
+@main.command(
+    "antigravity-qualify",
+    help=(
+        "Run canary confinement checks against a candidate :code:`agy` release.\n"
+        "\n"
+        "The checks run on the first antigravity rung of the model ladder's :code:`preferred` list."
+    ),
+)
 @click.option(
     "--version",
     "agy_version",
@@ -5313,11 +5013,6 @@ def required_evaluate(
     help="Absolute path to agy; default resolves agy@--version via mise.",
 )
 def antigravity_qualify_command(*, agy_version: str, antigravity_bin: str) -> None:
-    """Run canary confinement checks against a candidate :code:`agy` release.
-
-    The checks run on the first antigravity rung of the model ladder's :code:`preferred` list.
-    """
-
     rung = next((rung for rung in _load_ladder().preferred if rung.driver == "antigravity"), None)
     if rung is None:
         raise click.ClickException("The model ladder has no antigravity rung to qualify.")

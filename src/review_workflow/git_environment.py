@@ -1,5 +1,3 @@
-"""Runtime-neutral Git subprocess environment sanitization."""
-
 from __future__ import annotations
 
 import os
@@ -77,7 +75,6 @@ def clean_git_env(
     *,
     remove_all_git: bool = False,
 ) -> dict[str, str]:
-    """Keep Git and helper settings without passing application secrets or repository redirects."""
     source = os.environ if env is None else env
     clean = {}
     for key, value in source.items():

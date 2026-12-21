@@ -1,13 +1,3 @@
-"""Read-only search tools over the reviewed tree, served to :code:`agy` as an MCP stdio server.
-
-A reviewer reads untrusted pull-request content, so it gets no shell. These tools
-answer "who else uses this" instead: search file contents, find files by glob, and
-list a directory, each on a path that must resolve inside the tree.
-
-The server answers every call in a short-lived worker process, so it can stop a
-call that runs too long or prints too much.
-"""
-
 from __future__ import annotations
 
 import fnmatch
@@ -26,11 +16,7 @@ if TYPE_CHECKING:
 SERVER_NAME = "review-tree"
 
 MAX_OUTPUT_BYTES = 24_000
-"""Bytes of one tool answer a reviewer sees before the truncation notice."""
-
 TIMEOUT_SECONDS = 30
-"""Seconds one tool call may run before the server stops it."""
-
 _MAX_LINE_CHARS = 400
 
 _REFUSED_EXIT_CODE = 3
@@ -83,8 +69,7 @@ TOOLS: list[dict[str, object]] = [
 ]
 
 
-class TreeToolError(Exception):
-    """A tool call the server refuses or cannot answer."""
+class TreeToolError(Exception): ...
 
 
 def call_tool(
@@ -95,8 +80,6 @@ def call_tool(
     max_bytes: int = MAX_OUTPUT_BYTES,
     timeout: float = TIMEOUT_SECONDS,
 ) -> str:
-    """Answer one tool call against *root* in a worker process, bounded in time and size."""
-
     # Constraint: agy chooses the server's working directory, which the worker inherits, and -I stops Python importing modules from it.
     # Constraint: the server runs this module as ``__main__``, so ``__name__`` would not name it.
     module = "review_workflow.tree_tools"
@@ -146,8 +129,6 @@ def call_tool(
 
 
 def run_tool(root: Path, name: str, arguments: Mapping[str, object]) -> Iterator[str]:
-    """Yield the answer lines of one tool call, or raise :class:`TreeToolError`."""
-
     root = root.resolve()
     target = _confined(root, _text(arguments, "path", default="."))
     if name == "search":
@@ -184,8 +165,6 @@ def _text(arguments: Mapping[str, object], key: str, *, default: str | None = No
 
 
 def _confined(root: Path, path: str) -> Path:
-    """Resolve *path* under *root*, refusing anything that lands outside it."""
-
     target = (root / path).resolve()
     if not target.is_relative_to(root):
         raise TreeToolError(f"`{path}` is outside the reviewed repository.")
@@ -195,11 +174,6 @@ def _confined(root: Path, path: str) -> Path:
 
 
 def _files(root: Path, target: Path, glob: object) -> Iterator[str]:
-    """Yield repository paths of the regular files under *target* that match *glob*.
-
-    Symbolic links are never followed or yielded: one can point out of the tree.
-    """
-
     if glob is not None and (not isinstance(glob, str) or not glob):
         raise TreeToolError("`glob` must be a non-empty string.")
     if target.is_file():
@@ -229,8 +203,6 @@ def _matches(path: str, glob: str) -> bool:
 
 
 def serve(root: Path, *, stdin: IO[str], stdout: IO[str]) -> None:
-    """Answer MCP JSON-RPC requests, one per line, until *stdin* closes."""
-
     for line in stdin:
         try:
             request = json.loads(line)
@@ -269,8 +241,6 @@ def _json_object(value: object) -> dict[str, object]:
 
 
 def main(argv: list[str]) -> int:
-    """Serve *argv[0]* over stdio, or answer the one tool call the remaining arguments name."""
-
     root = Path(argv[0])
     if len(argv) == 1:
         serve(root, stdin=sys.stdin, stdout=sys.stdout)

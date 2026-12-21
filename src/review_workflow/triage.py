@@ -1,19 +1,3 @@
-"""LLM-mediated triage of which specialist reviewers to engage.
-
-Deciding who reviews a diff is a semantic question — path-based proxies
-systematically miss the high-value catches (a "pure rendering" change
-that leaks PII into a log; a config-only edit that flips a behavior).
-This module runs a single cheap model call that reads the diff against
-each candidate specialist's *semantic concern*, then answers with an
-engage/skip verdict per specialist. The packet builder filters the
-specialist list to the engaged subset, so non-engaged specialists are
-never spawned.
-
-The conservative default is skip. engage=true requires the model to
-name a specific concern from the diff. Skipping a non-implicated
-specialist costs nothing; engaging one that finds nothing burns tokens.
-"""
-
 from __future__ import annotations
 
 import json
@@ -30,8 +14,7 @@ if TYPE_CHECKING:
     from review_workflow.prompt import RepositoryRules
 
 
-class TriageParseError(ValueError):
-    """Raised when a triage response can't be parsed into engagement verdicts."""
+class TriageParseError(ValueError): ...
 
 
 @with_config(ConfigDict(extra="forbid", strict=True))
@@ -43,16 +26,16 @@ class TriageEntry:
 
 
 class TriageAnswer(BaseModel):
-    """The triage reviewer's whole answer."""
-
-    model_config = ConfigDict(extra="forbid", strict=True)
+    model_config = ConfigDict(
+        extra="forbid",
+        strict=True,
+        json_schema_extra={"description": "The triage reviewer's whole answer."},
+    )
 
     verdicts: list[TriageEntry]
 
 
 class TriageAudit(BaseModel):
-    """The contents of review-triage.json: which candidate specialists triage engaged, and why."""
-
     candidates: list[str]
     engaged: list[str]
     skipped: list[str]
@@ -141,8 +124,6 @@ SPECIALIST_CONCERNS: dict[str, str] = {
         "hardcoded spacing instead of tokens."
     ),
 }
-"""The concerns each specialist reviewer engages on, keyed by specialist name."""
-
 
 _MISSING_CONCERNS = tuple(
     s for s in DEFAULT_FULL_SPECIALISTS if s != CLARITY and s not in SPECIALIST_CONCERNS
@@ -157,10 +138,13 @@ del _MISSING_CONCERNS
 
 
 def candidates(decision: ReviewDecisionRecord) -> tuple[str, ...]:
-    """The specialists triage decides on. Clarity, delta, and prior blocking owners stay fixed."""
     prior = decision.prior_review_context
-    fixed = {CLARITY, DELTA, *(prior.blocking_finding_owners() if prior is not None else ())}
-    return tuple(item for item in decision.specialists if item and item not in fixed)
+    always_engaged = {
+        CLARITY,
+        DELTA,
+        *(prior.blocking_finding_owners() if prior is not None else ()),
+    }
+    return tuple(item for item in decision.specialists if item and item not in always_engaged)
 
 
 def build_triage_prompt(
@@ -170,13 +154,6 @@ def build_triage_prompt(
     candidates: tuple[str, ...],
     rules: RepositoryRules,
 ) -> str:
-    """Build the single-call triage prompt.
-
-    The prompt enumerates each candidate specialist with its semantic
-    concern (not file patterns) and asks for a :class:`TriageAnswer` naming
-    every candidate. The repository's concerns replace a candidate's default lens.
-    """
-
     repo = context.repo
     head_sha = context.head_sha
     pr_number = context.pr_number
@@ -240,12 +217,6 @@ def parse_triage_result(
     *,
     expected: tuple[str, ...] | None = None,
 ) -> dict[str, TriageEntry]:
-    """Per-specialist engagement verdicts from a triage answer.
-
-    When *expected* is supplied, missing specialists default to skip with a
-    synthetic reason — never to silent engage.
-    """
-
     try:
         answer = TriageAnswer.model_validate_json(text)
     except ValidationError as exc:
@@ -266,16 +237,6 @@ def apply_triage(
     decision: ReviewDecisionRecord,
     triage: dict[str, TriageEntry],
 ) -> ReviewDecisionRecord:
-    """Filter :code:`decision.specialists` to the engaged subset plus fixed specialists.
-
-    A no-op for non-specialist modes (follow_up, no_review, ignored_event).
-    For first and escalated modes, returns a new decision with
-    :code:`decision.specialists` narrowed to the engaged candidates plus every
-    planned specialist triage does not decide on (original order preserved),
-    and a :code:`decision.triage` audit payload recording every candidate's
-    engage/skip outcome and reason.
-    """
-
     if decision.mode not in {"first", "escalated"}:
         return decision
 

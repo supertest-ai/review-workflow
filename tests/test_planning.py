@@ -189,10 +189,6 @@ def _approved_artifact(head_sha: str = "prior123") -> LedgerEntry:
 
 
 def test_an_orphaned_baseline_falls_back_to_a_full_review() -> None:
-    """The artifact names the head it reviewed, which a rebase or amend can
-    orphan. Diffing against a commit this history no longer contains compares
-    against something nobody is shipping, so the resolver declining must mean
-    a full review rather than a delta from a ghost."""
     plan = planning.plan_local_review_from_artifact(
         artifact=_approved_artifact(),
         reviewed_oid="new123",
@@ -210,9 +206,6 @@ def test_an_orphaned_baseline_falls_back_to_a_full_review() -> None:
 
 
 def test_a_rebased_baseline_converges_against_its_patch_equivalent() -> None:
-    """When the resolver recovers the rebased counterpart, convergence runs
-    against that commit — the whole point of keeping the review across a
-    rebase instead of starting over."""
     seen: list[tuple[str, str]] = []
 
     def diff_loader(
@@ -245,9 +238,6 @@ def test_a_rebased_baseline_converges_against_its_patch_equivalent() -> None:
 
 
 def test_a_resolver_returning_the_head_itself_is_not_a_baseline() -> None:
-    """Recovering to the current head would make base == head, an empty diff
-    that reads as "nothing changed since the last review" and lets a stale
-    approval stand over unreviewed code."""
     plan = planning.plan_local_review_from_artifact(
         artifact=_approved_artifact(),
         reviewed_oid="new123",
@@ -265,20 +255,6 @@ def test_a_resolver_returning_the_head_itself_is_not_a_baseline() -> None:
 
 
 def test_amended_head_plans_a_delta_review_end_to_end(tmp_path: Path, monkeypatch) -> None:
-    """The resolver, the diff range and the planner have to agree.
-
-    Each is right alone and the branch still restarts if they disagree: the
-    resolver hands back a commit this history does not contain, and a symmetric
-    diff against it resolves to the merge base and reports the whole branch.
-    This pins the three together on a real amended history.
-
-    The subject is mechanical on purpose. An amend keeps it, so it is also the
-    subject of the amended commit, and it reaches the shortcut that answers
-    :code:`no_review` when every message looks like formatting. Only the resolver
-    marking this anchor as out of history — and the planner forwarding that —
-    stops a behavioural delta being waved through on it, and asserting that
-    here makes a break in either one fail.
-    """
     git_sandbox_factory = GitSandboxFactory(tmp_path / "git-sandboxes")
     from review_workflow import cli
 
@@ -330,13 +306,6 @@ def test_amended_head_plans_a_delta_review_end_to_end(tmp_path: Path, monkeypatc
 def test_a_pure_rebase_keeps_its_verdict_instead_of_restarting(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Rebasing an approved branch changes its base, not what it ships.
-
-    The replay proves every commit on the branch reproduces what was reviewed,
-    which makes the anchor the head itself. Reading that as "no delta to
-    compute" and rediscovering the whole branch is the restart this exists to
-    prevent — there is nothing on it a reviewer has not read.
-    """
     from review_workflow import cli
 
     git_sandbox_factory = GitSandboxFactory(tmp_path / "git-sandboxes")
@@ -388,14 +357,6 @@ def test_a_pure_rebase_keeps_its_verdict_instead_of_restarting(
 def test_a_proved_head_anchor_on_a_failed_artifact_still_reviews(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Unchanged content under a changes-requested verdict is not an approval.
-
-    Proving the head was already reviewed says nothing about whether the review
-    passed, so the findings still stand and the change still has to be read.
-    Declining the anchor sends it to a full review, which a reviewer can act
-    on. Admitting it would run targeted specialists over an empty diff and show
-    them nothing at all.
-    """
     from review_workflow import classify
 
     plan = planning.plan_local_review_from_artifact(
@@ -517,8 +478,6 @@ def test_the_next_round_keeps_open_and_answered_findings(
 
 
 def _tree_prior(*, tree: str, branch_base: str, completed_at: str) -> LedgerEntry:
-    """A recorded pass that read a tree, as a local branch pass records one."""
-
     return LedgerEntry(
         run_id="approved-run",
         review_tree_sha=tree,
@@ -563,13 +522,6 @@ def _plan_against_tree_prior(
 def test_a_rebase_that_ships_the_same_work_keeps_its_verdict(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Moving the base alone leaves nothing on the branch nobody has read.
-
-    The anchor cannot be the reviewed tree itself — that tree was read against
-    the old base — so soundness rests on the branch's own patch being the one
-    that was approved. Real git, because that is the comparison under test.
-    """
-
     repo = GitSandboxFactory(tmp_path / "git-sandboxes").create("rebase-same-work")
     repo.write("README.md", "base\n")
     repo.commit("base")
@@ -667,8 +619,6 @@ def test_a_rebase_with_no_matching_patches_loses_its_baseline(
 def test_an_unchanged_base_converges_on_the_tree_that_was_reviewed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The round-to-round case: a fix is reviewed against what the last pass read."""
-
     repo = GitSandboxFactory(tmp_path / "git-sandboxes").create("same-base-converges")
     repo.write("README.md", "base\n")
     repo.commit("base")

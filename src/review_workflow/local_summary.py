@@ -34,8 +34,6 @@ INCOMPLETE_VERDICT_LABEL = "review-incomplete"
 
 
 class LocalSummary(local_validate.ValidationReport):
-    """The contents of local-summary.json: a validation report and its rendered markdown."""
-
     marker: str
     markdown: str = Field(default="", exclude=True)
 
@@ -227,12 +225,6 @@ def _verdict_is_claude_review(review: dict[str, Any]) -> bool:
 
 
 def _finalize_verdict(summary: LocalSummary) -> None:
-    """Atomically write PR Review + verdict commit status from a summary.
-
-    The PR comment has already been written by :func:`_post_summary`; this
-    function only adds the formal PR Review (REQUEST_CHANGES on
-    changes-requested, dismiss-stale on approve) and the success commit status.
-    """
     repository = str(summary.repo)
     pr_number = str(summary.pr_number)
     head_sha = str(summary.head_sha)
@@ -325,7 +317,6 @@ class _SavedDismissals(BaseModel):
 
 
 def packet_dismissals(packet_dir: Path) -> tuple[local_validate.Dismissal, ...]:
-    """Read finalized dismissals from the summary that travels with the cached packet."""
     try:
         saved = (packet_dir / "local-summary.json").read_bytes()
     except FileNotFoundError:

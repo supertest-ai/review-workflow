@@ -36,8 +36,6 @@ PacketKind = Literal["specialist", "follow_up", "none"]
 
 
 class DiffStat(BaseModel):
-    """Line and file totals of the change a decision classified."""
-
     files: int
     additions: int
     deletions: int
@@ -49,8 +47,6 @@ class DiffStat(BaseModel):
 
 
 class ChangedFileRecord(BaseModel):
-    """One changed file as review-decision.json records it."""
-
     filename: str
     status: str
     additions: int
@@ -59,16 +55,12 @@ class ChangedFileRecord(BaseModel):
 
 
 class CommitRecord(BaseModel):
-    """One commit since the last review as review-decision.json records it."""
-
     oid: str
     message: str
     committed_at: str
 
 
 class RejectedPrior(BaseModel):
-    """The recorded run a pass could not converge from."""
-
     run_id: str
     head_sha: str | None
     verdict: str | None
@@ -76,8 +68,6 @@ class RejectedPrior(BaseModel):
 
 
 class PriorFinding(BaseModel):
-    """A finding a prior run raised, carried into the next round with what became of it."""
-
     id: str
     specialist: str
     priority: str
@@ -94,8 +84,6 @@ _OWNER_SPECIALISTS: frozenset[str] = (frozenset(DEFAULT_FULL_SPECIALISTS) - {CLA
 
 
 class PriorReviewContext(BaseModel):
-    """The prior run a convergence pass continues from, as its decision records it."""
-
     run_id: str
     head_sha: str | None
     review_tree_sha: str | None
@@ -104,7 +92,6 @@ class PriorReviewContext(BaseModel):
     findings: list[PriorFinding]
 
     def blocking_finding_owners(self) -> tuple[str, ...]:
-        """Specialists that own a blocking finding on a failed prior review."""
         if self.verdict != "changes-requested":
             return ()
         owners: list[str] = []
@@ -118,8 +105,6 @@ class PriorReviewContext(BaseModel):
 
 
 class ReviewDecisionRecord(BaseModel):
-    """The contents of review-decision.json: a classified decision and what later steps added."""
-
     mode: ReviewMode
     review_intent: ReviewIntent
     reason: str
@@ -143,8 +128,6 @@ class ReviewDecisionRecord(BaseModel):
 
     @classmethod
     def from_decision(cls, decision: ReviewDecision) -> ReviewDecisionRecord:
-        """The record of a classified decision, before any later step adds to it."""
-
         record = cls(
             mode=decision.mode,
             review_intent=decision.review_intent or _review_intent(decision.mode),
@@ -190,8 +173,6 @@ class ReviewDecisionRecord(BaseModel):
 
 
 class ReviewContext(BaseModel):
-    """The contents of review-context.json: what a pass reviews and the decision behind it."""
-
     repo: str
     repo_owner: str
     repo_name: str
@@ -212,8 +193,6 @@ class ReviewContext(BaseModel):
 
 
 class PrPayload(BaseModel):
-    """The contents of pr-payload.json: the reviewed change's metadata and diff."""
-
     pr: PrSummary
     pr_number: int | None
     head_sha: str
@@ -223,7 +202,10 @@ class PrPayload(BaseModel):
 class PacketManifest(BaseModel):
     """The contents of manifest.json: what a packet reviews and where its prompts and results live.
 
-    The directories and prompt paths are relative to the packet directory.
+    Attrs:
+        prompts_dir: relative to the packet directory.
+        results_dir: relative to the packet directory.
+        prompt_paths: relative to the packet directory.
     """
 
     packet_version: int
@@ -265,8 +247,6 @@ def write_packet(
     pr_payload: PrPayload | None,
     output_dir: Path,
 ) -> PacketManifest:
-    """Write an LLM-friendly local review packet without invoking a model."""
-
     if context.base_sha is None and pr_payload is not None:
         context = context.model_copy(update={"base_sha": pr_payload.pr.base_ref_oid})
 
@@ -401,7 +381,6 @@ def _clear_generated_packet_paths(output_dir: Path, prompts_dir: Path, results_d
 def _select_command_specialists(
     base: str, reviewed: str, *, changed_since_last_pass: bool
 ) -> tuple[list[str], dict[str, str]]:
-    """The declared command specialists this pass runs, and why each other one does not."""
     specs = routing.load_repo_config_at(base).command_specialists
     if not specs:
         return [], {}

@@ -1,5 +1,3 @@
-"""PR target lookup and normalization of the inputs to a local review."""
-
 from __future__ import annotations
 
 import re
@@ -21,16 +19,12 @@ _HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 
 @dataclass(frozen=True)
 class PrRefs:
-    """Head commit and base branch metadata for a GitHub pull request."""
-
     head_sha: str
     base_ref: str
     base_sha: str = ""
 
 
 class ResolvedLocalRun(BaseModel):
-    """Normalized parameters for one local review invocation."""
-
     driver: DriverChoice | None = None
     follow_up: bool = False
     no_triage: bool = False
@@ -41,8 +35,6 @@ class ResolvedLocalRun(BaseModel):
 
 
 def git_repo_root(cwd: Path | None = None) -> Path:
-    """Top-level directory of the current git worktree."""
-
     completed = subprocess.run(
         ["git", "rev-parse", "--show-toplevel"],
         cwd=cwd,
@@ -55,8 +47,6 @@ def git_repo_root(cwd: Path | None = None) -> Path:
 
 
 def fetch_pr_refs(pr_number: int, *, repo: str | None = None) -> PrRefs:
-    """Fetch a pull request's head SHA, base branch name, and base SHA via REST."""
-
     repo_slug = repo or "{owner}/{repo}"
     output = run_gh(
         [
@@ -79,8 +69,6 @@ def ensure_remote_branch(
     *,
     expected_ancestor: str = "",
 ) -> str:
-    """Ensure :code:`origin/<branch>` is present locally (and contains *expected_ancestor*)."""
-
     remote_ref = f"origin/{branch}"
     full_ref = f"refs/remotes/{remote_ref}"
     needs_fetch = not _git_ref_exists(repo_root, full_ref)
@@ -123,8 +111,6 @@ def ensure_remote_branch(
 
 
 def ensure_pr_head_commit(repo_root: Path, pr_number: int, head_sha: str) -> None:
-    """Ensure *head_sha* exists locally, fetching :code:`pull/<pr>/head` when needed."""
-
     if _git_commit_exists(repo_root, head_sha):
         return
     if _has_origin_remote(repo_root):
@@ -152,8 +138,6 @@ def ensure_pr_head_commit(repo_root: Path, pr_number: int, head_sha: str) -> Non
 
 
 def default_base_ref(repo_root: Path) -> str:
-    """Default remote base ref from :code:`origin/main`, :code:`origin/HEAD`, or :code:`origin/master`."""
-
     local_ref = local_default_branch_ref(repo_root)
     if local_ref is not None:
         return local_ref
@@ -164,8 +148,6 @@ def default_base_ref(repo_root: Path) -> str:
 
 
 def resolve_commit_sha(repo_root: Path, rev: str) -> str:
-    """Resolve a git ref or SHA to a full 40-character commit SHA."""
-
     completed = subprocess.run(
         ["git", "-C", str(repo_root), "rev-parse", "--verify", f"{rev}^{{commit}}"],
         capture_output=True,
@@ -179,8 +161,6 @@ def resolve_commit_sha(repo_root: Path, rev: str) -> str:
 
 
 def resolve_tree_sha(repo_root: Path, commit_sha: str) -> str:
-    """Resolve the tree SHA recorded by *commit_sha*."""
-
     completed = subprocess.run(
         ["git", "-C", str(repo_root), "rev-parse", "--verify", f"{commit_sha}^{{tree}}"],
         capture_output=True,
@@ -194,8 +174,6 @@ def resolve_tree_sha(repo_root: Path, commit_sha: str) -> str:
 
 
 def resolve_merge_base(repo_root: Path, base_ref: str, head_sha: str) -> str:
-    """Resolve *base_ref* to a 40-char SHA, or compute merge-base with *head_sha*."""
-
     base = base_ref.strip()
     if not base:
         raise ValueError("--base must be a ref or SHA, got empty string")
@@ -225,8 +203,6 @@ def resolve_local_run(
     follow_up: bool = False,
     no_triage: bool = False,
 ) -> ResolvedLocalRun:
-    """Resolve and validate every input for a local review run before execution."""
-
     if follow_up:
         if pr_number is None:
             raise ValueError("--follow-up requires --pr <N>")
@@ -299,8 +275,6 @@ def resolve_local_run(
 
 
 def render_shell_assignments(resolved: ResolvedLocalRun) -> str:
-    """Render shell-escaped assignments for thin wrapper scripts."""
-
     pairs = [
         ("RESOLVED_DRIVER", resolved.driver or ""),
         ("RESOLVED_FOLLOW_UP", "1" if resolved.follow_up else ""),

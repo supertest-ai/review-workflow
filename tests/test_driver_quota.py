@@ -14,7 +14,6 @@ if TYPE_CHECKING:
 
 
 def _local(year: int, month: int, day: int, hour: int, minute: int) -> datetime:
-    """The naive wall-clock time the provider printed, in this machine's zone."""
     return datetime(year, month, day, hour, minute).astimezone()
 
 
@@ -103,8 +102,6 @@ def test_detect_recognizes_quota_errors_that_name_no_reset(line: str) -> None:
     ],
 )
 def test_detect_ignores_output_that_is_not_a_quota_refusal(text: str) -> None:
-    """A reviewer discussing quota code, and every other machinery failure,
-    must not take the driver out of commission."""
     assert driver_quota.detect("codex", text) is None
 
 
@@ -141,9 +138,6 @@ def test_a_block_covers_only_the_driver_it_names(tmp_path: Path) -> None:
 
 
 def test_an_undeletable_mark_never_blocks_a_run(tmp_path: Path, monkeypatch) -> None:
-    """The cleanup is opportunistic. A mark that cannot be removed — a
-    read-only state dir, a racing sibling worktree — must still read as
-    expired rather than raising out of a review that was about to run."""
     block = driver_quota.detect("codex", CODEX_QUOTA_STDERR)
     assert block is not None
     driver_quota.record(block, state_dir=tmp_path)
@@ -157,8 +151,6 @@ def test_an_undeletable_mark_never_blocks_a_run(tmp_path: Path, monkeypatch) -> 
 
 
 def test_a_mark_that_cannot_be_written_does_not_crash_the_run(tmp_path: Path) -> None:
-    """Recording is a favour to the next run, never a precondition for this
-    one — the failure it describes still has to be reported."""
     unwritable = tmp_path / "file-not-a-dir"
     unwritable.write_text("")
     block = driver_quota.detect("codex", CODEX_QUOTA_STDERR)
@@ -168,8 +160,6 @@ def test_a_mark_that_cannot_be_written_does_not_crash_the_run(tmp_path: Path) ->
 
 
 def test_unreadable_state_never_blocks_a_run(tmp_path: Path) -> None:
-    """Machine-local state is a convenience. A corrupt file must not be the
-    reason a review cannot run."""
     (tmp_path / "codex.json").write_text("{ not json")
 
     assert driver_quota.active_block("codex", state_dir=tmp_path) is None
@@ -195,8 +185,6 @@ def test_recording_the_same_driver_twice_replaces_the_window(tmp_path: Path) -> 
 def test_a_block_recorded_in_one_worktree_is_seen_from_its_sibling(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """The property the whole design rests on: agents run in sibling
-    worktrees, so a discovery in one must spare the next one a wasted run."""
     main = GitSandbox.create(tmp_path / "git-worktree-sandbox")
     main.write("README.md", "test repository\n")
     main.commit("initial")

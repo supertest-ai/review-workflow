@@ -1,5 +1,3 @@
-"""Read-only lookup of local Git remote-tracking refs."""
-
 from __future__ import annotations
 
 import subprocess
@@ -18,7 +16,6 @@ def _git_command(repo_root: Path | None, *args: str) -> list[str]:
 
 
 def origin_head_branch(repo_root: Path | None = None) -> str | None:
-    """Branch name :code:`refs/remotes/origin/HEAD` points to, or :data:`None`."""
     completed = subprocess.run(
         _git_command(repo_root, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"),
         capture_output=True,
@@ -36,7 +33,6 @@ def origin_head_branch(repo_root: Path | None = None) -> str | None:
 
 
 def local_default_branch_ref(repo_root: Path | None = None) -> str | None:
-    """Local remote-tracking ref for the default branch, without fetching."""
     candidates: list[str] = ["refs/remotes/origin/main"]
     origin_head = origin_head_branch(repo_root)
     if origin_head is not None:

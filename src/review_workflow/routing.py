@@ -34,7 +34,6 @@ RESERVED_COMMAND_SPECIALIST_NAMES: frozenset[str] = frozenset(DEFAULT_FULL_SPECI
 
 
 def specialist_of(prompt_name: str) -> str:
-    """The specialist a packet prompt or result belongs to, from its file stem."""
     return prompt_name.partition("--")[0]
 
 
@@ -83,13 +82,12 @@ class LocalConvergenceRouting:
         return tuple(rule for rule in self.rules if rule.matches(paths))
 
     def convergence_specialists(self, owners: tuple[str, ...] = ()) -> tuple[str, ...]:
-        """Specialists for a local re-review under escape-hatch thresholds."""
         if self.governance_tier == "light":
-            base = self.full_specialists
+            tier_specialists = self.full_specialists
         else:
-            base = (DELTA, CLARITY) if CLARITY in self.full_specialists else (DELTA,)
+            tier_specialists = (DELTA, CLARITY) if CLARITY in self.full_specialists else (DELTA,)
         selected: list[str] = []
-        for specialist in (*owners, *base):
+        for specialist in (*owners, *tier_specialists):
             if specialist not in selected:
                 selected.append(specialist)
         return tuple(selected)
@@ -125,8 +123,6 @@ class _Config(BaseModel):
 
 
 class RoutingRuleConfig(_Config):
-    """One :code:`[[local_convergence.rules]]` entry."""
-
     name: str = Field(min_length=1)
     paths: tuple[str, ...] = Field(min_length=1)
     specialists: tuple[str, ...] = ()
@@ -134,16 +130,12 @@ class RoutingRuleConfig(_Config):
 
 
 class FullReviewRuleConfig(_Config):
-    """One :code:`[[local_convergence.full_review_when]]` entry."""
-
     name: str = Field(min_length=1)
     all_rules_match: tuple[str, ...] = Field(min_length=1)
     reason: str | None = None
 
 
 class EscapeHatchesConfig(_Config):
-    """The :code:`[local_convergence.escape_hatches]` table."""
-
     max_files_before_full: int = LocalConvergenceRouting.max_files_before_full
     max_changed_lines_before_full: int = LocalConvergenceRouting.max_changed_lines_before_full
     max_production_additions_before_full: int = (
@@ -153,8 +145,6 @@ class EscapeHatchesConfig(_Config):
 
 
 class LocalConvergenceConfig(_Config):
-    """The :code:`[local_convergence]` table."""
-
     full_specialists: tuple[str, ...] = DEFAULT_FULL_SPECIALISTS
     # Constraint: merge bases of open PRs may still set default_specialists in .review-workflow.toml; remove it once none do.
     default_specialists: tuple[str, ...] = ()
@@ -172,15 +162,14 @@ class LocalConvergenceConfig(_Config):
 
 
 class DiffRuleConfig(_Config):
-    """One :code:`[[diff_rules]]` entry: a low-severity finding raised from the diff itself.
+    """One [[diff_rules]] entry: a low-severity finding raised from the diff itself.
 
-    It fires on a changed file under one of its path globs when the diff adds a
-    match of its pattern that the diff does not remove, or brings back a removed
-    line with a different match. Moving a line raises nothing.
-
-    Attributes:
-        changed_only: When true, fire only when a removed match is replaced or a
-            removed line comes back with a different match.
+    Attrs:
+        pattern: fires when the diff adds a match the diff does not remove, or
+            brings back a removed line with a different match. Moving a line
+            raises nothing.
+        changed_only: fire only when a removed match is replaced or a removed
+            line comes back with a different match.
     """
 
     paths: tuple[str, ...] = Field(min_length=1)
@@ -191,8 +180,6 @@ class DiffRuleConfig(_Config):
 
 
 class CommandSpecialistConfig(_Config):
-    """One :code:`[[command_specialists]]` entry: a repo-owned executable review gate."""
-
     name: str = Field(min_length=1)
     paths: tuple[str, ...] = Field(min_length=1)
     command: tuple[str, ...] = Field(min_length=1)
@@ -216,26 +203,22 @@ class CommandSpecialistConfig(_Config):
         return self
 
     def matches(self, paths: tuple[str, ...]) -> bool:
-        """True when any path matches one of this command's globs."""
         return RoutingRule(name=self.name, paths=self.paths, specialists=()).matches(paths)
 
 
 class GhConfig(_Config):
-    """The :code:`[gh]` table."""
-
     require_wrapper: bool = False
 
 
 class ClaudeConfig(_Config):
-    """The :code:`[claude]` table."""
-
     token_dir: str | None = None
 
 
 class ReviewWorkflowConfig(_Config):
-    """A :code:`.review-workflow.toml`.
+    """A .review-workflow.toml.
 
-    :func:`review_workflow.prompt.parse_prompt_config` checks the :code:`[prompts]` table.
+    Attrs:
+        prompts: checked by review_workflow.prompt.parse_prompt_config, not here.
     """
 
     local_convergence: LocalConvergenceConfig = LocalConvergenceConfig()
@@ -274,7 +257,6 @@ def load_repo_config(start: Path | None = None) -> ReviewWorkflowConfig:
 
 
 def load_repo_config_at(base: str, *, cwd: Path | None = None) -> ReviewWorkflowConfig:
-    """Read :code:`.review-workflow.toml` from git revision *base*, or defaults when absent."""
     prefix = ["git", "-C", str(cwd)] if cwd is not None else ["git"]
     env = clean_git_env()
     try:

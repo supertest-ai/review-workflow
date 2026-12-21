@@ -597,8 +597,6 @@ def test_post_summary_comments_on_pr(monkeypatch, tmp_path) -> None:
 
 
 def test_post_summary_submits_request_changes_on_changes_requested(monkeypatch, tmp_path) -> None:
-    """changes-requested verdict drives a PR Review with REQUEST_CHANGES,
-    not a success status."""
     monkeypatch.chdir(tmp_path)
     calls: list[list[str]] = []
     packet_dir = tmp_path / "packet"
@@ -769,8 +767,6 @@ def test_post_summary_follow_up_comment_approves_when_all_threads_resolved(
 def test_post_summary_follow_up_comment_lists_needs_full_review_threads(
     monkeypatch, tmp_path
 ) -> None:
-    """A thread the follow-up pass could not judge (needs_full_review) is
-    surfaced in the changes-requested comment alongside its reason."""
     monkeypatch.chdir(tmp_path)
     calls: list[list[str]] = []
     packet_dir = tmp_path / "packet"
@@ -845,10 +841,6 @@ def test_post_summary_persists_ledger_before_verdict_finalize(monkeypatch, tmp_p
 
 
 def test_post_summary_pr_number_override_accepts_branch_only_packet(monkeypatch, tmp_path) -> None:
-    """When a packet has no PR identity (built via the cacheable moon task),
-    the workflow's post step supplies --pr / --repo overrides.
-    :func:`~review_workflow.local_summary.post_summary` should accept these and
-    post to the named PR."""
     monkeypatch.chdir(tmp_path)
     calls: list[list[str]] = []
     packet_dir = tmp_path / "packet"
@@ -1059,11 +1051,6 @@ def test_post_summary_never_reuses_approval_over_incomplete_evidence(
 def test_post_summary_applies_dismissals_to_a_packet_that_kept_its_results(
     monkeypatch, tmp_path
 ) -> None:
-    """A packet that can still show its evidence is judged on that evidence.
-
-    Its serialized summary predates the dismissals a post is handed, so reading
-    that instead would drop them and post the write-time verdict.
-    """
     monkeypatch.chdir(tmp_path)
     calls: list[list[str]] = []
     packet_dir = tmp_path / "packet"

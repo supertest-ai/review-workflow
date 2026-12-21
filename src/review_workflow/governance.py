@@ -1,11 +1,3 @@
-"""The governance tier of a branch: light when every changed file is in a governance-light project.
-
-A light branch is reviewed by the routing's light specialists only.
-Tags are read at the branch's merge base with main, never at the reviewed
-head, so a branch cannot tag itself light, and any :code:`moon.yml` change is
-full tier.
-"""
-
 from __future__ import annotations
 
 import subprocess
@@ -77,7 +69,6 @@ def _project_roots(ref: str, raw: object) -> list[str]:
 
 
 def projects_at(ref: str) -> dict[str, bool]:
-    """Each moon project root at :code:`ref`, mapped to whether it carries the light tag."""
     workspace = yaml.safe_load(_git("show", f"{ref}:.moon/workspace.yml", check=False))
     if not isinstance(workspace, dict):
         return {}
@@ -91,7 +82,6 @@ def projects_at(ref: str) -> dict[str, bool]:
 
 
 def tier(paths: Iterable[str], projects: Mapping[str, bool]) -> Literal["light", "full"]:
-    """Light only when every path's innermost owning project is light; nothing changed is full."""
     paths = list(paths)
 
     def owner(path: str) -> str:
@@ -106,7 +96,6 @@ def tier(paths: Iterable[str], projects: Mapping[str, bool]) -> Literal["light",
 
 
 def changed_paths(base: str, reviewed: str) -> list[str]:
-    """Paths changed from :code:`base` to :code:`reviewed`; a rename lists both sides."""
     output = _git(
         "-c", "core.quotePath=false", "diff", "--no-renames", "--name-only", base, reviewed
     )
@@ -116,7 +105,6 @@ def changed_paths(base: str, reviewed: str) -> list[str]:
 def light_routing(
     routing: LocalConvergenceRouting, *, branch_base: str, reviewed: str
 ) -> LocalConvergenceRouting:
-    """:code:`routing` narrowed to the light specialists when the branch is light."""
     if tier(changed_paths(branch_base, reviewed), projects_at(branch_base)) == "full":
         return routing
     light = tuple(name for name in routing.full_specialists if name in routing.light_specialists)

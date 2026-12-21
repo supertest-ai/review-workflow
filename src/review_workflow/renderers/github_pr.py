@@ -50,7 +50,8 @@ RISK_PROFILE_VALUE_CHARS = 300
 class RenderContext:
     """The facts about a review that its summary comment reports.
 
-    Not frozen: :func:`publish` fills in the risk profile it reads off the PR.
+    Attrs:
+        risk_profile: filled in by publish from the PR when unset.
     """
 
     repo: str | None
@@ -189,8 +190,6 @@ def specialist_outcome_rows(
     results: dict[str, SpecialistResult],
     skipped: dict[str, str],
 ) -> list[str]:
-    """One line per specialist: what it concluded, or why it did not run."""
-
     rows: list[str] = []
     for name in specialists:
         result = results.get(name)
@@ -211,14 +210,6 @@ def specialist_outcome_rows(
 
 
 def review_provenance(*, context: RenderContext, from_cache: bool, verdict: str) -> list[str]:
-    """Explain a cache hit without overstating the history it preserves.
-
-    The cached packet records the final pass, not every prior fix iteration.
-    Surface the producer and final-pass coverage that we can prove, while only
-    using the stronger "converged locally" wording for an approved packet that
-    was actually produced outside GitHub Actions.
-    """
-
     if not from_cache:
         return []
 
@@ -348,8 +339,6 @@ def publish(
 
 
 def parse_risk_profile(body: str) -> dict[str, str]:
-    """Extract the bounded :code:`risk-profile:v1` fields from a PR body."""
-
     marker_index = body.find(RISK_PROFILE_MARKER)
     if marker_index < 0:
         return {}
@@ -376,8 +365,6 @@ def parse_risk_profile(body: str) -> dict[str, str]:
 
 
 def load_pr_risk_profile(repository: str, pr_number: str) -> dict[str, str]:
-    """Fetch optional PR risk metadata without making summary publication depend on it."""
-
     try:
         body = contract.run_gh(
             ["api", f"repos/{repository}/pulls/{pr_number}", "--jq", ".body"],
@@ -502,7 +489,6 @@ def post_inline_review(
     head_sha: str,
     comments: Sequence[tuple[Finding, DiffPosition]],
 ) -> None:
-    """Publish all mapped inline findings in a single COMMENT pull-request review."""
     payload = {
         "commit_id": head_sha,
         "event": "COMMENT",
@@ -605,8 +591,6 @@ def finding_rows(findings: tuple[Finding, ...], *, blocking: bool) -> list[str]:
 
 
 def dismissed_finding_rows(dismissed_findings: Sequence[DismissedFinding]) -> list[str]:
-    """The table of dismissed findings every review surface renders."""
-
     rows = [
         "| Priority | Specialist | File | Finding | Rationale |",
         "|---|---|---|---|---|",

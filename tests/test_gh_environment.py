@@ -60,7 +60,6 @@ def _stub(path: Path, script: str) -> None:
 
 @pytest.fixture
 def path_gh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """A `gh` on PATH that records each call in the returned file."""
     calls = tmp_path / "path-gh-calls"
     _stub(tmp_path / "bin/gh", f'echo "path-gh $*" | tee -a {calls}')
     monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
@@ -122,7 +121,6 @@ def test_review_gh_receives_home_without_application_secret(
 def test_review_gh_output_stays_plain_for_a_tool_that_colours_on_any_force(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path_gh: Path
 ) -> None:
-    """Moon colours whenever CLICOLOR_FORCE is set, even to 0, so gh's env must not carry it."""
     _reviewed_repo(tmp_path, monkeypatch, "https://github.com/example/project.git")
     monkeypatch.setenv("CLICOLOR_FORCE", "3")
     _stub(

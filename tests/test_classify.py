@@ -330,7 +330,6 @@ def test_local_convergence_mechanical_format_skips_model_review() -> None:
 
 
 def test_local_convergence_ignores_a_retained_subject_on_an_amended_anchor() -> None:
-    """An amended commit can retain a formatting subject while introducing unreviewed behavior."""
     files = (_file("apps/platform/backend/api/main.py", additions=12, deletions=3),)
     commits = (_commit("style: ruff format the module"),)
 
@@ -681,7 +680,6 @@ def test_no_file_changes_after_approved_review_is_no_review() -> None:
 
 
 def test_rebase_that_orphans_the_review_anchor_still_reviews() -> None:
-    """An approval cannot cover rewritten code when its reviewed anchor is unavailable."""
     decision = classify_review(
         prior_bot_inline_comments=1,
         prior_bot_pr_comments=1,
@@ -1869,7 +1867,6 @@ def test_base_sha_can_fall_back_to_latest_inline_comment_commit() -> None:
 
 
 def test_base_sha_reads_the_commit_an_inline_comment_was_written_against() -> None:
-    """A surviving comment can point at the new head; its original commit identifies the reviewed code."""
     commits = (_commit("rebased", oid="rebased-head"),)
     inline_comments = [
         {
@@ -2124,7 +2121,6 @@ def test_review_commit_fetch_timeout_fails_closed(monkeypatch: MonkeyPatch) -> N
 def test_base_sha_recovers_an_anchor_across_a_non_utf8_diff(
     tmp_path: Path, monkeypatch: MonkeyPatch
 ) -> None:
-    """Review recovery must preserve patch bytes that cannot be decoded as UTF-8."""
     git_sandbox_factory = GitSandboxFactory(tmp_path / "git-sandboxes")
     repo = git_sandbox_factory.create("non-utf8-patch")
     repo.write("README.md", "base\n")
@@ -2164,7 +2160,6 @@ def test_base_sha_recovers_an_anchor_across_a_non_utf8_diff(
 def test_base_sha_accepts_rebase_across_a_change_in_the_patch_context_window(
     tmp_path: Path, monkeypatch: MonkeyPatch
 ) -> None:
-    """Changed context alters patch identity without changing the reviewed edit."""
     git_sandbox_factory = GitSandboxFactory(tmp_path / "git-sandboxes")
     repo = git_sandbox_factory.create("context-window-rebase")
     base_contents = "".join(f"line-{number}\n" for number in range(1, 21))
@@ -2205,7 +2200,6 @@ def test_base_sha_accepts_rebase_across_a_change_in_the_patch_context_window(
 def test_base_sha_rejects_a_rebase_that_resurrected_a_reverted_change(
     tmp_path: Path, monkeypatch: MonkeyPatch
 ) -> None:
-    """The review covers the final tree, not an intermediate commit that still contained the debug file."""
     git_sandbox_factory = GitSandboxFactory(tmp_path / "git-sandboxes")
     repo = git_sandbox_factory.create("resurrected-reverted-change")
     repo.write("README.md", "base\n")
@@ -2248,7 +2242,6 @@ def test_base_sha_rejects_a_rebase_that_resurrected_a_reverted_change(
 def test_base_sha_rejects_a_branch_that_dropped_a_reviewed_commit(
     tmp_path: Path, monkeypatch: MonkeyPatch
 ) -> None:
-    """A shorter series cannot inherit approval by matching only a prefix of the reviewed history."""
     git_sandbox_factory = GitSandboxFactory(tmp_path / "git-sandboxes")
     repo = git_sandbox_factory.create("dropped-reviewed-commit")
     repo.write("README.md", "base\n")
@@ -2424,7 +2417,6 @@ def test_anchor_recovers_an_amended_head_when_the_base_did_not_move(
     tmp_path: Path,
     monkeypatch: MonkeyPatch,
 ) -> None:
-    """An unchanged base lets the caller compare complete trees without hiding amended content."""
     git_sandbox_factory = GitSandboxFactory(tmp_path / "git-sandboxes")
     repo = git_sandbox_factory.create("amended-head")
     repo.write("README.md", "base\n")
@@ -2450,7 +2442,6 @@ def test_anchor_refuses_an_orphaned_head_unless_the_caller_opts_in(
     tmp_path: Path,
     monkeypatch: MonkeyPatch,
 ) -> None:
-    """Callers that locate anchors only in the commit list cannot safely diff an orphaned anchor."""
     git_sandbox_factory = GitSandboxFactory(tmp_path / "git-sandboxes")
     repo = git_sandbox_factory.create("amended-head-default")
     repo.write("README.md", "base\n")
@@ -2474,7 +2465,6 @@ def test_anchor_refuses_an_orphan_whose_base_moved(
     tmp_path: Path,
     monkeypatch: MonkeyPatch,
 ) -> None:
-    """Diffing against the orphan would attribute upstream changes to the author."""
     git_sandbox_factory = GitSandboxFactory(tmp_path / "git-sandboxes")
     repo = git_sandbox_factory.create("rebased-and-amended")
     repo.write("README.md", "base\n")
@@ -2572,7 +2562,6 @@ def test_base_sha_rejects_an_empty_commit_paired_with_real_work(
     tmp_path: Path,
     monkeypatch: MonkeyPatch,
 ) -> None:
-    """An empty reviewed commit cannot approve newly added content."""
     git_sandbox_factory = GitSandboxFactory(tmp_path / "git-sandboxes")
     repo = git_sandbox_factory.create("empty-paired-with-work")
     repo.write("README.md", "base\n")
@@ -2612,7 +2601,6 @@ def test_empty_commit_detection_separates_the_shapes_that_yield_no_patch(
     tmp_path: Path,
     monkeypatch: MonkeyPatch,
 ) -> None:
-    """An absent patch can mean an empty commit or a merge that changed the reviewed tree."""
     git_sandbox_factory = GitSandboxFactory(tmp_path / "git-sandboxes")
     from review_workflow import classify as review
 
@@ -2647,7 +2635,6 @@ def test_base_sha_rejects_a_merge_that_dropped_what_the_replay_applied(
     tmp_path: Path,
     monkeypatch: MonkeyPatch,
 ) -> None:
-    """Skipping the merge would retain side-branch content that the reviewed tree excluded."""
     git_sandbox_factory = GitSandboxFactory(tmp_path / "git-sandboxes")
     repo = git_sandbox_factory.create("merge-dropped-side")
     repo.write("README.md", "base\n")

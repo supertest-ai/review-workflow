@@ -1,5 +1,3 @@
-"""The governance tier of a branch and the review routing it selects, on real git history."""
-
 from __future__ import annotations
 
 import subprocess
@@ -53,7 +51,6 @@ def _init_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, files: dict[str,
 
 @pytest.fixture
 def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """A repository whose base tags try and prototypes, but not their neighbours."""
     return _init_repo(
         tmp_path,
         monkeypatch,
@@ -72,7 +69,6 @@ def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 def _specialists(repo: Path) -> tuple[str, ...]:
-    """The full specialist set a review of the branch runs."""
     routing = governance.light_routing(
         _ROUTING, branch_base=_git(repo, "rev-parse", "main"), reviewed="HEAD"
     )

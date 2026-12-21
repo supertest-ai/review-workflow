@@ -372,7 +372,6 @@ def _install_poison_path_agy(bin_dir: Path) -> Path:
 
 
 def _write_ladder(tmp_path: Path, *lists: str) -> None:
-    """Write the user's model ladder under the XDG_CONFIG_HOME conftest points at tmp_path."""
     path = tmp_path / "xdg-config" / "review-workflow" / "config.toml"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(["[models]", *lists]) + "\n")

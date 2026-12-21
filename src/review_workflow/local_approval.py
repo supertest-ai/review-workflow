@@ -1,5 +1,3 @@
-"""Approval checks against the clone's local review ledger."""
-
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -14,8 +12,6 @@ APPROVED_STATUSES = frozenset({"complete", "no_review"})
 
 
 class ApprovalCheckResult(BaseModel):
-    """Outcome of checking the local review ledger for an approving run."""
-
     approved: bool
     pr_number: int | None = None
     head_sha: str | None = None
@@ -45,12 +41,6 @@ def check_local_approval(
     head_sha: str | None = None,
     pr_number: int | None = None,
 ) -> ApprovalCheckResult:
-    """Search the review ledger of *repo_root*'s clone for a valid approving run.
-
-    Rejects a symlinked ledger file, so a link into other content cannot spoof
-    an approval.
-    """
-
     oids = tuple(dict.fromkeys(oid for oid in (tree_sha, head_sha) if oid))
     if not oids:
         raise ValueError("At least one of tree_sha or head_sha is required.")
@@ -207,8 +197,6 @@ def _is_valid_approval(run: run_artifact.ReviewRun) -> bool:
 
 
 def _has_no_symlink_ancestors(stop_root: Path, path: Path) -> bool:
-    """Return True when neither *path* nor any ancestor below *stop_root* is a symlink."""
-
     current = path
     while True:
         if current.is_symlink():

@@ -1,11 +1,3 @@
-"""The ordered lists of models a review picks its driver and models from.
-
-A rung is :code:`driver:model[:effort]`. :code:`preferred` runs specialists,
-triage and follow-up; :code:`light_preferred` runs clarity. The user file
-:code:`config.toml` under :code:`$XDG_CONFIG_HOME/review-workflow` (by default
-:code:`~/.config/review-workflow`) replaces each list it sets.
-"""
-
 from __future__ import annotations
 
 import os
@@ -22,8 +14,6 @@ DRIVERS = ("claude", "codex", "antigravity")
 
 @dataclass(frozen=True)
 class Rung:
-    """One driver, the model it runs and, optionally, the effort it runs at."""
-
     driver: str
     model: str
     effort: str | None = None
@@ -38,8 +28,6 @@ class Ladder:
     light_preferred: tuple[Rung, ...]
 
     def light_rung(self, run: Rung) -> Rung:
-        """The clarity rung for a run on :code:`run`: its driver's light rung, else :code:`run`."""
-
         return next((rung for rung in self.light_preferred if rung.driver == run.driver), run)
 
 
@@ -63,8 +51,6 @@ def user_config_path() -> Path:
 
 
 def load(path: Path | None = None) -> Ladder:
-    """The built-in ladder with each list the user file at :code:`path` sets in its place."""
-
     path = path or user_config_path()
     if not path.is_file():
         return BUILT_IN
@@ -94,8 +80,6 @@ def _parse_list(models: dict[str, object], key: str, path: Path) -> tuple[Rung, 
 
 
 def parse_rung(value: object) -> Rung:
-    """Parse :code:`driver:model[:effort]`."""
-
     parts = value.split(":") if isinstance(value, str) else []
     if len(parts) not in (2, 3) or not all(parts):
         raise ValueError(f"{value!r} is not driver:model[:effort]")
@@ -113,13 +97,6 @@ def first_usable(
     unusable: Callable[[str], str | None],
     exclude: Collection[Rung] = (),
 ) -> tuple[Rung | None, list[str]]:
-    """The first rung on the given driver (any driver when None) that can run here.
-
-    The unusable callback returns the reason a driver cannot run here, or None
-    when it can. Rungs in :code:`exclude` are skipped without adding a note.
-    The second value holds one note per skipped candidate rung.
-    """
-
     notes: list[str] = []
     for rung in rungs:
         if driver is not None and rung.driver != driver:

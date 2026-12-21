@@ -305,8 +305,6 @@ NO_RULES_FIELD = "This repository has no rules file, so leave `rule` null on eve
 
 @dataclass(frozen=True)
 class RepositoryRules:
-    """The rules a review answers to: the AGENTS.md files over the change and the repository's prompt text."""
-
     agents_md: str = ""
     scoped_agents_md: Mapping[str, str] = field(default_factory=dict)
     review_rules: str = REVIEW_RULES
@@ -319,11 +317,6 @@ class RepositoryRules:
 
 
 def parse_prompt_config(agents_md: str, config: str) -> RepositoryRules:
-    """:class:`RepositoryRules` from AGENTS.md and the :code:`[prompts]` table of a :code:`.review-workflow.toml`.
-
-    Each key replaces the package's text for that block; a key or specialist
-    the package does not know is an error, since it would otherwise be ignored.
-    """
     prompts = tomllib.loads(config).get("prompts", {})
     unknown = set(prompts) - {"review_rules", "rule_field", "specialists", "triage_concerns"}
     for table in ("specialists", "triage_concerns"):
@@ -336,22 +329,12 @@ def parse_prompt_config(agents_md: str, config: str) -> RepositoryRules:
 
 
 def changed_paths(diff: str) -> tuple[str, ...]:
-    """The files a unified diff touches, on either side."""
     return tuple(
         sorted({line[6:] for line in diff.splitlines() if line.startswith(("--- a/", "+++ b/"))})
     )
 
 
 def repository_rules(head_sha: object, diff: str = "") -> RepositoryRules:
-    """The rules where :code:`head_sha` forked from the default branch, which every review finding answers to.
-
-    Each AGENTS.md in a directory above a file :code:`diff` changes binds that file,
-    as the root AGENTS.md says.
-
-    Read from the default branch rather than the reviewed branch, so a PR cannot
-    relax the rules it is judged by. A packet's :code:`base_sha` is no substitute:
-    on a convergence or follow-up pass it is an earlier head of the same branch.
-    """
     if not head_sha:
         raise ValueError("a review needs its head commit to read the repository rules")
 
@@ -503,7 +486,6 @@ When you cannot carry out these instructions — two of them contradict each oth
 def clarity_prompt(
     context: ReviewContext, targets: Sequence[Target], rules: RepositoryRules
 ) -> str:
-    """The clarity prompt for one batch of files."""
     review_intent = context.review_intent
     convergence = (
         "Set `convergence` to new, and `prior_finding_id` and `rebuttal` to null.\n\n"

@@ -1,5 +1,3 @@
-"""Findings that a repository's diff rules raise from a diff, with no reviewer involved."""
-
 from __future__ import annotations
 
 import fnmatch
@@ -21,10 +19,6 @@ SPECIALIST = "diff-rule"
 
 
 def between(base: str, reviewed: str) -> list[extract_result.NormalizedFinding]:
-    """The findings the diff rules raise on the change from *base* to *reviewed*.
-
-    The rules are read at *base*, so a branch cannot relax the rules it is judged by.
-    """
     rules = load_repo_config_at(base).diff_rules
     if not rules:
         return []
@@ -39,7 +33,6 @@ def between(base: str, reviewed: str) -> list[extract_result.NormalizedFinding]:
 
 
 def findings(diff: str, rules: Sequence[DiffRuleConfig]) -> list[extract_result.NormalizedFinding]:
-    """One low-severity finding per changed file that triggers a diff rule."""
     reported: list[extract_result.ReportedFinding] = []
     for change in clarity.changed_lines(diff):
         for rule in rules:

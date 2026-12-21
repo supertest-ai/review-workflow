@@ -30,9 +30,11 @@ PRIORITY_TO_COLOR = {
 
 
 class ReportedFinding(BaseModel):
-    """One finding as a specialist reports it."""
-
-    model_config = ConfigDict(extra="forbid", strict=True)
+    model_config = ConfigDict(
+        extra="forbid",
+        strict=True,
+        json_schema_extra={"description": "One finding as a specialist reports it."},
+    )
 
     file: str
     line: int
@@ -44,14 +46,14 @@ class ReportedFinding(BaseModel):
 
 
 class ConvergenceFinding(ReportedFinding):
+    model_config = ConfigDict(json_schema_extra=None)
+
     convergence: Literal["new", "unresolved-prior", "regression", "same-check-refinement"]
     prior_finding_id: str | None
     rebuttal: str | None
 
 
 class NormalizedFinding(BaseModel):
-    """One reported finding with the priority, blocking decision and comment body derived from it."""
-
     id: str
     file: str
     line: int
@@ -73,7 +75,11 @@ class _SpecialistAnswer(BaseModel):
 
 
 class SpecialistAnswer(_SpecialistAnswer):
-    """A discovery specialist's whole answer. No findings and no refusal is a pass."""
+    model_config = ConfigDict(
+        json_schema_extra={
+            "description": "A discovery specialist's whole answer. No findings and no refusal is a pass."
+        }
+    )
 
     findings: list[ReportedFinding]
 
@@ -122,7 +128,6 @@ def findings_from_answer(
     carried_declines: Sequence[PriorFinding] = (),
     decline_blocking_anchors: Collection[tuple[str, int]] = (),
 ) -> list[NormalizedFinding]:
-    """Each reported finding with its priority, blocking decision and comment body."""
     specialist = specialist_of(specialist)
     findings: list[NormalizedFinding] = []
     per_file_counts: Counter[str] = Counter()
@@ -139,8 +144,8 @@ def findings_from_answer(
         else:
             ordinal = len(findings) + 1
         finding_id = f"{specialist}:{file}:{reported.line}:{ordinal}"
-        breaks_rule = rule is not None or specialist == "economy"
-        blocking = breaks_rule or (severity in {"high", "medium"} and tier != "opinion")
+        undeclinable = rule is not None or specialist == "economy"
+        blocking = undeclinable or (severity in {"high", "medium"} and tier != "opinion")
         same_anchor_blocker = False
         if isinstance(reported, ConvergenceFinding):
             supported_refinement = (
@@ -180,7 +185,7 @@ def findings_from_answer(
             priority = "P2"
         if (
             blocking
-            and not breaks_rule
+            and not undeclinable
             and not same_anchor_blocker
             and (file, reported.line) not in decline_blocking_anchors
             and priority in {"P2", "P3"}

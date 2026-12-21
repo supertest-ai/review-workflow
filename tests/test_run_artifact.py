@@ -147,10 +147,6 @@ def _write_artifact(
     status: Literal["complete", "incomplete"] = "complete",
     run_id: str | None = None,
 ) -> None:
-    """Write one real ledger artifact — no hand-built directories, so the test
-    breaks if the layout the lookup reads ever changes. :code:`completed_at` is
-    passed to the builder rather than carried in the summary, which ignores it,
-    so a test can order two runs written in the same second."""
     summary = validation_report(head_sha=head_sha)
     summary.pr_number = pr_number
     summary.target_id = target_id
@@ -248,8 +244,6 @@ def test_cross_base_lookup_uses_the_latest_verdict_on_the_exact_branch(
 
 
 def test_a_run_that_reached_no_verdict_is_not_the_convergence_baseline(tmp_path: Path) -> None:
-    """A finalize that lost a specialist result is still recorded, with a null
-    verdict."""
     ledger = tmp_path / "runs"
     _write_artifact(
         ledger,
@@ -280,8 +274,6 @@ def test_a_run_that_reached_no_verdict_is_not_the_convergence_baseline(tmp_path:
 def test_a_pr_run_that_reached_no_verdict_is_not_the_convergence_baseline(
     tmp_path: Path,
 ) -> None:
-    """The pull request lookup answers the same question from the same ledger,
-    so a broken attempt must not shadow the reviewed head there either."""
     ledger = tmp_path / "runs"
     _write_artifact(
         ledger,
@@ -406,10 +398,6 @@ def test_a_github_actions_job_keeps_its_ledger_in_the_runner_temp_directory(
 
 
 def test_a_disposition_recorded_after_a_run_reaches_the_next_lookup(tmp_path: Path) -> None:
-    """A finding is answered after its run finished, so the record cannot ride
-    in the run itself. The next round reads the head through the ledger
-    lookups, so the answer has to surface there."""
-
     ledger_root = tmp_path / "runs"
     recorded = _recorded_run(ledger_root, "head1")
 

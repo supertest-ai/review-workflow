@@ -13,8 +13,6 @@ if TYPE_CHECKING:
 
 @pytest.fixture(scope="module")
 def tree(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """A reviewed tree with one exported symbol, two callers, and links that leave it."""
-
     tmp_path = tmp_path_factory.mktemp("reviewed")
     outside = tmp_path / "outside"
     outside.mkdir()

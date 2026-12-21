@@ -1,5 +1,3 @@
-"""Prepare and post bounded Claude follow-up review artifacts."""
-
 from __future__ import annotations
 
 import json
@@ -45,18 +43,24 @@ LEGACY_P3_BADGE_RE = re.compile(r"!\[P3 Badge\]", re.IGNORECASE)
 
 
 class FollowUpDecision(BaseModel):
-    """A prior thread the follow-up reviewer did not resolve, and why."""
-
-    model_config = ConfigDict(extra="forbid", strict=True)
+    model_config = ConfigDict(
+        extra="forbid",
+        strict=True,
+        json_schema_extra={
+            "description": "A prior thread the follow-up reviewer did not resolve, and why."
+        },
+    )
 
     item_id: str
     reason: str
 
 
 class FollowUpAnswer(BaseModel):
-    """The follow-up reviewer's whole answer."""
-
-    model_config = ConfigDict(extra="forbid", strict=True)
+    model_config = ConfigDict(
+        extra="forbid",
+        strict=True,
+        json_schema_extra={"description": "The follow-up reviewer's whole answer."},
+    )
 
     verdict: Literal["approve", "changes-requested"]
     overall_assessment: str
@@ -66,8 +70,6 @@ class FollowUpAnswer(BaseModel):
 
 
 class PrSummary(BaseModel):
-    """The pull request fields :code:`gh pr view` reports and a review packet carries."""
-
     model_config = ConfigDict(serialize_by_alias=True)
 
     title: str
@@ -79,8 +81,6 @@ class PrSummary(BaseModel):
 
 
 class ThreadComment(BaseModel):
-    """One comment of an open review thread, bounded for the follow-up prompt."""
-
     author: str | None
     body: str
     created_at: str | None
@@ -90,8 +90,6 @@ class ThreadComment(BaseModel):
 
 
 class HeadEvidence(BaseModel):
-    """The current head's code at the location a thread points to."""
-
     kind: Literal["unavailable", "bounded_trace", "local_excerpt"]
     flow_sensitive: bool
     file_exists_at_head: bool
@@ -105,8 +103,6 @@ class HeadEvidence(BaseModel):
 
 
 class ThreadItem(BaseModel):
-    """An open prior bot review thread, as the follow-up reviewer sees it."""
-
     item_id: str
     path: str | None
     line: int | None
@@ -118,14 +114,10 @@ class ThreadItem(BaseModel):
 
 
 class DecidedThread(ThreadItem):
-    """A thread the follow-up left open, with why."""
-
     reason: str
 
 
 class EvidencePlan(BaseModel):
-    """Whether the bounded head evidence for the open threads fits the follow-up caps."""
-
     head_evidence_viable: bool
     head_evidence_reason: str
     max_unresolved_threads: int
@@ -135,15 +127,11 @@ class EvidencePlan(BaseModel):
 
 
 class FollowUpPlan(EvidencePlan):
-    """The contents of follow-up-plan.json: the evidence plan and whether a follow-up is viable."""
-
     viable: bool
     reason: str
 
 
 class ReviewDeltaUnavailable(BaseModel):
-    """Why no delta since the prior reviewed head could be built."""
-
     available: Literal[False]
     reason: str
     base_sha: str | None
@@ -151,8 +139,6 @@ class ReviewDeltaUnavailable(BaseModel):
 
 
 class ReviewDeltaAvailable(BaseModel):
-    """The changes since the prior reviewed head."""
-
     available: Literal[True]
     base_sha: str
     head_sha: str
@@ -170,8 +156,6 @@ ReviewDelta = Annotated[
 
 
 class FollowUpContext(BaseModel):
-    """The contents of follow-up-context.json, everything the follow-up reviewer reads."""
-
     pr: PrSummary
     pr_number: int
     head_sha: str
@@ -187,8 +171,6 @@ class FollowUpContext(BaseModel):
 
 @dataclass(frozen=True, slots=True)
 class DecisionValidation:
-    """A follow-up answer checked against the threads it was asked about."""
-
     resolved_items: list[ThreadItem]
     unresolved_items: list[DecidedThread]
     needs_full_review_items: list[DecidedThread]
@@ -409,12 +391,6 @@ def _attach_head_evidence(
     head_sha: str,
     repo_root: Path | None = None,
 ) -> tuple[list[ThreadItem], EvidencePlan]:
-    """Attach bounded current-HEAD evidence to unresolved review threads.
-
-    Follow-up review is intentionally tool-less. This deterministic packet gives
-    the model enough current-state evidence to assess stale/outdated threads
-    without handing it the repository or an unbounded git diff.
-    """
     root = repo_root or Path.cwd()
     evidence_chars = 0
     evidence_plan = EvidencePlan(
@@ -656,25 +632,6 @@ def _changed_files_between(base_sha: str, head_sha: str) -> list[str]:
 
 
 def _pr_diff(pr_number: int, repo: str, pr: PrSummary) -> str:
-    """Fetch the PR's diff using PR-style merge-base (three-dot) semantics.
-
-    :code:`gh pr diff` and GitHub's "Files changed" view both compute
-    :code:`base...head` (i.e. :code:`head` against the merge-base of base
-    and head), so the diff shows ONLY what the PR adds. A naive two-dot
-    :code:`git diff base_oid head_oid` would include upstream changes that
-    happened on base AFTER the PR forked, making the diff look like
-    the PR reverts them — that pollutes follow-up review context with
-    files the PR never touched.
-
-    The fetch also has to deliver :code:`baseRefOid` itself, not just the
-    base branch tip, because :code:`baseRefOid` can be older than tip
-    when base has advanced since the PR opened. A :code:`--depth=1` of
-    :code:`refs/heads/{base_ref}` only brings the tip; :code:`git diff` then
-    fails with a missing-object error on the older :code:`baseRefOid`.
-    Fetching the OID by SHA via :code:`refs/commits/{base_oid}` (mapping
-    to a local :code:`refs/remotes/origin/_base-{base_oid}` ref) covers
-    that case explicitly.
-    """
     base_ref = pr.base_ref_name
     base_oid = pr.base_ref_oid
     head_oid = pr.head_ref_oid
@@ -697,7 +654,6 @@ def _pr_diff(pr_number: int, repo: str, pr: PrSummary) -> str:
 
 
 def plan_context(context: ReviewContext, output: Path) -> None:
-    """Write the follow-up plan; it is viable when its bounded HEAD evidence is."""
     evidence_plan = _build_follow_up_context(context).evidence_plan
     follow_up_plan = FollowUpPlan(
         **evidence_plan.model_dump(exclude_unset=True),

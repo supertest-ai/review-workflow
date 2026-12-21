@@ -1,12 +1,3 @@
-"""Antigravity (:code:`agy`) review driver isolation, preflight, and stream framing.
-
-The driver runs on macOS and Linux, pins :code:`agy` to :data:`TESTED_AGY_VERSION`,
-and launches every subprocess from a clean environment inside an empty
-temporary wrapper directory with no :code:`.git` ancestor so workspace hooks,
-MCP servers, rules, skills, :code:`AGENTS.md`, and :code:`GEMINI.md` in the
-reviewed tree never load or execute.
-"""
-
 from __future__ import annotations
 
 import contextlib
@@ -29,8 +20,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
 
 TESTED_AGY_VERSION = "1.5.27"
-"""The only :code:`agy` CLI version whose confinement has been proven."""
-
 # Constraint: agy lets a deny rule beat every allow rule, so MCP stays allowed and `request-review` refuses any MCP tool the allow list omits.
 SETTINGS: dict[str, object] = {
     "agentMode": "",
@@ -52,17 +41,13 @@ SETTINGS: dict[str, object] = {
 _PREFLIGHT_TIMEOUT_SECONDS = 30
 _MISE_INSTALL_TIMEOUT_SECONDS = 300
 MAX_DENIED_TOOL_CONTINUATIONS = 3
-"""Maximum follow-up turns sent in one :code:`stream-json` session after headless tool auto-deny."""
 
 
-class AntigravityPreflightError(RuntimeError):
-    """Raised when the Antigravity driver cannot safely run on this host."""
+class AntigravityPreflightError(RuntimeError): ...
 
 
 @dataclass(frozen=True, slots=True)
 class AntigravityRunOutput:
-    """Parsed fields from one :code:`agy --output-format stream-json` run."""
-
     model: str | None
     structured_output: object | None
     status: str | None
@@ -77,8 +62,6 @@ class AntigravityRunOutput:
 
 @dataclass(frozen=True, slots=True)
 class AntigravitySessionResult:
-    """Exit status, logs, and parsed terminal output from one :code:`agy` review session."""
-
     returncode: int
     stdout: str
     stderr: str
@@ -86,8 +69,6 @@ class AntigravitySessionResult:
 
 
 TOKEN_FILE = Path(".gemini") / "antigravity-cli" / "antigravity-oauth-token"
-"""Where :code:`agy` keeps its sign-in under :code:`HOME` on Linux, relative to :code:`HOME`."""
-
 # Constraint: agy's undocumented file token storage keeps the sign-in in TOKEN_FILE, not D-Bus, which nicely blocks for a review; recheck it per agy version.
 _FILE_TOKEN_STORAGE = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"
 _DISABLE_AUTO_UPDATE = "AGY_CLI_DISABLE_AUTO_UPDATE"
@@ -100,8 +81,6 @@ def _sign_in_command() -> str:
 
 
 def require_supported_platform() -> None:
-    """Fail loudly on any platform other than macOS and Linux."""
-
     if sys.platform not in ("darwin", "linux"):
         raise AntigravityPreflightError(
             "The antigravity review driver is supported only on macOS and Linux."
@@ -111,14 +90,6 @@ def require_supported_platform() -> None:
 def resolve_bin(
     bin_name: str = "agy", *, version: str = TESTED_AGY_VERSION, install: bool = False
 ) -> str:
-    """Return an absolute path for *bin_name*, pinning :code:`agy` via :code:`mise`.
-
-    When *bin_name* is :code:`"agy"`, resolves :code:`agy@<version>` once through
-    :code:`mise where` so the driver never depends on whatever :code:`agy` sits
-    on :code:`PATH` and never runs :code:`agy` through :code:`mise` at invocation
-    time. With :code:`install`, a missing pinned version is installed first.
-    """
-
     if Path(bin_name).is_absolute():
         if Path(bin_name).is_file():
             return bin_name
@@ -134,8 +105,6 @@ def resolve_bin(
 
 
 def _resolve_pinned_agy(*, version: str, install: bool) -> str:
-    """Resolve :code:`agy@<version>` through :code:`mise`, installing it if missing and asked to."""
-
     mise_bin = shutil.which("mise")
     if not mise_bin:
         raise AntigravityPreflightError(
@@ -205,12 +174,6 @@ def _run_mise(
 
 
 def assert_no_git_ancestor(directory: Path) -> None:
-    """Refuse to run if *directory* or any ancestor up to :code:`/` contains :code:`.git`.
-
-    When any ancestor carries :code:`.git`, :code:`agy` walks up the tree and
-    executes ancestor hooks and MCP servers unsandboxed.
-    """
-
     seen: set[Path] = set()
     for root in (directory, directory.resolve()):
         for candidate in (root, *root.parents):
@@ -231,8 +194,6 @@ def clean_env(
     path_env: str | None = None,
     user: str | None = None,
 ) -> dict[str, str]:
-    """Minimal environment for :code:`agy`: no SSH vars, no tokens, isolated :code:`HOME`."""
-
     resolved_path = os.environ.get("PATH", "") if path_env is None else path_env
     resolved_user = user if user is not None else _current_user()
     env = {
@@ -254,8 +215,6 @@ def run_agy(
     input_text: str | None = None,
     timeout: int | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    """Run one :code:`agy` subprocess through :func:`clean_env` with auto-update disabled."""
-
     return subprocess.run(
         command,
         cwd=cwd,
@@ -271,11 +230,6 @@ def run_agy(
 
 @contextlib.contextmanager
 def ephemeral_home() -> Iterator[Path]:
-    """Temporary :code:`HOME` holding only a symlink to the sign-in.
-
-    That is :code:`Library/Keychains` on macOS and :data:`TOKEN_FILE` on Linux.
-    """
-
     real_home = Path.home()
     if sys.platform != "darwin":
         token = real_home / TOKEN_FILE
@@ -310,12 +264,6 @@ def wrapper_root(
     extract_tree: Callable[[Path], None] | None = None,
     parent: Path | None = None,
 ) -> Iterator[Path]:
-    """Empty temporary wrapper directory :code:`W` verified to have no :code:`.git` ancestor.
-
-    When *extract_tree* is supplied, the reviewed tree is extracted into
-    :code:`W/tree` and :code:`W` is verified to hold nothing else.
-    """
-
     temp_parent: Path | None = parent
     if temp_parent is None:
         env_tmpdir = os.environ.get("TMPDIR") or None
@@ -348,8 +296,6 @@ def wrapper_root(
 
 
 def install_tree_tools(home: Path, tree: Path) -> None:
-    """Configure :mod:`review_workflow.tree_tools` over *tree* as the only MCP server in *home*."""
-
     config = home / ".gemini" / "config" / "mcp_config.json"
     config.parent.mkdir(parents=True)
     server = {
@@ -361,8 +307,6 @@ def install_tree_tools(home: Path, tree: Path) -> None:
 
 
 def preflight(agy_bin: str, *, expected_version: str = TESTED_AGY_VERSION) -> None:
-    """Verify the platform, exact *expected_version*, and an active sign-in."""
-
     require_supported_platform()
     with ephemeral_home() as home, wrapper_root() as wrapper:
         try:
@@ -413,8 +357,6 @@ def build_command(
     model: str,
     effort: str | None,
 ) -> list[str]:
-    """Command vector for one confined :code:`agy` review subprocess."""
-
     return [
         agy_bin,
         "--input-format",
@@ -434,14 +376,10 @@ def build_command(
 
 
 def user_message_jsonl(prompt: str) -> str:
-    """Encode *prompt* as the :code:`stream-json` user event :code:`agy` reads on stdin."""
-
     return json.dumps({"event": "user", "message": {"content": prompt}}) + "\n"
 
 
 def task_prompt(*, name: str, prompt_path: Path, has_tree: bool) -> str:
-    """Wrap *prompt_path* with wrapper-path and tool instructions for :code:`agy`."""
-
     prompt = prompt_path.read_text()
     tree_guidance = (
         "The reviewed repository tree is under `tree/` in your working directory "
@@ -468,8 +406,6 @@ Follow the review prompt below exactly and answer with the JSON object its resul
 
 
 def denied_tool_followup(denied_actions: Sequence[str], *, has_tree: bool) -> str:
-    """Follow-up user message sent after headless auto-deny ends a turn before a JSON result."""
-
     action_list = ", ".join(denied_actions)
     if has_tree:
         scope = (
@@ -498,8 +434,6 @@ def run_review_session(
     has_tree: bool,
     on_denied_retry: Callable[[tuple[str, ...], int], None] | None = None,
 ) -> AntigravitySessionResult:
-    """Run one :code:`stream-json` review session, continuing after headless tool auto-deny."""
-
     with subprocess.Popen(
         command,
         cwd=cwd,
@@ -626,8 +560,6 @@ def _parse_denied_actions(raw: object) -> tuple[str, ...]:
 
 
 def parse_stream_output(stdout: str) -> AntigravityRunOutput:
-    """Extract echoed model and terminal structured output from :code:`stream-json` stdout."""
-
     model: str | None = None
     result_payload: dict[str, object] | None = None
     for line in stdout.splitlines():

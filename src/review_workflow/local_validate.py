@@ -18,8 +18,6 @@ from review_workflow.run_artifact import DismissedFinding, ReviewRun, Validation
 
 
 class ParsedSpecialistResult(BaseModel):
-    """One specialist's result file, parsed."""
-
     specialist: str
     findings: list[extract_result.NormalizedFinding]
     result: str
@@ -30,15 +28,11 @@ class ParsedSpecialistResult(BaseModel):
 
 @dataclass(frozen=True)
 class RawDismissal:
-    """A dismissal as typed on the command line, :code:`finding-id:rationale`."""
-
     raw: str
 
 
 @dataclass(frozen=True)
 class ResolvedDismissal:
-    """A dismissal already split into the finding it names and why."""
-
     id: str
     rationale: str
 
@@ -89,8 +83,6 @@ class _Outcome(BaseModel):
 
 
 class ValidationReport(_PacketIdentity, _Outcome):
-    """The contents of local-validation.json: what a packet's results add up to."""
-
     dismissed_findings: list[DismissedFinding]
     dismissal_count: int
     valid: bool
@@ -99,7 +91,6 @@ class ValidationReport(_PacketIdentity, _Outcome):
 
 
 def snapshot_declines(packet_dir: Path, *, ledger_root: Path) -> ValidationReport | None:
-    """Capture decline evidence so a restored packet can reproduce the verdict."""
     manifest_path = packet_dir / "manifest.json"
     try:
         original = manifest_path.read_bytes()
@@ -223,8 +214,6 @@ def validate_packet(
 
 
 def evidence_incomplete(report: ValidationReport) -> bool:
-    """True when the packet failed to produce trustworthy reviewer evidence."""
-
     return (
         report.status == "incomplete"
         or bool(report.missing_results)
@@ -359,8 +348,6 @@ def _validate_specialist_packet(packet_dir: Path, manifest: PacketManifest) -> _
 def _with_command_results(
     outcome: _Outcome, packet_dir: Path, manifest: PacketManifest
 ) -> _Outcome:
-    """Fold a follow-up or no-review packet's command specialist results into its outcome."""
-
     if not manifest.command_specialists:
         return outcome
     read = _read_results(
@@ -829,8 +816,6 @@ _ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 
 def reviewer_log_excerpt(path: Path) -> str:
-    """One-line excerpt of the end of a reviewer log, or empty when there is nothing to read."""
-
     if not path.exists():
         return ""
     # Constraint: Codex opens stderr with its banner and the echoed prompt, so the cause is at the end.
@@ -839,14 +824,6 @@ def reviewer_log_excerpt(path: Path) -> str:
 
 
 def _reviewer_log_suffix(packet_dir: Path, specialist: str) -> str:
-    """Quote the reviewer's own account of why it produced nothing.
-
-    A missing result is almost always tooling, not silence — the driver
-    usually says so (a missing binary, a sandbox denial). Carrying that text
-    into the error is the difference between "rerun it" and "read nine log
-    files to find out what broke".
-    """
-
     for template in _REVIEWER_LOG_FILES:
         excerpt = reviewer_log_excerpt(packet_dir / template.format(specialist=specialist))
         if excerpt:
@@ -859,12 +836,5 @@ def _error(code: str, message: str, path: Path) -> ValidationIssue:
 
 
 def _manifest_dir(packet_dir: Path, value: str) -> Path:
-    """Resolve a manifest directory entry, which :mod:`~review_workflow.local_packet` writes relative.
-
-    Named for the directory it returns, not :code:`manifest_path`: this module and
-    :mod:`~review_workflow.cli` both bind that name locally to the manifest
-    FILE, and inside :func:`validate_packet` the local would shadow this.
-    """
-
     path = Path(value)
     return path if path.is_absolute() else packet_dir / path

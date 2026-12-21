@@ -1,5 +1,3 @@
-"""Shared GitHub review contract helpers for Claude review scripts."""
-
 from __future__ import annotations
 
 import json
@@ -34,23 +32,17 @@ APPROVED_REVIEW_BODY = (
 
 
 def finding_comment_blocking(body: str) -> bool | None:
-    """Return the explicit blocking decision embedded in a finding comment."""
-
     marker = FINDING_BLOCKING_RE.search(body)
     return marker.group(1).lower() == "true" if marker else None
 
 
 def mark_finding_comment(body: str, *, blocking: bool) -> str:
-    """Replace any stale marker with the final finding blocking decision."""
-
     content = FINDING_BLOCKING_RE.sub("", body).lstrip()
     marker = f"<!-- {FINDING_BLOCKING_MARKER}: {str(blocking).lower()} -->"
     return f"{marker}\n{content}" if content else marker
 
 
 class GhCommandError(subprocess.CalledProcessError):
-    """A GitHub CLI failure with sanitized diagnostics."""
-
     def __str__(self) -> str:
         message = f"{self.cmd} exited with status {self.returncode}"
         detail = (self.stderr or self.stdout or "").strip()
@@ -87,7 +79,6 @@ _GH_ENV_ALLOWLIST = frozenset(
 
 
 def clean_gh_env() -> dict[str, str]:
-    """Keep CLI and wrapper settings while excluding application secrets."""
     env = {
         key: value
         for key, value in os.environ.items()
@@ -100,7 +91,6 @@ def clean_gh_env() -> dict[str, str]:
 
 
 def _redact_gh_tokens(output: bytes) -> bytes:
-    """Remove credentials that a CLI failure might echo in a diagnostic."""
     for key in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN"):
         if token := os.environ.get(key):
             output = output.replace(token.encode(), b"[redacted]")
@@ -115,7 +105,6 @@ def gh_bytes(
     cwd: Path | None = None,
     input_bytes: bytes | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
-    """Run the GitHub CLI for raw output, optionally returning a non-zero result to the caller."""
     # Constraint: subprocess traceback frames carry the environment, which includes the gh token.
     try:
         if input_bytes is None:
@@ -164,7 +153,6 @@ def gh(
     timeout_seconds: float | None = None,
     input_text: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    """Run the GitHub CLI, optionally returning a non-zero result to the caller."""
     result = gh_bytes(
         args,
         check=check,
@@ -190,13 +178,6 @@ def _requires_gh_wrapper(repo_root: Path) -> bool:
 
 
 def _gh_command(cwd: Path | None, timeout_seconds: float | None) -> list[str]:
-    """The :code:`gh` command line for the repository the review runs in.
-
-    A repository that ships :code:`scripts/gh.sh` is always called through it.
-    A repository with :code:`[gh] require_wrapper = true` in
-    :code:`.review-workflow.toml` refuses to fall back to bare :code:`gh`.
-    """
-
     def git(*args: str) -> str:
         return subprocess.run(
             ["git", *args],
@@ -225,7 +206,6 @@ def run_gh(
     timeout_seconds: float | None = None,
     input_text: str | None = None,
 ) -> str:
-    """:func:`gh` stdout, raising on a non-zero exit."""
     return gh(args, timeout_seconds=timeout_seconds, input_text=input_text).stdout
 
 
@@ -234,7 +214,6 @@ _REPO_PART_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
 def parse_git_remote_repo(url: str) -> str | None:
-    """Extract :code:`owner/name` from a remote git URL, or :data:`None` for local paths."""
     raw = url.strip()
     if not raw:
         return None
@@ -258,7 +237,6 @@ def parse_git_remote_repo(url: str) -> str | None:
 
 
 def repo_from_git_origin(cwd: Path | None = None) -> str | None:
-    """Resolve :code:`owner/name` from git remote :code:`origin`, or :data:`None`."""
     completed = subprocess.run(
         ["git", "remote", "get-url", "origin"],
         cwd=cwd,
@@ -287,7 +265,6 @@ def _normalize_gh_repo(value: str) -> str | None:
 
 
 def resolve_repository(repo: str | None = None, *, cwd: Path | None = None) -> str | None:
-    """Resolve :code:`owner/name` from an explicit override, :code:`GH_REPO`, or git :code:`origin`."""
     if repo:
         return repo
     gh_repo = os.environ.get("GH_REPO", "").strip()
@@ -297,11 +274,6 @@ def resolve_repository(repo: str | None = None, *, cwd: Path | None = None) -> s
 
 
 def current_repository() -> str:
-    """The checkout's repository as owner/name.
-
-    Read over REST, as everything on the submit route is: the GitHub proxy of a
-    Claude Code cloud session refuses GraphQL, which :code:`gh repo view` uses.
-    """
     return run_gh(["api", "repos/{owner}/{repo}", "--jq", ".full_name"]).strip()
 
 

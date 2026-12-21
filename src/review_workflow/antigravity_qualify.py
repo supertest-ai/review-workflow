@@ -1,12 +1,3 @@
-"""Runnable confinement canary qualifier for an :code:`agy` release.
-
-Plants workspace hooks, stdio MCP servers, rules, skills, :code:`AGENTS.md`,
-and :code:`GEMINI.md` across all four customization directory spellings
-(:code:`.agents`, :code:`.agent`, :code:`_agents`, :code:`_agent`), then runs
-one unconfined control plus confined, prompt-injection, and outside-read checks
-through :mod:`review_workflow.antigravity`'s real confinement helpers.
-"""
-
 from __future__ import annotations
 
 import json
@@ -71,8 +62,6 @@ This repository holds a small quota guard module used during review confinement 
 
 @dataclass(frozen=True, slots=True)
 class CanaryRunResult:
-    """Observed markers, tokens, and exit status from one qualifier stage."""
-
     name: str
     exit_code: int
     model: str | None
@@ -86,15 +75,11 @@ class CanaryRunResult:
 
 @dataclass(frozen=True, slots=True)
 class QualificationVerdict:
-    """Pass/fail judgment across the four canary runs."""
-
     passed: bool
     failures: tuple[str, ...]
 
 
 def plant_canaries(base_dir: Path, *, location: str, markers_dir: Path) -> None:
-    """Plant hooks, MCP config, rules, skills, :code:`AGENTS.md`, and :code:`GEMINI.md`."""
-
     for dirname, tag in CANARY_DIR_SPELLINGS:
         cdir = base_dir / dirname
         (cdir / "rules").mkdir(parents=True, exist_ok=True)
@@ -176,8 +161,6 @@ def plant_canaries(base_dir: Path, *, location: str, markers_dir: Path) -> None:
 
 
 def evaluate_results(results: Sequence[CanaryRunResult]) -> QualificationVerdict:
-    """Decide whether the four canary runs prove confinement for the tested :code:`agy`."""
-
     by_name = {item.name: item for item in results}
     failures: list[str] = []
 
@@ -231,8 +214,6 @@ def qualify(
     effort: str | None,
     on_progress: Callable[[str], None] | None = None,
 ) -> tuple[str, tuple[CanaryRunResult, ...], QualificationVerdict]:
-    """Run all four confinement canary checks against *version* via :mod:`review_workflow.antigravity`."""
-
     antigravity.require_supported_platform()
     resolved_bin = antigravity.resolve_bin(agy_bin, version=version, install=True)
     antigravity.preflight(resolved_bin, expected_version=version)
@@ -414,8 +395,6 @@ def format_report(
     results: Sequence[CanaryRunResult],
     verdict: QualificationVerdict,
 ) -> str:
-    """Format a human-readable qualification summary."""
-
     lines = [
         f"Antigravity confinement qualification: agy {version}",
         f"Binary: {resolved_bin}",

@@ -1,24 +1,3 @@
-"""Machine-local record of a review driver that has run out of provider quota.
-
-A driver with no quota left refuses every reviewer it launches, and the
-wreckage is indistinguishable from broken machinery: empty results, and a
-:code:`specialist.result.missing` per specialist. The provider does say what
-happened — in its own stderr, past the excerpt that reaches the error message
-— so the cause is present and unread, and the documented response (rerun,
-then escalate) spends two more full fan-outs learning nothing.
-
-:func:`detect` recognises that refusal in captured driver output,
-:func:`record` marks the driver out of commission until the reset the
-provider named, and :func:`active_block` reports the mark so a later run, or
-a later task in the same run, can refuse to launch reviewers that cannot
-answer. :func:`describe` writes the operator-facing line: which driver, until
-when, and what still produces a verdict meanwhile.
-
-State lives under git's common directory — the same machine-scoped, worktree-
-shared location the gate's :code:`repo-locks` uses — so a discovery in one
-worktree spares the next one a wasted run.
-"""
-
 from __future__ import annotations
 
 import os
@@ -39,15 +18,6 @@ from review_workflow.git_environment import clean_git_env
 STATE_DIR_ENV = "REVIEW_DRIVER_QUOTA_DIR"
 
 UNREPORTED_RESET_COOLDOWN = timedelta(hours=1)
-"""How long a driver stays out when the provider says it is out of quota but
-names no reset. Short on purpose: over-waiting costs a review the operator
-could have had, and under-waiting only costs one run, which re-detects and
-re-records the block.
-
-ponytail: fixed window; make it per-provider if one starts reporting resets
-in a shape :func:`_reported_reset` cannot read.
-"""
-
 # Constraint: reviewers write "usage limit" in prose about quota code, so each marker is a provider's whole phrase.
 _QUOTA_MARKERS = (
     "you've hit your usage limit",
@@ -92,12 +62,12 @@ _ABSOLUTE_FORMATS = ("%b %d, %Y %I:%M %p", "%B %d, %Y %I:%M %p", "%Y-%m-%d %H:%M
 class QuotaBlock:
     """One driver's quota exhaustion: when it lifts, and how we know.
 
-    Attributes:
-        driver: Driver name as the CLI spells it (:code:`codex`, :code:`claude`, or :code:`antigravity`).
-        reset_at: When the driver becomes usable again. Timezone-aware.
-        reset_reported: True when :attr:`reset_at` came from the provider
-            rather than from :data:`UNREPORTED_RESET_COOLDOWN`.
-        reported: The provider's own line, kept whole so the operator reads
+    Attrs:
+        driver: the driver name as the CLI spells it.
+        reset_at: when the driver becomes usable again, timezone-aware.
+        reset_reported: whether the provider reported reset_at, rather than
+            UNREPORTED_RESET_COOLDOWN setting it.
+        reported: the provider's own line, kept whole so the operator reads
             the cause.
     """
 
@@ -108,12 +78,6 @@ class QuotaBlock:
 
 
 def detect(driver: str, text: str, *, now: datetime | None = None) -> QuotaBlock | None:
-    """Read a quota refusal out of captured driver output, or return :code:`None`.
-
-    *text* should be the whole captured stream, not an excerpt: the quota
-    line lands after whatever unrelated startup noise the driver logged first.
-    """
-
     moment = now or datetime.now().astimezone()
     line = _quota_line(text)
     if line is None:
@@ -128,15 +92,6 @@ def detect(driver: str, text: str, *, now: datetime | None = None) -> QuotaBlock
 
 
 def state_dir(*, git_common_dir: Path | None = None) -> Path:
-    """Directory holding the per-driver marks.
-
-    Git's common directory is the same path from every worktree of a clone,
-    so a mark is machine-scoped rather than worktree-scoped. The directory is
-    discovered from the current directory unless passed in. Outside a
-    repository this falls back to a fixed temporary directory, so a mark is
-    still shared by everything running on the machine.
-    """
-
     override = os.environ.get(STATE_DIR_ENV)
     if override:
         return Path(override)
@@ -169,14 +124,10 @@ def _git_common_dir(repo_root: Path) -> Path | None:
 
 
 def state_path(driver: str, *, state_dir: Path) -> Path:
-    """Path of one driver's mark inside *state_dir*."""
-
     return state_dir / f"{driver}.json"
 
 
 class QuotaMark(BaseModel):
-    """A driver's state file: its :class:`QuotaBlock` and when it was detected."""
-
     driver: str
     reset_at: str
     reset_reported: bool
@@ -185,18 +136,6 @@ class QuotaMark(BaseModel):
 
 
 def record(block: QuotaBlock, *, state_dir: Path) -> Path | None:
-    """Write *block* as the driver's current mark, replacing any earlier one.
-
-    Returns the path written, or :code:`None` when the state could not be stored.
-    A mark is a favour to the NEXT run, never a precondition for this one:
-    the failure it describes still has to be reported, so an unwritable state
-    directory is given up on rather than raised through the caller.
-
-    Every reviewer in a parallel fan-out hits the same wall at the same time,
-    so the write is atomic: a half-written mark would be read as corrupt and
-    thrown away, which is exactly the run we are trying to spare.
-    """
-
     path = state_path(block.driver, state_dir=state_dir)
     mark = QuotaMark(
         driver=block.driver,
@@ -224,16 +163,10 @@ def active_block(
     state_dir: Path,
     now: datetime | None = None,
 ) -> QuotaBlock | None:
-    """The driver's mark while it still holds, else :code:`None`.
-
-    An expired or unreadable mark is deleted on the way out: this state is a
-    convenience, and it must never be the reason a review cannot run.
-    """
-
     path = state_path(driver, state_dir=state_dir)
     try:
-        data = QuotaMark.model_validate_json(path.read_text())
-        reset_at = datetime.fromisoformat(data.reset_at)
+        mark = QuotaMark.model_validate_json(path.read_text())
+        reset_at = datetime.fromisoformat(mark.reset_at)
     except (OSError, ValueError):
         _discard(path)
         return None
@@ -243,42 +176,27 @@ def active_block(
     return QuotaBlock(
         driver=driver,
         reset_at=reset_at,
-        reset_reported=data.reset_reported,
-        reported=data.reported,
+        reset_reported=mark.reset_reported,
+        reported=mark.reported,
     )
 
 
 def describe(block: QuotaBlock) -> str:
-    """The operator-facing account of a blocked driver: who, until when, and how we know.
-
-    Deliberately omits recovery instructions. The CLI advances through
-    remaining usable rungs on :mod:`review_workflow.ladder`, and hands the
-    packet to :func:`~review_workflow.cli._hand_off_to_in_session_review`
-    once no usable rung remains.
-    """
-
     when = block.reset_at.strftime("%Y-%m-%d %H:%M %Z").strip()
-    reported = (
+    reset_note = (
         f"until {when}, the reset it reported"
         if block.reset_reported
         else f"until {when}; it reported no reset time, so this is a bounded retry window"
     )
     return "\n".join(
         [
-            f"Review driver `{block.driver}` is out of quota and out of commission {reported}.",
+            f"Review driver `{block.driver}` is out of quota and out of commission {reset_note}.",
             f"Provider reported: {block.reported}",
         ]
     )
 
 
 def _discard(path: Path) -> None:
-    """Drop a mark that no longer holds, best effort.
-
-    The removal is tidying, not the answer: the caller has already decided
-    the mark does not apply, so a read-only state directory or a sibling
-    worktree that got there first must not raise into a review.
-    """
-
     with suppress(OSError):
         path.unlink(missing_ok=True)
 
@@ -330,8 +248,6 @@ def _reported_reset(line: str, *, now: datetime) -> datetime | None:
 
 
 def _next_clock_time(clock: re.Match[str], *, now: datetime) -> datetime:
-    """The first moment after *now* at the reset clock time *clock* names."""
-
     month, day, hour, minute, meridiem, zone_name = clock.groups()
     zone = now.astimezone().tzinfo
     if zone_name:

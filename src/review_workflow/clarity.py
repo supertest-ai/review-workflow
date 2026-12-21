@@ -1,5 +1,3 @@
-"""Where each file in a diff adds and deletes lines, for the clarity reviewer."""
-
 from __future__ import annotations
 
 import re
@@ -11,8 +9,6 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
 CLARITY_BATCH_CHANGED_LINE_BUDGET = 200
-"""Maximum added lines and lines below deletions packed into one clarity prompt before starting another."""
-
 _HUNK = re.compile(r"^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _DATA_SUFFIXES = frozenset({".json", ".jsonl", ".lock", ".csv", ".svg"})
 _LOCKFILES = frozenset({"pnpm-lock.yaml", "package-lock.json"})
@@ -20,15 +16,12 @@ _LOCKFILES = frozenset({"pnpm-lock.yaml", "package-lock.json"})
 
 @dataclass(frozen=True)
 class Target:
-    """One changed file: the lines it adds, and the unchanged lines directly below text it deletes."""
-
     path: str
     added_lines: list[int]
     deleted_above: list[int]
 
 
 def targets(diff: str) -> list[Target]:
-    """Each file the diff changes, except data files that hold no prose."""
     found: list[Target] = []
     for change in sorted(changed_lines(diff), key=lambda change: change.path):
         path = PurePosixPath(change.path)
@@ -42,7 +35,6 @@ def targets(diff: str) -> list[Target]:
 
 
 def batches(targets: Sequence[Target]) -> list[list[Target]]:
-    """Pack changed files into clarity prompts within the changed-line budget."""
     packed: list[list[Target]] = []
     current: list[Target] = []
     current_lines = 0
@@ -61,8 +53,6 @@ def batches(targets: Sequence[Target]) -> list[list[Target]]:
 
 @dataclass(frozen=True)
 class FileChange:
-    """One file a unified diff changes: its removed lines' text, its added lines by new line number, and the new line below each removed line."""
-
     path: str
     removed: list[str]
     added: list[tuple[int, str]]
@@ -70,7 +60,6 @@ class FileChange:
 
 
 def changed_lines(diff: str) -> list[FileChange]:
-    """Each file a unified diff changes that still exists afterwards."""
     changes: list[FileChange] = []
     new_line = old_lines_left_in_hunk = new_lines_left_in_hunk = 0
     for text in diff.splitlines():

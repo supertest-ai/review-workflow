@@ -1,5 +1,3 @@
-"""Pytest configuration for review-workflow tests."""
-
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -39,7 +37,6 @@ from review_workflow.triage import TriageAnswer, TriageEntry
 
 @pytest.fixture(autouse=True)
 def _publish_no_review_runs(monkeypatch) -> None:
-    """A test's review pass must never reach the real run-report bucket."""
     monkeypatch.setattr(cli, "_review_run_uploader", lambda: None)
 
 
@@ -57,24 +54,16 @@ PINNED_DRIVER_BIN = cli._pinned_driver_bin
 
 @pytest.fixture(autouse=True)
 def _driver_bins_as_given(monkeypatch) -> None:
-    """Resolving a pin asks mise for an installed CLI; a test that needs that restores it."""
     monkeypatch.setattr(cli, "_pinned_driver_bin", lambda bin_name: bin_name)
 
 
 @pytest.fixture(autouse=True)
 def _isolate_driver_quota_state(tmp_path, monkeypatch) -> None:
-    """Keep driver quota marks out of the developer's own checkout.
-
-    The marks are machine-scoped by design — one worktree's discovery has to
-    reach the next — so an un-redirected test run would take the developer's
-    real review driver out of commission.
-    """
     monkeypatch.setenv(driver_quota.STATE_DIR_ENV, str(tmp_path / "driver-quota"))
 
 
 @pytest.fixture(autouse=True)
 def _isolate_model_ladder(tmp_path, monkeypatch) -> None:
-    """Keep the developer's own model ladder file out of every test, subprocesses included."""
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-config"))
 
 
@@ -99,7 +88,6 @@ CODEX_USAGE_LIMIT_STDERR = codex_usage_limit_stderr(datetime(2026, 9, 7, 19, 56)
 
 @pytest.fixture
 def stub_repository_rules(monkeypatch) -> None:
-    """For packet tests whose base commit is fabricated; the rules are not under test there."""
     from review_workflow import prompt
 
     monkeypatch.setattr(
@@ -111,7 +99,6 @@ def stub_repository_rules(monkeypatch) -> None:
 
 @pytest.fixture
 def fabricated_branch_base(monkeypatch) -> None:
-    """For PR packet tests whose head is fabricated; the branch base and what is read there are not under test."""
     from review_workflow import diff_findings, governance, routing
 
     monkeypatch.setattr(cli, "_recorded_branch_base", lambda _base, *, head_sha: "b" * 40)
@@ -124,7 +111,6 @@ def fabricated_branch_base(monkeypatch) -> None:
 
 @pytest.fixture
 def codex_quota_stderr() -> str:
-    """Keep the quota active for tests that exercise the blocked-driver handoff."""
     return codex_usage_limit_stderr(datetime.now().astimezone() + timedelta(hours=5))
 
 
@@ -138,14 +124,12 @@ def finding(
     tier: Literal["violation", "opinion"] | None = None,
     rule: str | None = None,
 ) -> ReportedFinding:
-    """One finding as a specialist reports it."""
     return ReportedFinding(
         file=file, line=line, severity=severity, tier=tier, rule=rule, title=title, issue=issue
     )
 
 
 def specialist_answer(*findings: ReportedFinding, cannot_review: str | None = None) -> str:
-    """A specialist's result file."""
     answer = SpecialistAnswer(cannot_review=cannot_review, findings=list(findings))
     return json.dumps(answer.model_dump())
 
@@ -167,7 +151,6 @@ NO_ISSUES = specialist_answer()
 
 
 def claude_print_output(answer: str) -> str:
-    """The output of :code:`claude -p --output-format json --json-schema` for *answer*."""
     return json.dumps(
         {
             "type": "result",
@@ -181,14 +164,11 @@ def claude_print_output(answer: str) -> str:
 
 @dataclass(frozen=True, slots=True)
 class TriageVerdict:
-    """Whether triage engages one specialist, and why."""
-
     engage: bool
     reason: str
 
 
 def triage_answer(verdicts: Mapping[str, TriageVerdict]) -> str:
-    """A triage result file engaging or skipping each named specialist."""
     return TriageAnswer(
         verdicts=[
             TriageEntry(specialist=name, engage=verdict.engage, reason=verdict.reason)
@@ -205,7 +185,6 @@ def review_decision(
     head_sha: str = "head123",
     base_sha: str | None = None,
 ) -> ReviewDecisionRecord:
-    """A review-decision.json as the classifier writes it."""
     return ReviewDecisionRecord.from_decision(
         ReviewDecision(
             mode=mode,
@@ -232,7 +211,6 @@ def recorded_finding(
     title: str = "Review finding",
     issue: str = "Review issue.",
 ) -> NormalizedFinding:
-    """One finding as a run records it, derived from a specialist's report."""
     return findings_from_answer(
         SpecialistAnswer(
             cannot_review=None,
@@ -259,7 +237,6 @@ def packet_manifest(
     results_dir: str = "results",
     pr_number: int | None = 1648,
 ) -> PacketManifest:
-    """A manifest.json as write_packet writes it; mode and intent default to what the kind implies."""
     mode = mode or _KIND_MODES[kind]
     return PacketManifest(
         packet_version=1,
@@ -288,7 +265,6 @@ def packet_manifest(
 def review_context(
     decision: ReviewDecisionRecord | None = None, *, pr_number: int = 1648
 ) -> ReviewContext:
-    """A review-context.json as the CLI writes it for a pull request."""
     decision = decision or review_decision()
     return ReviewContext(
         repo="supertest-ai/supertest",
@@ -311,7 +287,6 @@ def review_context(
 
 
 def pr_payload(*, title: str = "Review title", body: str = "", diff: str = "") -> PrPayload:
-    """A pr-payload.json for pull request 1648."""
     return PrPayload(
         pr=PrSummary(
             title=title,
@@ -330,7 +305,6 @@ def pr_payload(*, title: str = "Review title", body: str = "", diff: str = "") -
 def thread_item(
     item_id: str, *, path: str = "src/app.py", line: int = 1, body: str = "Prior finding."
 ) -> ThreadItem:
-    """One open prior bot review thread."""
     return ThreadItem(
         item_id=item_id,
         path=path,
@@ -343,7 +317,6 @@ def thread_item(
 
 
 def follow_up_context(*threads: ThreadItem) -> FollowUpContext:
-    """A follow-up-context.json asking about *threads*."""
     return FollowUpContext(
         pr=pr_payload().pr,
         pr_number=1648,
@@ -371,7 +344,6 @@ def follow_up_context(*threads: ThreadItem) -> FollowUpContext:
 
 
 def validation_report(*findings: NormalizedFinding, head_sha: str = "head123") -> ValidationReport:
-    """A local-validation.json for a completed specialist packet on pull request 1648."""
     blocking = sum(1 for finding in findings if finding.blocking)
     return ValidationReport(
         schema_version=2,
@@ -409,12 +381,10 @@ def validation_report(*findings: NormalizedFinding, head_sha: str = "head123") -
 
 
 def write_manifest(manifest: PacketManifest) -> None:
-    """Write *manifest* into the packet directory it names."""
     path = Path(manifest.output_dir) / "manifest.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(manifest.model_dump_json(exclude_unset=True))
 
 
 def follow_up_result(answer: FollowUpAnswer) -> str:
-    """A follow-up reviewer's result file."""
     return answer.model_dump_json()

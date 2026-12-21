@@ -35,7 +35,6 @@ if TYPE_CHECKING:
 SCHEMA_VERSION = 7
 PACKET_ARTIFACT_NAME = "review-run.json"
 USAGE_ARTIFACT_NAME = "usage.json"
-"""Per-call spend telemetry file in a packet."""
 DISPOSITIONS_NAME = "dispositions.json"
 GITHUB_PR_PUBLICATION_LEVEL = "level_2_github_pr"
 GITHUB_RECORD_PUBLICATION_LEVEL = "level_1_github_record"
@@ -44,8 +43,6 @@ DECLINE_SCHEMA_VERSION = 1
 
 
 class ValidationIssue(BaseModel):
-    """One error or warning a packet's validation raised."""
-
     code: str
     message: str
     path: str
@@ -54,7 +51,8 @@ class ValidationIssue(BaseModel):
 class DismissedFinding(BaseModel):
     """A finding the author answered, and why.
 
-    Only an answer recorded after its run finished carries a time.
+    Attrs:
+        recorded_at: set only for an answer recorded after its run finished.
     """
 
     id: str
@@ -64,8 +62,6 @@ class DismissedFinding(BaseModel):
 
 
 class RunCounts(BaseModel):
-    """Totals of one recorded run, for the run report."""
-
     finding_count: int
     blocking_count: int
     dismissal_count: int
@@ -79,8 +75,6 @@ class RunCounts(BaseModel):
 
 
 class SpecialistRunEntry(BaseModel):
-    """One specialist's outcome in a recorded run."""
-
     name: str
     status: str
     finding_count: int
@@ -90,16 +84,12 @@ class SpecialistRunEntry(BaseModel):
 
 
 class TokenUsage(BaseModel):
-    """Token counts reported by one model call."""
-
     input: int | None = None
     output: int | None = None
     cache_read: int | None = None
 
 
 class CallUsage(BaseModel):
-    """Spend and timing telemetry for one model call."""
-
     driver: str
     model: str
     effort: str | None = None
@@ -113,15 +103,11 @@ _USAGE_MAP_ADAPTER: TypeAdapter[dict[str, CallUsage]] = TypeAdapter(dict[str, Ca
 
 
 class HeadCommit(BaseModel):
-    """Who authored the reviewed head, and when."""
-
     author_email: str
     authored_at: str
 
 
 class Convergence(BaseModel):
-    """The relation of a pass to the last reviewed head."""
-
     mode: ReviewMode
     review_intent: ReviewIntent | None
     reason: str
@@ -135,8 +121,6 @@ class Convergence(BaseModel):
 
 
 class ReviewRun(BaseModel):
-    """The contents of review-run.json, the record of one local review attempt."""
-
     schema_version: int
     run_id: str
     source: str
@@ -177,8 +161,6 @@ class ReviewRun(BaseModel):
 
 @dataclass(frozen=True)
 class LedgerEntry:
-    """A run read back from the ledger, with the dispositions recorded beside it."""
-
     run_id: str
     completed_at: str
     head_sha: str | None
@@ -193,54 +175,22 @@ class LedgerEntry:
 
     @property
     def reviewed_oid(self) -> str:
-        """The tree the run reviewed where it read one, else its head.
-
-        A local branch run reviews the tree the index described, which is the
-        tree the commit it becomes records. A pull-request run reviews a pushed
-        head. An entry written before a tree was the identity names only a
-        head. It answers with that head, and the caller's anchor check tests the
-        head against this history.
-        """
-
         return self.review_tree_sha or self.head_sha or ""
 
     @property
     def approved(self) -> bool:
-        """True when the run approved the head it names."""
-
         return self.valid and self.verdict == "approve"
 
     @property
     def failed(self) -> bool:
-        """True when the run reviewed the head it names and asked for changes."""
-
         return self.verdict == "changes-requested" and self.status == "complete"
 
     @property
     def baseline_candidate(self) -> bool:
-        """True when the run can serve as the next pass's review base.
-
-        The ledger records every attempt, including the ones that produced no
-        verdict. Such a run reviewed nothing, so the head it names is not a
-        reviewed head. Handing it back as the newest prior drops the head that
-        was reviewed, and the pass after every broken one rediscovers the whole
-        diff.
-        """
-
         return self.approved or self.failed
 
 
 def ledger_root_for(repo_root: Path) -> Path:
-    """The review ledger that every worktree of *repo_root*'s clone shares.
-
-    On GitHub Actions the ledger is under the runner's temporary directory,
-    which the runner empties for each job. A self-hosted runner keeps its git
-    directory between jobs, so a ledger there would hand one job another's runs.
-
-    :raises RuntimeError: git cannot name the clone's common directory, or
-        :code:`RUNNER_TEMP` is unset on GitHub Actions.
-    """
-
     if os.environ.get("GITHUB_ACTIONS") == "true":
         runner_temp = os.environ.get("RUNNER_TEMP")
         if not runner_temp:
@@ -261,8 +211,6 @@ def write_review_run(
     ledger_root: Path,
     saved_summary: ValidationReport | None = None,
 ) -> ReviewRun:
-    """Write the current local review run into the packet and durable ledger."""
-
     artifact = build_review_run(
         summary,
         publication_level=publication_level,
@@ -299,20 +247,6 @@ def publish_review_run(
     prefix: str = "review-runs",
     name: str | None = None,
 ) -> None:
-    """Hand one record to the shared run-report sink, detached and fail-open.
-
-    :code:`uploader` is :path:`/scripts/upload-moon-run-report.sh`, which files the
-    object under the agent's service account, removes the payload, and never
-    fails its caller. A review pass must not wait on or break over telemetry.
-
-    :param prefix: the sink folder. A finalized pass files under the default; a
-        decline files under its own, because it is an author's answer rather
-        than a review and nothing should read the two as one population.
-    :param name: what makes this record unique within its second. The bucket
-        grants objectCreator and not objectAdmin, so a colliding key is
-        dropped rather than overwritten, and two records that share an
-        identity lose one of themselves silently. Defaults to the run.
-    """
     try:
         with tempfile.NamedTemporaryFile(
             mode="w", suffix=".json", delete=False, encoding="utf-8"
@@ -321,12 +255,12 @@ def publish_review_run(
     except OSError:
         return
     completed_at = artifact.completed_at
-    stamp = completed_at.replace("-", "").replace(":", "")
+    compact_timestamp = completed_at.replace("-", "").replace(":", "")
     try:
         subprocess.Popen(
             [
                 str(uploader),
-                f"{prefix}/{completed_at[:10]}/{stamp}-{name or artifact.run_id}.json",
+                f"{prefix}/{completed_at[:10]}/{compact_timestamp}-{name or artifact.run_id}.json",
                 payload.name,
             ],
             stdin=subprocess.DEVNULL,
@@ -339,8 +273,6 @@ def publish_review_run(
 
 
 class DeclineRecord(BaseModel):
-    """The record of one answered finding, for the shared sink."""
-
     schema_version: int
     record: str
     run_id: str
@@ -366,8 +298,6 @@ def build_decline_record(
     finding: NormalizedFinding,
     dispositions_on_head: int,
 ) -> DeclineRecord:
-    """The record for one answered finding, for the shared sink."""
-
     return DeclineRecord(
         schema_version=DECLINE_SCHEMA_VERSION,
         record="decline",
@@ -388,8 +318,6 @@ def build_decline_record(
 
 
 def decline_object_name(record: DeclineRecord) -> str:
-    """A decline is identified by its run AND its finding, never the run alone."""
-
     return f"{record.run_id}-{_safe_path_part(record.finding_id)}"
 
 
@@ -402,8 +330,6 @@ def _triage(packet_dir: Path) -> TriageAudit | None:
 
 
 def load_usage(packet_dir: Path) -> dict[str, CallUsage]:
-    """Read per-call spend telemetry from *packet_dir*, or an empty map when absent."""
-
     try:
         text = (packet_dir / USAGE_ARTIFACT_NAME).read_text()
     except FileNotFoundError:
@@ -412,8 +338,6 @@ def load_usage(packet_dir: Path) -> dict[str, CallUsage]:
 
 
 def record_usage(packet_dir: Path, entries: Mapping[str, CallUsage]) -> dict[str, CallUsage]:
-    """Merge *entries* into *packet_dir*'s :data:`USAGE_ARTIFACT_NAME` atomically."""
-
     if not entries:
         return load_usage(packet_dir)
     merged = load_usage(packet_dir)
@@ -428,13 +352,6 @@ def record_usage(packet_dir: Path, entries: Mapping[str, CallUsage]) -> dict[str
 
 
 def _convergence(packet_dir: Path) -> Convergence | None:
-    """The relation of this pass to the last reviewed head.
-
-    A pass with nothing reviewed before it and one whose recorded prior could
-    not be used are both :code:`mode: first`, so the run report cannot otherwise
-    show a convergence regression at all.
-    """
-
     try:
         text = (packet_dir / "review-decision.json").read_text()
     except OSError:
@@ -478,13 +395,6 @@ def persist_review_run(
     packet_dir: Path,
     ledger_root: Path,
 ) -> ReviewRun:
-    """Persist a pre-built artifact to the packet and durable ledger.
-
-    Lets callers separate building the artifact (needed early to render its
-    hash into a payload) from writing it to disk (which should only happen
-    after any external side effect the artifact claims to record has succeeded).
-    """
-
     packet_path = packet_dir / PACKET_ARTIFACT_NAME
     ledger_path = ledger_artifact_path(artifact, ledger_root)
     artifact.packet_artifact_path = str(packet_path)
@@ -512,8 +422,6 @@ def persist_review_run(
 
 
 def _write_atomically(path: Path, text: str) -> None:
-    """Replace *path* whole, so a reader never sees a half-written file."""
-
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(
         mode="w", dir=path.parent, delete_on_close=False, encoding="utf-8"
@@ -530,8 +438,6 @@ def build_review_run(
     published_to_github: bool = False,
     completed_at: str | None = None,
 ) -> ReviewRun:
-    """Build the machine-readable record for one local review attempt."""
-
     findings = summary.findings
     dismissed_findings = summary.dismissed_findings
     specialists = _specialists(summary)
@@ -588,14 +494,6 @@ def _run_id(payload: dict[str, object]) -> str:
 
 
 def ledger_artifact_path(run: ReviewRun, ledger_root: Path) -> Path:
-    """Where one run's record is filed, under what it reviewed.
-
-    The reviewed tree or head names the directory, not the commit the run sat
-    on. That directory also holds the dispositions the author recorded against
-    those findings. Rounds that share a commit, as every round before the single
-    commit does, would otherwise share one another's answers.
-    """
-
     reviewed_dir = reviewed_oid_dir(
         run.target_id or run.pr_number, run.review_tree_sha or run.head_sha or "", ledger_root
     )
@@ -612,8 +510,6 @@ def latest_artifact_for_pr(
     ledger_root: Path,
     exclude_head: object | None = None,
 ) -> LedgerEntry | None:
-    """Return the newest local review run for a PR that reached a verdict."""
-
     latest = _unique_latest(_read_entries(_target_entry_paths(pr_number, ledger_root)))
     if latest is not None and exclude_head is not None and latest.head_sha == exclude_head:
         return None
@@ -626,14 +522,6 @@ def latest_artifact_for_target(
     ledger_root: Path,
     exclude_tree: object | None = None,
 ) -> LedgerEntry | None:
-    """Return the newest verdict-bearing run for a non-PR review target.
-
-    :param exclude_tree: decline reuse if the latest run reviewed this tree.
-        An older verdict cannot supersede it.
-    :param branch: exact recorded branch name across base-keyed targets.
-        The most recent verdict needs a unique recorded completion time.
-    """
-
     paths = sorted(ledger_root.glob(f"pr-*/*/*/{PACKET_ARTIFACT_NAME}"))
     latest = _unique_latest(_read_entries(paths, branch=branch))
     if latest is not None and latest.reviewed_oid == exclude_tree:
@@ -695,12 +583,6 @@ def _ledger_entry(run: ReviewRun, path: Path) -> LedgerEntry:
 def recorded_declines(
     *, target: object, branch: str | None, ledger_root: Path
 ) -> list[tuple[str, DismissedFinding]]:
-    """Every decline recorded against a review target, each with the tree or head it answered.
-
-    A branch target's base is part of its key, so a rebase starts a new one; the declines of
-    every target recorded for the branch are its declines. An unreadable record is skipped.
-    """
-
     paths = (
         sorted(ledger_root.glob(f"pr-*/*/*/{PACKET_ARTIFACT_NAME}"))
         if branch
@@ -727,23 +609,14 @@ def recorded_declines(
 
 
 def reviewed_oid_dir_for(ledger_artifact_path: Path) -> Path:
-    """The directory of what a run reviewed, holding one of its run artifacts."""
-
     return ledger_artifact_path.parent.parent
 
 
 class Dispositions(BaseModel):
-    """The contents of dispositions.json."""
-
     dispositions: list[DismissedFinding]
 
 
 def load_dispositions(reviewed_oid_dir: Path) -> list[DismissedFinding]:
-    """The author's answers to the findings on the reviewed tree or head.
-
-    These are not dismissals. :path:`/docs/architecture/code-review.rst` owns why.
-    """
-
     try:
         text = (reviewed_oid_dir / DISPOSITIONS_NAME).read_text()
     except FileNotFoundError:
@@ -758,12 +631,6 @@ def record_disposition(
     reason: str,
     finding: NormalizedFinding,
 ) -> list[DismissedFinding]:
-    """Add or replace one finding's disposition beside the run that raised it.
-
-    :raises FileNotFoundError: the run's ledger directory is gone, so nothing
-        would ever read the record back.
-    """
-
     reviewed_oid_dir = reviewed_oid_dir_for(ledger_artifact_path)
     if not reviewed_oid_dir.is_dir():
         raise FileNotFoundError(reviewed_oid_dir)

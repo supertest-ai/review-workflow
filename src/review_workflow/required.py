@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-"""Evaluate whether the current PR head has a usable Claude review verdict."""
-
 from __future__ import annotations
 
 import argparse

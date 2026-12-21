@@ -16,16 +16,12 @@ LOCAL_APPROVAL_SKIP_REASON = "local review approved current head"
 
 @dataclass(frozen=True)
 class RemoteSkipOutcome:
-    """Whether a remote-skip breadcrumb was posted, with its body or why not."""
-
     posted: bool
     reason: str | None = None
     body: str | None = None
 
 
 def should_post_remote_skip(reason: str) -> bool:
-    """Return whether a no-review decision should leave a PR breadcrumb."""
-
     return reason.startswith(LOCAL_APPROVAL_SKIP_REASON)
 
 

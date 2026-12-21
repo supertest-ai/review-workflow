@@ -73,7 +73,6 @@ if TYPE_CHECKING:
 def _checkout(
     tmp_path: Path, monkeypatch: MonkeyPatch, *, branch: str = "codex/local-only"
 ) -> GitSandbox:
-    """Chdir into a real checkout of *branch*, one commit on from origin/main."""
     repo = GitSandboxFactory(tmp_path / "git-sandboxes").create("checkout")
     repo.write("README.md", "base\n")
     repo.run("update-ref", "refs/remotes/origin/main", repo.commit("chore: base"))
@@ -89,7 +88,6 @@ def _head(repo: GitSandbox) -> str:
 
 
 def _orphan(repo: GitSandbox) -> str:
-    """A reviewed head a rebase replaced: on a base this history no longer has."""
     tree = repo.run("rev-parse", "HEAD^{tree}").stdout.strip()
     old_base = repo.run("commit-tree", tree, "-m", "chore: main before the rebase").stdout.strip()
     return repo.run("commit-tree", tree, "-p", old_base, "-m", "feat: rebased away").stdout.strip()
@@ -98,10 +96,6 @@ def _orphan(repo: GitSandbox) -> str:
 def _converging_branch(
     tmp_path: Path, monkeypatch: MonkeyPatch, *, changed: str
 ) -> tuple[GitSandbox, str, str]:
-    """A checkout whose last reviewed commit is followed by one that changes *changed*.
-
-    Returns the checkout, the reviewed commit and the head.
-    """
     repo = _checkout(tmp_path, monkeypatch)
     prior = _head(repo)
     repo.write(changed, "new\n")
@@ -312,7 +306,6 @@ def _record_prior_run(
     target_id: str | None = None,
     branch: str | None = None,
 ) -> None:
-    """Record an approved run in the ledger under the current directory."""
     summary = validation_report(head_sha=head_sha)
     summary.pr_number = pr_number
     summary.target_id = target_id
@@ -2288,7 +2281,6 @@ def test_scripted_review_collects_a_verdict_without_a_pull_request(
 def _base_with_rules(
     tmp_path: Path, monkeypatch: MonkeyPatch, rules: str = "Test rule.\n"
 ) -> tuple[GitSandbox, str]:
-    """Chdir into a repository whose main carries :code:`rules` as its AGENTS.md; return main."""
     repo = GitSandboxFactory(tmp_path / "git-sandboxes").create("repository-rules")
     repo.write("AGENTS.md", rules)
     base = repo.commit("base")
@@ -2315,8 +2307,6 @@ TRIAGE_SPECIALISTS = (
 
 
 def _write_triage_packet(packet_dir: Path) -> None:
-    """Write synthetic input for triage and reviewer dispatch."""
-
     packet_dir.mkdir(parents=True, exist_ok=True)
     prompts_dir = packet_dir / "prompts"
     prompts_dir.mkdir(exist_ok=True)
@@ -3193,7 +3183,6 @@ def test_pinned_driver_bin_skips_mise_shims_when_installed_without_mise_toml(
 def _git_passes(
     driver: Callable[..., subprocess.CompletedProcess[str]],
 ) -> Callable[..., subprocess.CompletedProcess[str]]:
-    """*driver* for every command but git, which runs for real in the checkout."""
     real_run = subprocess.run
 
     def run(command: list[str], *args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
@@ -3216,14 +3205,6 @@ def quota_seed(tmp_path_factory):
 
 
 def _stub_quota_review_environment(monkeypatch, tmp_path: Path, quota_seed) -> None:
-    """Enough scaffolding for a real triage step against a fake driver.
-
-    GITHUB_ACTIONS is cleared because the handoff branches on it: left
-    ambient, these tests assert the in-session recipe locally and get the CI
-    "no session here" message on CI, which is green in exactly the place the
-    behaviour is not exercised.
-    """
-
     factory, seed, head = quota_seed
     repo = factory.clone(seed, tmp_path.name)
     monkeypatch.chdir(repo.path)
@@ -4950,8 +4931,6 @@ def test_claude_reviewer_reads_token_dir_only_from_env_or_repo_config(
 
 
 def _follow_up_pr_checkout(monkeypatch: MonkeyPatch, tmp_path: Path) -> GitSandbox:
-    """An author checkout one unpushed commit past PR #1545's head, with GitHub faked."""
-
     git_sandbox_factory = GitSandboxFactory(tmp_path / "git-sandboxes")
     remote = git_sandbox_factory.create("pr-remote", bare=True)
     author = git_sandbox_factory.create("pr-author")
@@ -5262,8 +5241,6 @@ _SECOND_DECLINED = recorded_finding("coherence", line=2, title="Second supplied 
 
 
 def _finalized_packet(tmp_path: Path) -> tuple[Path, Path]:
-    """A packet plus the head directory its run was recorded in."""
-
     packet_dir = tmp_path / "run"
     packet_dir.mkdir()
     summary = validation_report(_DECLINED, head_sha="head1234567890")
