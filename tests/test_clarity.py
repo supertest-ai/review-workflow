@@ -5,7 +5,7 @@ from conftest import finding, specialist_answer
 from review_workflow import clarity, extract_result
 
 
-def test_each_changed_file_is_reviewed_on_the_new_side_lines_it_adds() -> None:
+def test_each_changed_file_is_reviewed_on_the_lines_it_adds_and_below_its_deletions() -> None:
     diff = (
         "--- a/money.py\n+++ b/money.py\n@@ -1,4 +1,5 @@\n"
         " def total(items):\n"
@@ -24,11 +24,16 @@ def test_each_changed_file_is_reviewed_on_the_new_side_lines_it_adds() -> None:
         "+=====\n"
         "--- a/gone.py\n+++ /dev/null\n@@ -1 +0,0 @@\n"
         "-gone = True\n"
+        "--- a/rates.py\n+++ b/rates.py\n@@ -3,3 +3,2 @@\n"
+        " x = 1\n"
+        "-# Rates are in basis points.\n"
+        " y = 2\n"
     )
 
     assert clarity.targets(diff) == [
-        clarity.Target(path="docs/money.rst", lines=[1, 2]),
-        clarity.Target(path="money.py", lines=[2, 3, 12]),
+        clarity.Target(path="docs/money.rst", added_lines=[1, 2], deleted_above=[]),
+        clarity.Target(path="money.py", added_lines=[2, 3, 12], deleted_above=[]),
+        clarity.Target(path="rates.py", added_lines=[], deleted_above=[4]),
     ]
 
 
@@ -41,15 +46,24 @@ def test_data_files_that_hold_no_prose_are_not_reviewed() -> None:
     assert [target.path for target in clarity.targets(diff)] == ["README.md"]
 
 
-def test_batches_pack_files_by_added_line_budget_without_splitting() -> None:
-    budget = clarity.CLARITY_BATCH_ADDED_LINE_BUDGET
-    half = budget // 2
+def _first_lines(count: int) -> list[int]:
+    return list(range(1, count + 1))
+
+
+def test_batches_pack_files_by_changed_line_budget_without_splitting() -> None:
+    budget = clarity.CLARITY_BATCH_CHANGED_LINE_BUDGET
+    first_share = budget // 2
+    second_share = budget - first_share
     exact_fit = [
-        clarity.Target(path="a.py", lines=list(range(1, half + 1))),
-        clarity.Target(path="b.py", lines=list(range(1, budget - half + 1))),
-        clarity.Target(path="c.py", lines=[1]),
-        clarity.Target(path="d.py", lines=list(range(1, budget + 6))),
-        clarity.Target(path="e.py", lines=[1, 2]),
+        clarity.Target(path="a.py", added_lines=_first_lines(first_share), deleted_above=[]),
+        clarity.Target(
+            path="b.py",
+            added_lines=_first_lines(second_share - 2),
+            deleted_above=[second_share - 1, second_share],
+        ),
+        clarity.Target(path="c.py", added_lines=[1], deleted_above=[]),
+        clarity.Target(path="d.py", added_lines=_first_lines(budget + 5), deleted_above=[]),
+        clarity.Target(path="e.py", added_lines=[1, 2], deleted_above=[]),
     ]
 
     assert clarity.batches([]) == []
@@ -62,9 +76,7 @@ def test_batches_pack_files_by_added_line_budget_without_splitting() -> None:
 
 
 @pytest.mark.parametrize(("rule", "blocks"), [(None, False), ("A wh-clause", True)])
-def test_a_clarity_finding_blocks_only_when_it_names_a_shape(
-    rule: str | None, blocks: bool
-) -> None:
+def test_a_clarity_finding_blocks_only_when_it_sets_rule(rule: str | None, blocks: bool) -> None:
     batched = extract_result.SpecialistAnswer.model_validate_json(
         specialist_answer(
             finding("alpha.py", 3, "low", "Coined term.", rule=rule),

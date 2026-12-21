@@ -142,6 +142,7 @@ NOT YOURS TO FLAG.
 - Naming preference. A name is yours only when it states something false.
 - Abstraction crossing component or service boundaries — the architecture specialist's.
 - A doc that is WRONG: stale, contradicting the code, or not updated after a behavior change. That is the coherence specialist's. Yours is prose that is accurate and still should not exist.
+- Whether the code a docstring explained can be followed without it. That is the clarity specialist's.
 - Pre-existing excess the diff merely sits near.
 
 SEVERITY. Excess rarely breaks anything today, so most findings are low. Medium when the indirection will demonstrably cost the next reader or hide a bug; high only when it conceals a real defect. Every economy finding blocks the PR whatever its severity, because excess compounds across PRs. File only deletions you are sure of: a close call is not a finding.
@@ -230,26 +231,19 @@ Return no findings when the diff is a self-contained addition that renames nothi
 
 Flag only real divergences from the documented system, not subjective taste. Consult the design docs only to confirm a specific suspicion.
 If the repository documents no design system for the changed files, or the diff only changes logic or tests with no styling or markup, return no findings.""",
-    "clarity": """Judge whether the changed prose and names in each listed file can be understood. Prose is a comment, a docstring, or the text of a document. Read each file on its own as a competent engineer new to this codebase would: with that file and its code in front of you, and nothing else. You may follow an explicit reference out of the file, such as an imported name or a `:class:` or `:func:` target, because a reader would. A term counts as defined when a name the file imports carries it, or the docstring of the file's package defines it. Judge a name where it is defined, not where it is used. You know nothing about the pull request, its history or the rest of the repository.
+    "clarity": """Judge whether a reader can follow the changed code, names and prose in each listed file. Code has no comments: its names, types and structure carry the meaning. Prose is a docstring, a `Constraint:` comment, or the text of a document or prompt.
 
-Judge only the prose passages that contain a changed line, and the names a changed line defines: functions, classes, methods, parameters, variables, constants, fields and keys. Read the rest of the file as context. A changed line that holds neither is not yours to judge, so a change to code alone has no findings.
+Read each file on its own as a competent engineer new to this codebase would: with that file and its code in front of you, and nothing else. You may follow an explicit reference out of the file, such as an imported name or a `:class:` or `:func:` target, because a reader would. A term counts as defined when a name the file imports carries it, or the docstring of the file's package defines it. Judge a name where it is defined, not where it is used. You know nothing about the pull request, its history or the rest of the repository.
 
-Flag prose only when that reader could not understand it without great effort:
-- A term coined or used as if established, defined nowhere the reader can see, such as "the verdict authority" or "the bridge window".
-- A reference to something the reader cannot see: a pull request, issue, incident, earlier version or unnamed component.
-- Nouns stacked into telegraphic phrases, with articles and verbs dropped.
-- Clauses chained with semicolons, dashes and parentheses until the point is lost.
-- A claim you cannot restate in one plain sentence even after reading the code.
+Judge each added line, and the code directly below each deletion, as it now reads. A reader of the new file never sees the deleted text. Read the rest of the file as context.
 
-Flag these shapes even when the reader could work the meaning out, and set `rule` to the shape's first words, such as "Vague wording":
-- Vague wording where a specific word exists, such as "what they click" or "the thing they click" for "the Save button".
-- Stiff, abstract wording, such as "name your changes and the answers you need from them" for "tell them what changed and ask for feedback".
-- A thing given a person's verb that hides who acts and by which mechanism, such as "the page tells the interviewer".
-- A second claim attached by a comma, colon or dash instead of written as its own sentence, such as ", by the ids you write into the source" or ", not what they press".
-- A pronoun whose noun is not in its own sentence or the one before.
-- A `Constraint:` comment that does not name a constraint from outside this code that nothing here enforces: it restates the code, explains how the code works, tells its history, or cites a pull request, issue or incident.
+Flag unclear code: code a newcomer could not follow in one read, such as a misleading name or a function too long or stateful to hold in your head. Finding where something lives is not unclear code. The fix is always structural: a better name, a named constant, an extracted function with a precise name, a narrower type, a rule moved to the place that owns it, or dead code deleted. Never propose a comment, a docstring or a README note. In a function the change touches, ask for a rename or a small extraction. When only a larger refactor would make the code clear, say so in the finding. Do not ask for that refactor in this change. Flag these dodges as well:
+- Code below a deletion that is still hard to follow. Its comment went, and the code stayed as it was.
+- A docstring that explains how or why the code works. Anchor the finding on the code it explains, and name the structural fix that makes the docstring unneeded.
+- A `Constraint:` comment that explains or restates the code, tells its history, or cites a pull request, issue or incident. It may only name a constraint from outside this code that nothing here enforces.
+- A name grown into a sentence. It shows the code needs restructuring, so propose the restructuring, not a shorter name.
 
-Flag a name only when it would mislead that reader or tell them nothing:
+Flag a name that would mislead that reader or tell them nothing:
 - It says the wrong kind of thing: a config named a selection, a stamp named `wall` that is not wall-clock time, an event named for audio ending when no audio played.
 - It leaves out what it acts on or holds: `reverse` (reverse what?), `expire_due`, `told`, `data`, `handle`.
 - It is too generic for what it covers, such as a `session` module that holds only a browser.
@@ -258,9 +252,22 @@ Flag a name only when it would mislead that reader or tell them nothing:
 - It is an abbreviation or internal label a newcomer cannot expand.
 Do not flag a name that is plain and accurate, or a name the code takes from an external API or protocol.
 
-Do not flag domain terms an engineer knows (IAM, Pub/Sub, SDP), terse comments that are clear, text that is long but clear, spelling, grammar or other style. Outside the shapes above, flag the worst cases, not everything imperfect. No findings is a fine answer.
+Flag prose that reader could not understand without great effort:
+- A term coined or used as if established, defined nowhere the reader can see, such as "the verdict authority" or "the bridge window".
+- A reference to something the reader cannot see: a pull request, issue, incident, earlier version or unnamed component.
+- Nouns stacked into telegraphic phrases, with articles and verbs dropped.
+- Clauses chained with semicolons, dashes and parentheses until the point is lost.
+- A claim you cannot restate in one plain sentence even after reading the code.
+Flag these prose shapes even when the reader could work the meaning out:
+- Vague wording where a specific word exists, such as "what they click" or "the thing they click" for "the Save button".
+- Stiff, abstract wording, such as "name your changes and the answers you need from them" for "tell them what changed and ask for feedback".
+- A thing given a person's verb that hides who acts and by which mechanism, such as "the page tells the interviewer".
+- A second claim attached by a comma, colon or dash instead of written as its own sentence, such as ", by the ids you write into the source".
+- A pronoun whose noun is not in its own sentence or the one before.
 
-For each finding, set `file` to the exact listed path, anchor `line` on the passage's or definition's line, and set `severity` to low. Give a `title` naming what makes it hard. In `issue`, quote the passage or name and say in one sentence what makes it hard. Flag only: do not suggest a rewrite or another name.""",
+Do not flag domain terms an engineer knows (IAM, Pub/Sub, SDP), text that is long but clear, spelling, grammar or other style. Whether a docstring should be cut is another reviewer's call. Outside the shapes above, flag the worst cases, not everything imperfect. No findings is a fine answer.
+
+For each finding, set `file` to the exact listed path, anchor `line` on the line a reader would misread, and set `severity` to low. Give a `title` naming what makes it hard. In `issue`, quote the code, name or passage, say what a reader would misread, and propose the concrete change: the structural change for code and names, the plainer wording for prose. Set `rule` only when the misreading would plausibly lead to a wrong edit and a small step fixes it. Name what the reader would get wrong in a few words, such as "Misleading name". A finding with `rule` set blocks. Leave `rule` null on every other finding.""",
     "delta": """Focus exclusively on defects that this delta newly introduces since the previous review, across all review concerns:
 - Behavior regressions, logic errors, or edge-case crashes added by the changed lines.
 - Security exposures, personal-data rule breaks, or schema and contract mismatches added by the changed lines.
@@ -505,9 +512,7 @@ def clarity_prompt(
         if review_intent == "implementation-convergence"
         else ""
     )
-    files = "\n".join(
-        f"- {target.path} (changed lines: {_line_ranges(target.lines)})" for target in targets
-    )
+    files = "\n".join(f"- {target.path} ({_changed_lines_label(target)})" for target in targets)
     return f"""FILES:
 {files}
 
@@ -525,6 +530,15 @@ Answer with one JSON object matching this JSON Schema:
 
 An empty `findings` list is a pass. Set `file` on each finding to the exact path listed above. Leave `tier` null, and leave `rule` null except where the instructions above say to set it. {convergence}When you cannot carry out these instructions, such as when a listed file is not readable, set `cannot_review` to the instruction you could not follow, and why. Leave it null otherwise.
 """
+
+
+def _changed_lines_label(target: Target) -> str:
+    labels = []
+    if target.added_lines:
+        labels.append(f"added lines: {_line_ranges(target.added_lines)}")
+    if target.deleted_above:
+        labels.append(f"deletions just above lines: {_line_ranges(target.deleted_above)}")
+    return "; ".join(labels)
 
 
 def _line_ranges(lines: Sequence[int]) -> str:

@@ -4005,7 +4005,7 @@ def test_clarity_batches_changed_files_by_budget_whatever_triage_says(
     repo.write("NOTES.md", "# Money\n")
     repo.write(
         "zeta.py",
-        "".join(f"line_{i} = {i}\n" for i in range(clarity.CLARITY_BATCH_ADDED_LINE_BUDGET)),
+        "".join(f"line_{i} = {i}\n" for i in range(clarity.CLARITY_BATCH_CHANGED_LINE_BUDGET)),
     )
     repo.write("rates.json", "[2]\n")
     head = repo.commit("comment, notes, oversized file and rates")

@@ -168,7 +168,7 @@ if MODE == "quota":
     print("RESOURCE_EXHAUSTED: QUOTA_EXHAUSTED (quotaResetDelay=300s)", file=sys.stderr)
     raise SystemExit(1)
 
-if MODE == "clarity_fails" and "clarity" in prompt.lower():
+if MODE == "clarity_fails" and "you are the clarity reviewer" in prompt.lower():
     print("clarity failure", file=sys.stderr)
     raise SystemExit(1)
 
@@ -792,9 +792,15 @@ def test_antigravity_clarity_runs_on_the_light_rung_and_failure_is_advisory(
 
     assert result.exit_code == 0, result.output
     records = [json.loads(line) for line in record_path.read_text().splitlines()]
-    clarity = {(r["model"], r["effort"]) for r in records if "clarity" in r["prompt"].lower()}
+    clarity = {
+        (r["model"], r["effort"])
+        for r in records
+        if "you are the clarity reviewer" in r["prompt"].lower()
+    }
     specialists = {
-        (r["model"], r["effort"]) for r in records if "clarity" not in r["prompt"].lower()
+        (r["model"], r["effort"])
+        for r in records
+        if "you are the clarity reviewer" not in r["prompt"].lower()
     }
     assert clarity == {("light-model", None)}
     assert specialists == {("review-model", "high")}
