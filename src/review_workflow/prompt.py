@@ -131,9 +131,8 @@ Name what to collapse it to — "call X directly", "inline this" — and the dif
 - A comment restating the line below it, or restating what a type, test, or gate already enforces. It guards nothing and rots on its own schedule.
 - Provenance: what the code used to be, what moved, what this diff replaced — "previously", "now", "no longer", "used to".
 - The road not taken: a paragraph on a rejected alternative. Legitimate only as one clause, placed where a reader would re-enter the trap.
-- A docstring explaining the body instead of orienting a caller; a test docstring restating what the test's name already says.
-- A docstring that argues for the design instead of saying what the thing is: justification, edge cases, what it is not, or the answer to a review question. Rationale a wrong edit needs goes in a `Constraint:` comment only when it names a constraint from outside the code; otherwise the names and structure must carry it.
-- A fact copied from the place that owns it — a docstring listing what the filesystem holds, a doc restating another doc — rather than referencing it.
+- A model docstring entry that only restates its field's name or type. The `docstring-ban` policy fails every other new docstring and JSDoc, so do not file those. A FastAPI route handler's text belongs in `description=` on its decorator.
+- A fact copied from the place that owns it, such as a doc restating another doc, rather than referencing it.
 - Rationale that would not change a reader's edit.
 Quote the sentences to cut. Do not file a finding on word choice alone.
 
@@ -237,9 +236,8 @@ Read each file on its own as a competent engineer new to this codebase would: wi
 
 Judge each added line, and the code directly below each deletion, as it now reads. A reader of the new file never sees the deleted text. Read the rest of the file as context.
 
-Flag unclear code: code a newcomer could not follow in one read, such as a misleading name or a function too long or stateful to hold in your head. Finding where something lives is not unclear code. The fix is always structural: a better name, a named constant, an extracted function with a precise name, a narrower type, a rule moved to the place that owns it, or dead code deleted. Never propose a comment, a docstring or a README note. In a function the change touches, ask for a rename or a small extraction. When only a larger refactor would make the code clear, say so in the finding. Do not ask for that refactor in this change. Flag these dodges as well:
-- Code below a deletion that is still hard to follow. Its comment went, and the code stayed as it was.
-- A docstring that explains how or why the code works. Anchor the finding on the code it explains, and name the structural fix that makes the docstring unneeded.
+Flag unclear code: code a newcomer could not follow in one read, such as a misleading name or a function too long or stateful to hold in your head. Finding where something lives is not unclear code. The fix is always structural: a better name, a named constant, an extracted function with a precise name, a narrower type, a rule moved to the place that owns it, or dead code deleted. Never propose a comment, a docstring, JSDoc or a README note, except an `Attrs:` docstring on a dataclass, Pydantic or SQLAlchemy model. In a function the change touches, ask for a rename or a small extraction. When only a larger refactor would make the code clear, say so in the finding. Do not ask for that refactor in this change. Flag these dodges as well:
+- Code below a deletion that is still hard to follow. Its comment or docstring went, and the code stayed as it was.
 - A `Constraint:` comment that explains or restates the code, tells its history, or cites a pull request, issue or incident. It may only name a constraint from outside this code that nothing here enforces.
 - A name grown into a sentence. It shows the code needs restructuring, so propose the restructuring, not a shorter name.
 
