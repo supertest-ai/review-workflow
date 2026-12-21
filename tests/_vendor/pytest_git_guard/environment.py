@@ -1,5 +1,3 @@
-"""Canonical Git environment isolation for tests."""
-
 from __future__ import annotations
 
 import os
@@ -72,25 +70,8 @@ _GIT_TOOL_ENV_KEYS = (
 
 @cache
 def git_binary() -> str:
-    """The real git, resolved once per process rather than by every call.
-
-    On macOS :code:`/usr/bin/git` is Xcode's stub: it asks :code:`xcrun` for
-    the active toolchain, and :code:`xcrun` caches that answer under
-    :code:`HOME`. A sandbox hands every test a fresh :code:`HOME`, so the cache
-    is always cold and the stub re-resolves the toolchain on the first git call
-    in each one — measured at 143ms, against 8.5ms for the binary it resolves
-    to. That was most of what a sandbox cost.
-
-    Resolving it here caches the same answer the stub would have reached, for
-    the life of the process instead of the life of one :code:`HOME`.
-
-    Always an absolute path, never the bare name. Callers want this value in
-    order to shadow :code:`git` on :code:`PATH` with a shim that re-execs the
-    real one, so a bare name resolves back through :code:`PATH` to the shim and
-    execs it again — forever, spinning, never closing the pipe its caller is
-    reading. That is invisible on macOS, where :code:`xcrun` hands back a path
-    and breaks the recursion.
-    """
+    # Constraint: macOS's /usr/bin/git stub caches its toolchain under HOME, which every sandbox replaces.
+    # Constraint: callers shadow git on PATH with a shim that execs this, so a bare name recurses forever.
     try:
         resolved = subprocess.run(
             ["xcrun", "-f", "git"], capture_output=True, text=True, check=True, timeout=60
@@ -105,7 +86,6 @@ def strip_git_env(
     *,
     keys: tuple[str, ...] = SANDBOXED_GIT_ENV_KEYS,
 ) -> dict[str, str]:
-    """Remove Git controls from a fixture's explicit environment."""
     clean = dict(env)
     for key in keys:
         clean.pop(key, None)
@@ -116,13 +96,11 @@ def strip_git_env(
 
 
 def git_tool_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:
-    """Keep executable lookup, Git config discovery, temporary directory and locale settings."""
     source = os.environ if environ is None else environ
     return {key: source[key] for key in _GIT_TOOL_ENV_KEYS if key in source}
 
 
 def redirecting_git_env(env: Mapping[str, str] | None = None) -> list[str]:
-    """Return repository/config redirectors present in *env*."""
     source = os.environ if env is None else env
     return sorted(
         key
@@ -133,10 +111,6 @@ def redirecting_git_env(env: Mapping[str, str] | None = None) -> list[str]:
 
 
 def sandbox_git_env(root: Path, environ: Mapping[str, str] | None = None) -> dict[str, str]:
-    """Build a deterministic, non-interactive Git environment below *root*.
-
-    *environ* supplies the shell settings eligible for inheritance.
-    """
     root = root.resolve()
     config_dir = root / "config"
     hooks_dir = root / "hooks"
@@ -198,23 +172,11 @@ def sandbox_git_env(root: Path, environ: Mapping[str, str] | None = None) -> dic
 
 
 def _quoted(value: str) -> str:
-    """Render a config value git reads back verbatim.
-
-    Always quoted, never bare: an unquoted value ends at a :code:`#` or
-    :code:`;` and loses its surrounding whitespace, and the only value here
-    that varies is a caller-supplied path.
-    """
+    # Constraint: git config ends an unquoted value at # or ; and trims its whitespace.
     return '"{}"'.format(value.replace("\\", "\\\\").replace('"', '\\"'))
 
 
 def write_global_config(path: Path, hooks_dir: Path) -> None:
-    """Write the sandbox's whole global gitconfig in one call.
-
-    The file is created fresh per sandbox, so there is nothing to merge and no
-    reason to spawn a :code:`git config` process per key. Those seven spawns
-    were ~120ms of the ~186ms a sandbox cost to build, which every one of the
-    suite's sandbox-using tests paid to produce seven lines of text.
-    """
     settings = {
         "user": (("name", "Review Workflow Tests"), ("email", "tests@review-workflow.local")),
         "init": (("defaultBranch", "main"),),

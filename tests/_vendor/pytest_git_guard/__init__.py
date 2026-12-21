@@ -1,5 +1,3 @@
-"""Repo-wide pytest safeguards and hermetic Git fixtures."""
-
 from pytest_git_guard.environment import (
     REDIRECTING_GIT_ENV_KEYS,
     SANDBOXED_GIT_ENV_KEYS,

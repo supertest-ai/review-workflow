@@ -1,5 +1,3 @@
-"""Hermetic temporary Git repositories for pytest suites."""
-
 from __future__ import annotations
 
 import atexit
@@ -29,23 +27,10 @@ _TEMPLATES: dict[bool, Path] = {}
 
 
 def _initialized_template(bare: bool) -> Path:
-    """An empty initialized repository to copy, initialized once per process.
-
-    Nothing `git init` writes varies between sandboxes: the repository is empty
-    and its config holds only values git probes from the filesystem. So the
-    ~17ms spawn happens once and each sandbox copies the ~20-entry result,
-    which is ~2ms of pure Python.
-
-    The template lives under :code:`TMPDIR`, where :func:`pytest.TempPathFactory`
-    also puts :code:`tmp_path`. That makes the copy sound rather than
-    merely fast: :code:`core.filemode`, :code:`core.ignorecase` and
-    :code:`core.precomposeunicode` are probed at init time, so a template built
-    on a different filesystem from its sandboxes could carry the wrong answers.
-    Same base directory, same filesystem, same answers.
-    """
     cached = _TEMPLATES.get(bare)
     if cached is not None:
         return cached
+    # Constraint: git init probes core.filemode and core.ignorecase from the filesystem, so the template shares TMPDIR with tmp_path.
     holder = Path(tempfile.mkdtemp(prefix="pytest-git-guard-template-")).resolve()
     atexit.register(shutil.rmtree, holder, ignore_errors=True)
     # Constraint: git init reads the caller's gitconfig and GIT_TEMPLATE_DIR, so the template builds under the sandbox environment.
@@ -62,8 +47,6 @@ def _initialized_template(bare: bool) -> Path:
 
 @dataclass(frozen=True)
 class GitSandbox:
-    """A Git repository whose repository and configuration state is temporary."""
-
     root: Path
     path: Path
     env: dict[str, str] = field(repr=False)
@@ -99,7 +82,6 @@ class GitSandbox:
         env: Mapping[str, str],
         bare: bool = False,
     ) -> GitSandbox:
-        """Adopt an existing temporary repository and verify its containment."""
         root = root.resolve()
         path = _contained(repo_path, root, label="repository path")
         if path == root:
@@ -114,7 +96,6 @@ class GitSandbox:
         return sandbox
 
     def child_env(self, **updates: str) -> dict[str, str]:
-        """Return the sandbox environment for a script under test."""
         return self.env | updates
 
     def run(
@@ -124,7 +105,6 @@ class GitSandbox:
         check: bool = True,
         input: str | None = None,
     ) -> subprocess.CompletedProcess[str]:
-        """Run the real Git CLI with the sandbox's invariant environment."""
         command_cwd = _contained(cwd or self.path, self.root, label="git cwd")
         return subprocess.run(
             [git_binary(), *args],
@@ -137,7 +117,6 @@ class GitSandbox:
         )
 
     def write(self, relative_path: str, contents: str) -> Path:
-        """Write a UTF-8 file beneath the repository worktree."""
         if self.expected_bare:
             raise ValueError("cannot write worktree files in a bare repository")
         path = _contained(self.path / relative_path, self.path, label="file path")
@@ -146,7 +125,6 @@ class GitSandbox:
         return path
 
     def commit(self, message: str = "test commit") -> str:
-        """Commit all worktree changes and return the resolved commit SHA."""
         if self.expected_bare:
             raise ValueError("cannot commit worktree files in a bare repository")
         self.run("add", "--all")
@@ -161,7 +139,6 @@ class GitSandbox:
         start: str = "HEAD",
         repo_path: Path | None = None,
     ) -> GitSandbox:
-        """Create a linked worktree beneath the same temporary root."""
         if self.expected_bare:
             raise ValueError("create linked worktrees from a non-bare sandbox")
         if not name or Path(name).name != name:
@@ -207,24 +184,6 @@ class GitSandbox:
         return Path(value).resolve()
 
     def verify(self) -> None:
-        """Fail if repository resolution escaped or its bare state changed.
-
-        One question to git rather than eight. Every path this checks, whether
-        the repository is bare, and where its worktree is, come back from a
-        single :code:`rev-parse`; :code:`--git-path hooks` honours
-        :code:`core.hooksPath`, so the separate config read folds in too.
-
-        :code:`--show-toplevel` rides along only when the repository should
-        have a worktree, because git refuses it in a bare one — but it refuses
-        it *after* printing the six answers that always resolve, so a sandbox
-        that is unexpectedly bare still reaches the assertion below rather than
-        dying on the exit code. Any shorter answer means something other than
-        that went wrong, and git's own error is the better report.
-
-        This runs before and after every sandbox test, and some helpers run
-        it per git command; its cost is every consumer's cost. Now that
-        building a sandbox is a template copy, this call IS that cost.
-        """
         _contained(self.path, self.root, label="repository path")
         options = [
             "rev-parse",
@@ -240,6 +199,7 @@ class GitSandbox:
             "--is-bare-repository",
         ]
         if not self.expected_bare:
+            # Constraint: git refuses --show-toplevel in a bare repository only after printing the other answers.
             options.append("--show-toplevel")
         result = self.run(*options, check=False)
         answers = [line.strip() for line in result.stdout.splitlines()]
@@ -287,8 +247,6 @@ class GitSandbox:
 
 @dataclass
 class GitSandboxFactory:
-    """Own and verify every temporary repository needed by one test."""
-
     root: Path
     environ: Mapping[str, str] | None = field(default=None, repr=False)
     _sandboxes: list[GitSandbox] = field(default_factory=list, init=False, repr=False)
@@ -306,7 +264,6 @@ class GitSandboxFactory:
         return path
 
     def create(self, name: str = "repo", *, bare: bool = False) -> GitSandbox:
-        """Initialize and track a named repository beneath the factory root."""
         sandbox = GitSandbox.create(
             self.root,
             repo_path=self._path(name),
@@ -317,11 +274,6 @@ class GitSandboxFactory:
         return sandbox
 
     def clone(self, source: GitSandbox, name: str, *, depth: int | None = None) -> GitSandbox:
-        """Clone a tracked repository without alternates or local hard links.
-
-        *depth* uses a :code:`file://` URL so Git honours shallow-clone semantics
-        for the local, hermetic source repository.
-        """
         source.verify()
         _contained(source.path, self.root, label="clone source")
         if depth is not None and depth < 1:
@@ -331,6 +283,7 @@ class GitSandboxFactory:
         command = [git_binary(), "clone", "--quiet", "--no-local"]
         if depth is not None:
             command.extend(("--depth", str(depth)))
+        # Constraint: git clone ignores --depth for a plain local path and honours it for a file:// URL.
         source_url = f"file://{source.path}" if depth is not None else str(source.path)
         command.extend((source_url, str(path)))
         subprocess.run(
@@ -347,15 +300,12 @@ class GitSandboxFactory:
         return sandbox
 
     def verify(self) -> None:
-        """Verify every repository owned by this test."""
         for sandbox in self._sandboxes:
             sandbox.verify()
 
 
 @dataclass(frozen=True)
 class HostileGitEnvironment:
-    """A temporary linked-worktree sentinel modeling Git hook exports."""
-
     root: Path
     main: GitSandbox
     linked: GitSandbox
@@ -391,12 +341,10 @@ class HostileGitEnvironment:
         )
 
     def apply(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Inject only the hook-style repository redirectors into :data:`os.environ`."""
         for key in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE"):
             monkeypatch.setenv(key, self.env[key])
 
     def verify(self) -> None:
-        """Assert the sentinel and every config file are unchanged."""
         self.main.verify()
         self.linked.verify()
         for path, expected in self._config_snapshot.items():

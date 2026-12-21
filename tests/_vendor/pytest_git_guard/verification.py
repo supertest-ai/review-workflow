@@ -1,5 +1,3 @@
-"""Run a command through the hook boundary with hostile temporary Git exports."""
-
 from __future__ import annotations
 
 import argparse
@@ -13,7 +11,6 @@ from pytest_git_guard.sandbox import HostileGitEnvironment
 
 
 def verify_command(repo_root: Path, command: list[str]) -> int:
-    """Run *command* and prove neither sentinel nor checkout config changed."""
     repo_root = repo_root.resolve()
     if not command:
         raise ValueError("verification command must not be empty")
