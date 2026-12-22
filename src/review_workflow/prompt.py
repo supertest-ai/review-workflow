@@ -131,7 +131,7 @@ Name what to collapse it to — "call X directly", "inline this" — and the dif
 - A comment restating the line below it, or restating what a type, test, or gate already enforces. It guards nothing and rots on its own schedule.
 - Provenance: what the code used to be, what moved, what this diff replaced — "previously", "now", "no longer", "used to".
 - The road not taken: a paragraph on a rejected alternative. Legitimate only as one clause, placed where a reader would re-enter the trap.
-- A model docstring entry that only restates its field's name or type. The `docstring-ban` policy fails every other new docstring and JSDoc, so do not file those. A FastAPI route handler's text belongs in `description=` on its decorator.
+- A model docstring entry that only restates its field's name or type. The `docstring-ban` policy fails every other docstring and JSDoc, so do not file those. A FastAPI route handler's text belongs in `description=` on its decorator.
 - A fact copied from the place that owns it, such as a doc restating another doc, rather than referencing it.
 - Rationale that would not change a reader's edit.
 Quote the sentences to cut. Do not file a finding on word choice alone.
