@@ -37,10 +37,30 @@ def verify_command(repo_root: Path, command: list[str]) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Run a test command behind a hostile Git-hook environment sentinel."
+        description=(
+            "Run a test command the way a Git hook would, with Git environment variables"
+            " pointing at a throwaway worktree. Then check that the command changed neither"
+            " that worktree nor this checkout. Run it to prove a suite is safe to run from"
+            " the commit gate."
+        ),
+        epilog=(
+            "Exits with the command's exit code, or fails with a traceback when either"
+            " checkout changed. Design: tools/pytest-git-guard/README.md. Example:"
+            " verify-git-test-isolation -- moon run tool-repo-scripts:test-unit"
+        ),
     )
-    parser.add_argument("--repo-root", type=Path, default=Path.cwd())
-    parser.add_argument("command", nargs=argparse.REMAINDER)
+    parser.add_argument(
+        "--repo-root",
+        type=Path,
+        default=Path.cwd(),
+        metavar="PATH",
+        help="Git worktree to run the command in and guard. Default: the current directory.",
+    )
+    parser.add_argument(
+        "command",
+        nargs=argparse.REMAINDER,
+        help="Test command to run, after --.",
+    )
     args = parser.parse_args()
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     return verify_command(args.repo_root, command)
