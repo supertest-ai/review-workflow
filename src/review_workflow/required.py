@@ -209,12 +209,32 @@ def gate(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--repo", required=True)
-    parser.add_argument("--pr", required=True)
-    parser.add_argument("--head", required=True)
-    parser.add_argument("--timeout-seconds", type=int, default=1200)
-    parser.add_argument("--poll-seconds", type=int, default=30)
+    parser = argparse.ArgumentParser(
+        prog="python -m review_workflow.required",
+        description=(
+            "Wait for a pull request head's review verdict. Passes on an approval, or when "
+            "the head needs no review. Fails on changes requested, a timeout, or three "
+            "identical errors in a row."
+        ),
+        epilog="Exits 0 when it passes and 1 when it fails.",
+    )
+    parser.add_argument("--repo", required=True, metavar="OWNER/NAME", help="Repository of the PR.")
+    parser.add_argument("--pr", required=True, metavar="NUMBER", help="Pull request number.")
+    parser.add_argument("--head", required=True, metavar="SHA", help="Head commit to check.")
+    parser.add_argument(
+        "--timeout-seconds",
+        type=int,
+        default=1200,
+        metavar="SECONDS",
+        help="Seconds to wait for a verdict. Default: %(default)s.",
+    )
+    parser.add_argument(
+        "--poll-seconds",
+        type=int,
+        default=30,
+        metavar="SECONDS",
+        help="Seconds between checks. Default: %(default)s.",
+    )
     args = parser.parse_args()
     return gate(
         repository=args.repo,

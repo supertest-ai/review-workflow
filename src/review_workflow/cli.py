@@ -104,7 +104,12 @@ EXIT_MEANINGS: dict[int, str] = {
 def _exit_code_epilog() -> str:
     lines = "\n".join(f"  {code:<4}{meaning}" for code, meaning in sorted(EXIT_MEANINGS.items()))
     # Constraint: Click rewraps an epilog into a paragraph unless it starts with \b.
-    return f"\b\nExit codes:\n{lines}"
+    return (
+        f"\b\nExit codes:\n{lines}\n\n"
+        "Reviewers run on the rungs of the model ladder, each written driver:model[:effort]. "
+        "The design doc says where to set the ladder and how a run picks a rung.\n\n"
+        "Design: docs/architecture/code-review.rst"
+    )
 
 
 class _NamedExit(click.ClickException):
@@ -172,35 +177,85 @@ class _NamedExitGroup(click.Group):
     cls=_NamedExitGroup,
     context_settings={"help_option_names": ["-h", "--help"]},
     epilog=_exit_code_epilog(),
-    help="Review workflow automation for agent PR reviews.",
+    help=(
+        "Review a branch or pull request with model reviewers, then publish the verdict to "
+        "GitHub. Start with local run."
+    ),
 )
 def main() -> None: ...
 
 
-@main.command(help="Classify a PR review run and write workflow context artifacts.")
-@click.option("--repo", required=True)
-@click.option("--repo-owner", required=True)
-@click.option("--repo-name", required=True)
-@click.option("--pr", "pr_number", required=True, type=int)
-@click.option("--head", "head_sha", required=True)
-@click.option("--event-name", default="")
-@click.option("--event-action", default="")
-@click.option("--draft", "is_draft", is_flag=True)
-@click.option("--remote-review-requested", is_flag=True)
+@main.command(
+    help=(
+        "Decide what kind of review a pull request head needs and write the decision and "
+        "review context files. Prints the decision as JSON."
+    ),
+)
+@click.option("--repo", required=True, metavar="OWNER/NAME", help="Repository of the PR.")
+@click.option("--repo-owner", required=True, help="Repository owner, copied into the context.")
+@click.option("--repo-name", required=True, help="Repository name, copied into the context.")
 @click.option(
-    "--decision-output", type=click.Path(path_type=Path), default=Path("review-decision.json")
+    "--pr", "pr_number", required=True, type=int, metavar="NUMBER", help="Pull request number."
 )
 @click.option(
-    "--context-output", type=click.Path(path_type=Path), default=Path("review-context.json")
+    "--head", "head_sha", required=True, metavar="SHA", help="PR head commit to classify."
 )
 @click.option(
-    "--follow-up-plan-output", type=click.Path(path_type=Path), default=Path("follow-up-plan.json")
+    "--event-name",
+    default="",
+    help=(
+        "GitHub event that started the run, such as pull_request or issue_comment. "
+        "An issue_comment run needs no review unless --remote-review-requested is set."
+    ),
+)
+@click.option(
+    "--event-action",
+    default="",
+    help="GitHub event action, such as synchronize, labeled or ready_for_review.",
+)
+@click.option(
+    "--draft",
+    "is_draft",
+    is_flag=True,
+    help=(
+        "The PR is a draft. A draft pull_request run needs no review unless the action is "
+        "ready_for_review or --remote-review-requested is set."
+    ),
+)
+@click.option(
+    "--remote-review-requested",
+    is_flag=True,
+    help="Someone asked for a remote review, so a draft or comment run still gets one.",
+)
+@click.option(
+    "--decision-output",
+    type=click.Path(path_type=Path),
+    default=Path("review-decision.json"),
+    show_default=True,
+    help="Where to write the review decision.",
+)
+@click.option(
+    "--context-output",
+    type=click.Path(path_type=Path),
+    default=Path("review-context.json"),
+    show_default=True,
+    help="Where to write the review context.",
+)
+@click.option(
+    "--follow-up-plan-output",
+    type=click.Path(path_type=Path),
+    default=Path("follow-up-plan.json"),
+    show_default=True,
+    help="Where to write the follow-up plan. Written only for a follow-up review.",
 )
 @click.option(
     "--github-output",
     type=click.Path(path_type=Path),
     default=None,
-    help="Optional GitHub Actions output file. Defaults to $GITHUB_OUTPUT when set.",
+    help=(
+        "File to append the decision's mode, specialists and reason to, in GitHub Actions "
+        "output format. Defaults to $GITHUB_OUTPUT when set."
+    ),
 )
 def prepare(
     *,
@@ -270,36 +325,66 @@ def prepare(
 @main.command(
     "prefetch-pr",
     help=(
-        "Fetch PR metadata and diff into the compact payload file.\n"
-        "\n"
-        "Uses the same diff-fetching fallback as the follow-up review path:\n"
-        "when the PR's base/head OIDs are available, fetch the refs locally\n"
-        "and :code:`git diff` between them. :code:`gh pr diff` is only used as a\n"
-        "fallback when OIDs aren't available — it has an implicit upstream\n"
-        "size cap that rejects very large diffs (for example, large subtree\n"
-        "deletions). The cap doesn't apply to local git."
+        "Fetch a pull request's title, body, refs and diff into a JSON payload for the "
+        "packet build and prompt specialist commands. It fetches the PR's refs from origin and "
+        "diffs them with local git, so a large diff is not cut off."
     ),
 )
-@click.option("--repo", required=True)
-@click.option("--pr", "pr_number", required=True, type=int)
-@click.option("--head", "head_sha", required=True)
-@click.option("--output", type=click.Path(path_type=Path), default=Path("pr-payload.json"))
+@click.option("--repo", required=True, metavar="OWNER/NAME", help="Repository of the PR.")
+@click.option(
+    "--pr", "pr_number", required=True, type=int, metavar="NUMBER", help="Pull request number."
+)
+@click.option("--head", "head_sha", required=True, metavar="SHA", help="PR head commit to record.")
+@click.option(
+    "--output",
+    type=click.Path(path_type=Path),
+    default=Path("pr-payload.json"),
+    show_default=True,
+    help="Where to write the payload.",
+)
 def prefetch_pr(*, repo: str, pr_number: int, head_sha: str, output: Path) -> None:
     payload = _prefetch_pr_payload(repo=repo, pr_number=pr_number, head_sha=head_sha)
     output.write_text(payload.model_dump_json(indent=2))
 
 
-@main.group(help="Build shared review packet layouts from prepared artifacts.")
+@main.group(help="Build a review packet from files that prepare and prefetch-pr wrote.")
 def packet() -> None: ...
 
 
 @packet.command(
-    "build", help="Write the package-owned packet directory for local or remote execution."
+    "build",
+    help=(
+        "Write a review packet: the manifest, reviewer prompts and result paths. "
+        "Prints the manifest as JSON."
+    ),
 )
-@click.option("--context", "context_path", required=True, type=click.Path(path_type=Path))
-@click.option("--decision", "decision_path", required=True, type=click.Path(path_type=Path))
-@click.option("--pr-payload", type=click.Path(path_type=Path), default=None)
-@click.option("--output-dir", required=True, type=click.Path(path_type=Path))
+@click.option(
+    "--context",
+    "context_path",
+    required=True,
+    type=click.Path(path_type=Path),
+    help="Review context file from prepare.",
+)
+@click.option(
+    "--decision",
+    "decision_path",
+    required=True,
+    type=click.Path(path_type=Path),
+    help="Review decision file from prepare.",
+)
+@click.option(
+    "--pr-payload",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="PR payload file from prefetch-pr. Skipped when missing.",
+)
+@click.option(
+    "--output-dir",
+    required=True,
+    type=click.Path(path_type=Path),
+    metavar="DIR",
+    help="Directory to write the packet into.",
+)
 def packet_build(
     *,
     context_path: Path,
@@ -322,22 +407,55 @@ def packet_build(
     click.echo(manifest.model_dump_json(indent=2, exclude_unset=True))
 
 
-@main.group(help="Converge local reviews on a branch, then post and check approval on a PR.")
+@main.group(
+    help=(
+        "Review your branch on this machine until it is approved, then post the verdict "
+        "to its pull request. The local-review-loop skill drives these commands."
+    ),
+)
 def local() -> None: ...
 
 
-@local.command("packet", help="Write an LLM-friendly packet for a local agent-controlled review.")
-@click.option("--repo", required=True)
-@click.option("--repo-owner", default="")
-@click.option("--repo-name", default="")
-@click.option("--pr", "pr_number", required=True, type=int)
-@click.option("--head", "head_sha", default="")
-@click.option("--base", "base_ref", default="origin/main", show_default=True)
-@click.option("--event-action", default="synchronize")
+@local.command(
+    "packet",
+    help=(
+        "Write a review packet for a pull request so an agent session can run the reviewer "
+        "prompts itself. Prints the manifest as JSON. Run local finalize when the results "
+        "are written."
+    ),
+)
+@click.option("--repo", required=True, metavar="OWNER/NAME", help="Repository of the PR.")
+@click.option("--repo-owner", default="", help="Repository owner. Defaults to the owner in --repo.")
+@click.option("--repo-name", default="", help="Repository name. Defaults to the name in --repo.")
+@click.option(
+    "--pr", "pr_number", required=True, type=int, metavar="NUMBER", help="Pull request number."
+)
+@click.option(
+    "--head",
+    "head_sha",
+    default="",
+    metavar="SHA",
+    help="Head commit to review. Defaults to the PR's current head on GitHub.",
+)
+@click.option(
+    "--base",
+    "base_ref",
+    default="origin/main",
+    show_default=True,
+    metavar="REF",
+    help="Base ref or commit to diff against.",
+)
+@click.option(
+    "--event-action",
+    default="synchronize",
+    show_default=True,
+    help="GitHub pull_request event action to classify the review as.",
+)
 @click.option(
     "--output-dir",
     type=click.Path(path_type=Path),
     default=None,
+    metavar="DIR",
     help=(
         "Review run directory. Defaults to a fresh "
         "review-workflow/<repo>/<target>/<worktree>/runs/<run> under the system temp directory."
@@ -375,11 +493,20 @@ def local_packet_command(
     click.echo(manifest.model_dump_json(indent=2, exclude_unset=True))
 
 
-@local.command("run-commands", help="Run the command specialists listed in a packet's manifest.")
+@local.command(
+    "run-commands",
+    help=(
+        "Run the repository's command specialists that a packet selected, and write their "
+        "results into the packet. local run does this itself; run it by hand only for a "
+        "packet from local packet."
+    ),
+)
 @click.option(
     "--packet-dir",
     type=click.Path(path_type=Path),
     required=True,
+    metavar="DIR",
+    help="Review run directory.",
 )
 @click.option(
     "--driver",
@@ -387,11 +514,30 @@ def local_packet_command(
     type=click.Choice(ladder.DRIVERS),
     envvar="REVIEW_DRIVER",
     default=None,
-    help="Use only this driver's rungs for REVIEW_PREFERRED and REVIEW_LIGHT_PREFERRED.",
+    help=(
+        "Pass only this driver's rungs of the model ladder to the commands, in "
+        "REVIEW_PREFERRED and REVIEW_LIGHT_PREFERRED. Defaults to $REVIEW_DRIVER, else every "
+        "driver."
+    ),
 )
-@click.option("--claude-bin", default="claude", show_default=True)
-@click.option("--codex-bin", default="codex", show_default=True)
-@click.option("--antigravity-bin", default="agy", show_default=True)
+@click.option(
+    "--claude-bin",
+    default="claude",
+    show_default=True,
+    help="Claude Code CLI. Claude rungs are passed on only when it is installed.",
+)
+@click.option(
+    "--codex-bin",
+    default="codex",
+    show_default=True,
+    help="Codex CLI. Codex rungs are passed on only when it is installed.",
+)
+@click.option(
+    "--antigravity-bin",
+    default="agy",
+    show_default=True,
+    help="Antigravity CLI. Antigravity rungs are passed on only when it is installed.",
+)
 def local_run_commands_command(
     *,
     packet_dir: Path,
@@ -1310,30 +1456,40 @@ def _github_file_status(raw_status: str) -> str:
     return "modified"
 
 
-@local.command("summarize", help="Summarize local reviewer result files for a packet.")
+@local.command(
+    "summarize",
+    help=(
+        "Print the summary of a packet's reviewer results and record the run in this "
+        "clone's review ledger. Unlike finalize, it writes no validation file and exits 0 "
+        "when evidence is missing."
+    ),
+)
 @click.option(
     "--packet-dir",
     type=click.Path(path_type=Path),
     required=True,
-    help="Review run directory produced by local packet or scripted local-review.",
+    metavar="DIR",
+    help="Review run directory.",
 )
 @click.option(
     "--json-output",
     type=click.Path(path_type=Path),
     default=None,
-    help="Optional path for the machine-readable summary JSON.",
+    help="Also write the summary as JSON to this file.",
 )
 @click.option(
     "--markdown-output",
     type=click.Path(path_type=Path),
     default=None,
-    help="Optional path for the Markdown summary.",
+    help="Also write the summary as Markdown to this file.",
 )
 @click.option(
     "--format",
     "output_format",
     type=click.Choice(["markdown", "json"]),
     default="markdown",
+    show_default=True,
+    help="Print the summary as Markdown or as JSON.",
 )
 def local_summarize_command(
     *,
@@ -1357,51 +1513,51 @@ def local_summarize_command(
 @local.command(
     "finalize",
     help=(
-        "Validate, summarize, and record a complete local review attempt.\n"
-        "\n"
-        "The output paths default into the packet rather than to :data:`None`. Left\n"
-        "unset they wrote nothing at all, so the flagless form this repository\n"
-        "documents — and every manual review that followed it — produced a verdict\n"
-        "on stdout and no :code:`local-summary.md`, which is the file the playbooks\n"
-        "then send the reader to open."
+        "Validate a packet's reviewer results, write its summary and record the run in this "
+        "clone's review ledger. Run it after writing reviewer results by hand. "
+        "Exits 11 when a result is missing or malformed."
     ),
 )
 @click.option(
     "--packet-dir",
     type=click.Path(path_type=Path),
     required=True,
-    help="Review run directory produced by local packet or scripted local-review.",
+    metavar="DIR",
+    help="Review run directory.",
 )
 @click.option(
     "--validation-json",
     type=click.Path(path_type=Path),
     default=None,
-    help="Validation JSON path. Defaults to <packet-dir>/local-validation.json.",
+    help="Where to write the validation report. Defaults to <packet-dir>/local-validation.json.",
 )
 @click.option(
     "--json-output",
     type=click.Path(path_type=Path),
     default=None,
-    help="Summary JSON path. Defaults to <packet-dir>/local-summary.json.",
+    help="Where to write the summary as JSON. Defaults to <packet-dir>/local-summary.json.",
 )
 @click.option(
     "--markdown-output",
     type=click.Path(path_type=Path),
     default=None,
-    help="Markdown summary path. Defaults to <packet-dir>/local-summary.md.",
+    help="Where to write the summary as Markdown. Defaults to <packet-dir>/local-summary.md.",
 )
 @click.option(
     "--format",
     "output_format",
     type=click.Choice(["markdown", "json"]),
     default="markdown",
+    show_default=True,
+    help="Print the summary as Markdown or as JSON.",
 )
 @click.option(
     "--dismiss-finding",
     "dismiss_finding",
     multiple=True,
     callback=lambda _ctx, _param, value: _parse_dismissal_options(value),
-    help="Dismiss a current packet finding as finding-id:rationale. May be repeated.",
+    metavar="ID:REASON",
+    help="Dismiss a finding in this packet, with the reason. Repeat for more findings.",
 )
 def local_finalize_command(
     *,
@@ -1554,19 +1710,25 @@ def _parse_dismissal_options(values: tuple[str, ...]) -> tuple[local_validate.Di
 @local.command(
     "decline",
     help=(
-        "Record why a finding was not acted on, for the next convergence round.\n"
-        "\n"
-        "The packet and its verdict are updated only when it is finalized again."
+        "Record why you are not acting on a finding, so the next review round reads your "
+        "answer. The verdict changes only when the packet is finalized or reviewed again."
     ),
 )
 @click.option(
     "--packet-dir",
     type=click.Path(path_type=Path),
     required=True,
-    help="Finalized review run directory whose finding is being answered.",
+    metavar="DIR",
+    help="Finalized review run directory that holds the finding.",
 )
-@click.option("--finding", "finding_id", required=True, help="Finding id from the packet summary.")
-@click.option("--reason", required=True, help="Why this finding is not being acted on.")
+@click.option(
+    "--finding",
+    "finding_id",
+    required=True,
+    metavar="ID",
+    help="Finding id, as the packet summary shows it.",
+)
+@click.option("--reason", required=True, help="Why you are not acting on the finding.")
 def local_decline_command(*, packet_dir: Path, finding_id: str, reason: str) -> None:
     try:
         artifact = run_artifact.ReviewRun.model_validate_json(
@@ -1626,19 +1788,25 @@ def local_decline_command(*, packet_dir: Path, finding_id: str, reason: str) -> 
 
 
 @local.command(
-    "validate", help="Validate local packet/result artifacts before trusting a review verdict."
+    "validate",
+    help=(
+        "Check that a packet holds a valid result from every reviewer before anyone trusts "
+        "its verdict, and print the report as JSON. Exits 11 when a result is missing or "
+        "malformed. The review scripts run it on a packet restored from cache."
+    ),
 )
 @click.option(
     "--packet-dir",
     type=click.Path(path_type=Path),
     required=True,
-    help="Review run directory produced by local packet or scripted local-review.",
+    metavar="DIR",
+    help="Review run directory.",
 )
 @click.option(
     "--json-output",
     type=click.Path(path_type=Path),
     default=None,
-    help="Optional path for the machine-readable validation JSON.",
+    help="Also write the report to this file.",
 )
 def local_validate_command(
     *,
@@ -1656,36 +1824,47 @@ def local_validate_command(
         _exit(EXIT_EVIDENCE_INCOMPLETE, detail=_validation_pointer(json_output))
 
 
-@local.command("post", help="Post the local packet summary to the PR.")
+@local.command(
+    "post",
+    help=(
+        "Publish a finished review to its pull request without reviewing again: the summary "
+        "comment, inline findings, a PR review and the Review / verdict commit status. "
+        "Refuses when the reviewed tree is not the tree of --head."
+    ),
+)
 @click.option(
     "--packet-dir",
     type=click.Path(path_type=Path),
     default=Path(".review/run"),
     show_default=True,
-    help="Review run directory produced by local run, local packet, or scripted local-review.",
+    metavar="DIR",
+    help="Review run directory.",
 )
 @click.option(
     "--pr",
     "pr_number",
     type=int,
     default=None,
+    metavar="NUMBER",
     help=(
-        "PR number to post the review to. Required for branch-mode packets; "
-        "overrides any PR identity already in the manifest."
+        "Pull request to post to. Required for a branch review. "
+        "Overrides the PR the packet recorded."
     ),
 )
 @click.option(
     "--repo",
     default=None,
-    help="Repository owner/name override. Defaults to manifest, git remote origin, or gh.",
+    metavar="OWNER/NAME",
+    help="Repository. Defaults to the packet's, else $GH_REPO, the origin remote or gh.",
 )
 @click.option(
     "--head",
     "head_sha",
     default=None,
+    metavar="REF",
     help=(
-        "Commit SHA or ref the reviewed tree is published against. Defaults to "
-        "HEAD when inside a git checkout."
+        "Commit to attach the verdict to. Defaults to HEAD, or to the packet's head when "
+        "the packet recorded no tree."
     ),
 )
 @click.option(
@@ -1693,16 +1872,15 @@ def local_validate_command(
     "from_cache",
     default=False,
     help=(
-        "Mark the posted comment as restored from BuildBuddy cache (adds the "
-        "⚡ cached badge to the header). The workflow detects cache hits by "
-        "parsing moon's stdout and passes this flag automatically."
+        "Mark the comment as restored from the Moon cache. The claude-code-review "
+        "workflow sets it on a cache hit."
     ),
 )
 @click.option(
     "--cache-hash",
     "cache_hash",
     default=None,
-    help="moon cache hash, surfaced in a hidden marker comment for tooling.",
+    help="Moon cache hash to record in a hidden marker in the comment.",
 )
 def local_post_command(
     *,
@@ -1864,47 +2042,62 @@ def _local_run_next_step_hint(
 @local.command(
     "run",
     help=(
-        "Run one local review pass against staged or committed branch changes (or a PR with --pr).\n"
+        "Review this branch's committed and staged changes with model reviewers, then print "
+        "the summary and the next step. Repeat until it approves, then publish once with "
+        "local post. "
+        "Spends model tokens.\n"
         "\n"
-        "Prefer branch mode (omit --pr) while iterating: fix findings, stage or\n"
-        "commit locally, and rerun until approved, then push once and publish with\n"
-        "review-workflow local post --pr <number>."
+        "Unstaged changes to tracked files are refused: stage what you want reviewed."
     ),
 )
 @click.option(
-    "--repo", default=None, help="Repository owner/name. Defaults to git remote origin or gh."
+    "--repo",
+    default=None,
+    metavar="OWNER/NAME",
+    help="Repository. Defaults to $GH_REPO, then the origin remote, then gh.",
 )
 @click.option(
     "--pr",
     "pr_number",
     type=int,
     default=None,
-    help="Pull request number (omit for branch-mode local convergence).",
+    metavar="NUMBER",
+    help=(
+        "Review as this pull request. Its pushed head must be HEAD with nothing new staged. "
+        "Omit it to review the branch while you iterate."
+    ),
 )
 @click.option(
     "--base",
     "base_ref",
     default=None,
-    help="Base ref or commit SHA. Defaults to merge-base with the PR's base branch or the default branch.",
+    metavar="REF",
+    help=(
+        "Diff from the merge base of HEAD and this ref. Defaults to the PR's base branch, "
+        "or the default branch."
+    ),
 )
 @click.option(
     "--head",
     "head_sha_arg",
     default=None,
-    help="Commit SHA the reviewed tree sits on. Defaults to HEAD.",
+    metavar="SHA",
+    help="Expected HEAD commit. The run refuses when HEAD differs.",
 )
 @click.option(
     "--tree",
     "tree_sha_arg",
     default=None,
-    help="Tree SHA to review (index must match).",
+    metavar="SHA",
+    help="Expected tree of the index. The run refuses when the index differs.",
 )
 @click.option(
     "--output-dir",
     type=click.Path(path_type=Path),
     default=Path(".review/run"),
     show_default=True,
-    help="Review run directory.",
+    metavar="DIR",
+    help="Review run directory. A run in progress there blocks another.",
 )
 @click.option(
     "--driver",
@@ -1912,44 +2105,74 @@ def _local_run_next_step_hint(
     type=click.Choice(ladder.DRIVERS),
     default=None,
     envvar="REVIEW_DRIVER",
-    help="Use only this driver's rungs of the model ladder.",
+    help=(
+        "Use only this driver's rungs of the model ladder. Defaults to $REVIEW_DRIVER, "
+        "else every driver."
+    ),
 )
 @click.option(
     "--follow-up",
     "follow_up_mode",
     is_flag=True,
-    help="Judge whether committed HEAD addresses the PR's open review threads. Requires --pr.",
+    help=(
+        "Instead of a review, judge whether HEAD answers the PR's open review threads. "
+        "Requires --pr."
+    ),
 )
 @click.option(
     "--triage/--no-triage",
     "triage_enabled",
     default=True,
     show_default=True,
-    help="Narrow specialists with triage before fan-out. Pass --no-triage for all specialists.",
+    help=(
+        "Run only the specialists a triage model call finds relevant to the diff. "
+        "--no-triage runs every specialist."
+    ),
 )
-@click.option("--event-action", default="synchronize")
-@click.option("--sequential", is_flag=True, help="Run reviewers sequentially.")
-@click.option("--codex-bin", default="codex", show_default=True)
-@click.option("--claude-bin", default="claude", show_default=True)
-@click.option("--antigravity-bin", default="agy", show_default=True)
+@click.option(
+    "--event-action",
+    default="synchronize",
+    show_default=True,
+    help="GitHub pull_request event action to classify the review as.",
+)
+@click.option("--sequential", is_flag=True, help="Run reviewers one at a time.")
+@click.option(
+    "--codex-bin",
+    default="codex",
+    show_default=True,
+    help="Codex CLI. A bare name resolves to the version this package pins.",
+)
+@click.option(
+    "--claude-bin",
+    default="claude",
+    show_default=True,
+    help="Claude Code CLI. A bare name resolves to the version this package pins.",
+)
+@click.option(
+    "--antigravity-bin",
+    default="agy",
+    show_default=True,
+    help="Antigravity CLI. The default resolves the version this package pins.",
+)
 @click.option(
     "--json-output",
     type=click.Path(path_type=Path),
     default=None,
-    help="Optional path for the machine-readable summary JSON.",
+    help="Also write the summary as JSON to this file.",
 )
 @click.option(
     "--markdown-output",
     type=click.Path(path_type=Path),
     default=None,
-    help="Optional path for the Markdown summary.",
+    help="Also write the summary as Markdown to this file.",
 )
 @click.option(
     "--dismiss-finding",
     "dismiss_finding",
     multiple=True,
     callback=lambda _ctx, _param, value: _parse_dismissal_options(value),
-    help="Dismiss a current packet finding as finding-id:rationale. May be repeated.",
+    metavar="ID:REASON",
+    help="Dismiss a finding in this packet, with the reason. Repeat for more findings.",
 )
 def local_run_command(
     *,
@@ -2025,29 +2248,46 @@ def local_run_command(
 
 @local.command(
     "resolve",
-    help="Resolve local review inputs (driver filter, base, tree, head) for thin wrapper scripts.",
+    help=(
+        "Check and resolve local run's arguments to exact SHAs without reviewing, and print "
+        "them. The review-workflow:local-review Moon task runs it to build its cache key."
+    ),
 )
-@click.option("--repo", default=None, help="Repository owner/name override.")
-@click.option("--pr", "pr_number", type=int, default=None, help="Pull request number.")
-@click.option("--base", "base_ref", default=None, help="Base ref or commit SHA.")
-@click.option("--head", "head_sha_arg", default=None, help="Commit SHA override.")
-@click.option("--tree", "tree_sha_arg", default=None, help="Tree SHA override.")
+@click.option(
+    "--repo",
+    default=None,
+    metavar="OWNER/NAME",
+    help="Repository. Defaults to $GH_REPO, then the origin remote, then gh.",
+)
+@click.option(
+    "--pr", "pr_number", type=int, default=None, metavar="NUMBER", help="As local run --pr."
+)
+@click.option("--base", "base_ref", default=None, metavar="REF", help="As local run --base.")
+@click.option("--head", "head_sha_arg", default=None, metavar="SHA", help="As local run --head.")
+@click.option("--tree", "tree_sha_arg", default=None, metavar="SHA", help="As local run --tree.")
 @click.option(
     "--driver",
     "review_driver",
     type=click.Choice(ladder.DRIVERS),
     default=None,
     envvar="REVIEW_DRIVER",
-    help="Use only this driver's rungs of the model ladder.",
+    help="As local run --driver. Passed through unchanged.",
 )
-@click.option("--follow-up", "follow_up_mode", is_flag=True)
-@click.option("--triage/--no-triage", "triage_enabled", default=True, show_default=True)
+@click.option("--follow-up", "follow_up_mode", is_flag=True, help="As local run --follow-up.")
+@click.option(
+    "--triage/--no-triage",
+    "triage_enabled",
+    default=True,
+    show_default=True,
+    help="As local run --triage. Passed through unchanged.",
+)
 @click.option(
     "--format",
     "output_format",
     type=click.Choice(["json", "shell"]),
     default="json",
     show_default=True,
+    help="Print JSON, or RESOLVED_* shell variable assignments.",
 )
 def local_resolve_command(
     *,
@@ -2106,25 +2346,51 @@ def _resolve_local_run_or_fail(
 
 
 @local.command(
-    "check-approval", help="Verify an approving local review exists in the clone's review ledger."
+    "check-approval",
+    help=(
+        "Check that this clone's review ledger holds an approving review of a commit's tree "
+        "against its base. Exits 0 when it does and 14 when it does not."
+    ),
 )
 @click.option(
     "--pr",
     "pr_number",
     type=int,
     default=None,
-    help="Pull request number. Resolves head, tree, and merge-base via gh and git.",
+    metavar="NUMBER",
+    help="Check this pull request's pushed head against its base branch.",
 )
-@click.option("--repo", default=None, help="Repository owner/name override.")
+@click.option(
+    "--repo",
+    default=None,
+    metavar="OWNER/NAME",
+    help="Repository. Defaults to $GH_REPO, then the origin remote, then gh.",
+)
 @click.option(
     "--head",
     "head_sha_arg",
     default=None,
-    help="Commit SHA or ref to check. Defaults to HEAD when --pr is omitted.",
+    metavar="REF",
+    help="Commit to check. Defaults to the PR's head with --pr, else HEAD.",
 )
-@click.option("--tree", "tree_sha_arg", default=None, help="Explicit tree SHA override.")
-@click.option("--base", "base_ref", default=None, help="Base ref or merge-base SHA override.")
-@click.option("--json", "as_json", is_flag=True, help="Emit machine-readable JSON.")
+@click.option(
+    "--tree",
+    "tree_sha_arg",
+    default=None,
+    metavar="SHA",
+    help="Tree to check. Defaults to the tree of the head commit.",
+)
+@click.option(
+    "--base",
+    "base_ref",
+    default=None,
+    metavar="REF",
+    help=(
+        "Check against the merge base with this ref. Defaults to the PR's base branch, "
+        "or the default branch."
+    ),
+)
+@click.option("--json", "as_json", is_flag=True, help="Print the result as JSON.")
 def local_check_approval_command(
     *,
     pr_number: int | None,
@@ -2209,40 +2475,67 @@ def _resolve_approval_target(
     return head_sha, tree_sha, base_sha
 
 
-@main.group(help="Drive local reviews through scripted local reviewer subprocesses.")
+@main.group(
+    help=("Run reviews through reviewer CLI subprocesses. local run is the usual entry point."),
+)
 def scripted() -> None: ...
 
 
-@scripted.command("local-review", help="Run one local review pass using scripted local reviewers.")
-@click.option("--repo", default=None, help="Repository owner/name. Defaults to gh repo view.")
+@scripted.command(
+    "local-review",
+    help=(
+        "Review this branch's committed and staged changes with model reviewers. Unlike "
+        "local run, it writes a fresh packet each time, and with no --pr, --head or --tree "
+        "it reviews as the branch's open pull request. Spends model tokens."
+    ),
+)
 @click.option(
-    "--pr", "pr_number", type=int, default=None, help="PR number. Defaults to gh pr view."
+    "--repo",
+    default=None,
+    metavar="OWNER/NAME",
+    help="Repository. Defaults to $GH_REPO, then the origin remote, then gh.",
+)
+@click.option(
+    "--pr",
+    "pr_number",
+    type=int,
+    default=None,
+    metavar="NUMBER",
+    help="Review as this pull request. Its pushed head must be HEAD.",
 )
 @click.option(
     "--tree",
     "tree_sha_arg",
     default=None,
-    help=(
-        "Tree SHA to review, which the index must describe. Pair with --base for "
-        "the cacheable review task."
-    ),
+    metavar="SHA",
+    help="Expected tree of the index. The run refuses when the index differs.",
 )
 @click.option(
     "--head",
     "head_sha_arg",
     default=None,
-    help=(
-        "Commit the reviewed tree sits on. Provenance, not identity: a review "
-        "reads a diff from a base to a tree. When --pr is also supplied, PR "
-        "review history still informs the mode."
-    ),
+    metavar="SHA",
+    help="Expected HEAD commit. The run refuses when HEAD differs.",
 )
-@click.option("--event-action", default="synchronize")
-@click.option("--base", "base_ref", default="origin/main", show_default=True)
+@click.option(
+    "--event-action",
+    default="synchronize",
+    show_default=True,
+    help="GitHub pull_request event action to classify the review as.",
+)
+@click.option(
+    "--base",
+    "base_ref",
+    default="origin/main",
+    show_default=True,
+    metavar="REF",
+    help="Base ref or commit to diff against.",
+)
 @click.option(
     "--output-dir",
     type=click.Path(path_type=Path),
     default=None,
+    metavar="DIR",
     help=(
         "Review run directory. Defaults to a fresh "
         "review-workflow/<repo>/<target>/<worktree>/runs/<run> under the system temp directory."
@@ -2252,7 +2545,7 @@ def scripted() -> None: ...
     "--codex-bin",
     default="codex",
     show_default=True,
-    help="Resolved to the version this package pins unless given as an absolute path.",
+    help="Codex CLI. A bare name resolves to the version this package pins.",
 )
 @click.option(
     "--driver",
@@ -2260,52 +2553,53 @@ def scripted() -> None: ...
     type=click.Choice(ladder.DRIVERS),
     default=None,
     envvar="REVIEW_DRIVER",
-    help="Use only this driver's rungs of the model ladder.",
+    help=(
+        "Use only this driver's rungs of the model ladder. Defaults to $REVIEW_DRIVER, "
+        "else every driver."
+    ),
 )
 @click.option(
     "--claude-bin",
     default="claude",
     show_default=True,
-    help="Resolved to the version this package pins unless given as an absolute path.",
+    help="Claude Code CLI. A bare name resolves to the version this package pins.",
 )
 @click.option(
     "--antigravity-bin",
     default="agy",
     show_default=True,
-    help="Absolute path to agy; default resolves pinned agy@TESTED_AGY_VERSION via mise.",
+    help="Antigravity CLI. The default resolves the version this package pins.",
 )
-@click.option("--sequential", is_flag=True, help="Run reviewers sequentially.")
+@click.option("--sequential", is_flag=True, help="Run reviewers one at a time.")
 @click.option(
     "--triage/--no-triage",
     "triage_enabled",
     default=True,
     show_default=True,
     help=(
-        "Before fan-out, run a single triage subprocess to narrow the specialist "
-        "set to those actually implicated by the diff. This is the DEFAULT; pass "
-        "--no-triage to run the full specialist set. Audit lands in "
-        "review-triage.json. On any triage failure the run falls back to the "
-        "unfiltered specialist set."
+        "Run only the specialists a triage model call finds relevant to the diff. "
+        "--no-triage runs every specialist. A failed triage runs every specialist."
     ),
 )
 @click.option(
     "--json-output",
     type=click.Path(path_type=Path),
     default=None,
-    help="Optional path for the machine-readable summary JSON.",
+    help="Also write the summary as JSON to this file.",
 )
 @click.option(
     "--markdown-output",
     type=click.Path(path_type=Path),
     default=None,
-    help="Optional path for the Markdown summary.",
+    help="Also write the summary as Markdown to this file.",
 )
 @click.option(
     "--dismiss-finding",
     "dismiss_finding",
     multiple=True,
     callback=lambda _ctx, _param, value: _parse_dismissal_options(value),
-    help="Dismiss a current packet finding as finding-id:rationale. May be repeated.",
+    metavar="ID:REASON",
+    help="Dismiss a finding in this packet, with the reason. Repeat for more findings.",
 )
 def scripted_local_review_command(
     *,
@@ -2557,36 +2851,65 @@ def _execute_scripted_local_review(
 @scripted.command(
     "local-follow-up",
     help=(
-        "Judge whether committed HEAD, pushed or not, addresses the PR's open review threads.\n"
-        "\n"
-        "The verdict is never written to the review ledger: the next local review\n"
-        "would read an approval there as a reviewed diff, and this pass reads threads."
+        "Judge whether committed HEAD, pushed or not, answers the pull request's open review "
+        "threads, and print the result. The verdict is not recorded in the review ledger, "
+        "so it never counts as an approval. The review-workflow:local-follow-up Moon task "
+        "runs it. Spends model tokens."
     ),
 )
-@click.option("--repo", default=None, help="Repository owner/name. Defaults to gh repo view.")
-@click.option("--pr", "pr_number", type=int, required=True)
+@click.option(
+    "--repo",
+    default=None,
+    metavar="OWNER/NAME",
+    help="Repository. Defaults to $GH_REPO, then the origin remote, then gh.",
+)
+@click.option(
+    "--pr",
+    "pr_number",
+    type=int,
+    required=True,
+    metavar="NUMBER",
+    help="Pull request whose threads to judge. HEAD must build on its pushed head.",
+)
 @click.option(
     "--driver",
     "review_driver",
     type=click.Choice(ladder.DRIVERS),
     default=None,
     envvar="REVIEW_DRIVER",
-    help="Use only this driver's rungs of the model ladder.",
+    help=(
+        "Use only this driver's rungs of the model ladder. Defaults to $REVIEW_DRIVER, "
+        "else every driver."
+    ),
 )
 @click.option(
     "--claude-bin",
     default="claude",
     show_default=True,
-    help="Resolved to the version this package pins unless given as an absolute path.",
+    help="Claude Code CLI. A bare name resolves to the version this package pins.",
 )
 @click.option(
     "--codex-bin",
     default="codex",
     show_default=True,
-    help="Resolved to the version this package pins unless given as an absolute path.",
+    help="Codex CLI. A bare name resolves to the version this package pins.",
 )
-@click.option("--antigravity-bin", default="agy", show_default=True)
-@click.option("--output-dir", type=click.Path(path_type=Path), default=None)
+@click.option(
+    "--antigravity-bin",
+    default="agy",
+    show_default=True,
+    help="Antigravity CLI. The default resolves the version this package pins.",
+)
+@click.option(
+    "--output-dir",
+    type=click.Path(path_type=Path),
+    default=None,
+    metavar="DIR",
+    help=(
+        "Review run directory. Defaults to a fresh "
+        "review-workflow/<repo>/<target>/<worktree>/runs/<run> under the system temp directory."
+    ),
+)
 def scripted_local_follow_up_command(
     *,
     repo: str | None,
@@ -2717,7 +3040,7 @@ def _execute_local_follow_up(
     click.echo(str(summary.markdown).rstrip())
 
 
-@main.group(hidden=True, help="Deprecated alias for scripted commands.")
+@main.group(hidden=True, help="Old name for the scripted command group.")
 def codex() -> None: ...
 
 
@@ -4573,30 +4896,32 @@ files. Answer with the JSON object its result contract asks for.
 
 @main.group(
     help=(
-        "Decide which specialist reviewers to engage on a packet's diff.\n"
-        "\n"
-        "The packet's classification step picks every specialist for first and\n"
-        "escalated reviews. Triage narrows that set with a single cheap model\n"
-        "call before reviewers fan out, on the principle that engagement is a\n"
-        "semantic question and crude path-based proxies miss the high-value\n"
-        "catches."
+        "Narrow a packet's specialist reviewers to those relevant to its diff, by hand. "
+        "local run triages on its own."
     )
 )
 def triage() -> None: ...
 
 
-@triage.command("prompt", help="Build the triage prompt for a packet and write it to disk.")
+@triage.command(
+    "prompt",
+    help=(
+        "Write the prompt that asks a model which specialists the diff needs, and print its "
+        "path. Give the prompt to a model, save its answer, then run triage apply."
+    ),
+)
 @click.option(
     "--packet-dir",
     type=click.Path(path_type=Path),
     required=True,
-    help="Review run directory produced by local packet or scripted local-review.",
+    metavar="DIR",
+    help="Review run directory.",
 )
 @click.option(
     "--output",
     type=click.Path(path_type=Path),
     default=None,
-    help="Where to write the triage prompt (defaults to <packet-dir>/triage-prompt.md).",
+    help="Where to write the prompt. Defaults to <packet-dir>/triage-prompt.md.",
 )
 def triage_prompt(*, packet_dir: Path, output: Path | None) -> None:
     context = local_packet.ReviewContext.model_validate_json(
@@ -4624,20 +4949,25 @@ def triage_prompt(*, packet_dir: Path, output: Path | None) -> None:
 
 
 @triage.command(
-    "apply", help="Apply a triage response to a packet: filter specialists, write audit."
+    "apply",
+    help=(
+        "Drop the specialists a triage answer did not engage from the packet, and write "
+        "review-triage.json. When it engages none, the packet keeps every specialist."
+    ),
 )
 @click.option(
     "--packet-dir",
     type=click.Path(path_type=Path),
     required=True,
-    help="Review run directory produced by local packet or scripted local-review.",
+    metavar="DIR",
+    help="Review run directory.",
 )
 @click.option(
     "--result",
     "result_path",
     type=click.Path(path_type=Path),
     default=None,
-    help="Triage response file (defaults to <packet-dir>/triage-result.json).",
+    help="The model's triage answer. Defaults to <packet-dir>/triage-result.json.",
 )
 def triage_apply(*, packet_dir: Path, result_path: Path | None) -> None:
     manifest_path = packet_dir / "manifest.json"
@@ -4677,27 +5007,37 @@ def triage_apply(*, packet_dir: Path, result_path: Path | None) -> None:
     click.echo(f"engaged={list(audit.engaged)} skipped={list(audit.skipped)}")
 
 
-@main.group(help="Render review reports to local or remote surfaces.")
+@main.group(help="Show a packet's review as Markdown, or publish it to its pull request.")
 def render() -> None: ...
 
 
-@render.command("markdown", help="Render a local review packet as Markdown.")
+@render.command(
+    "markdown", help="Print a packet's review summary as Markdown. Writes and posts nothing."
+)
 @click.option(
     "--packet-dir",
     type=click.Path(path_type=Path),
     required=True,
-    help="Review run directory produced by local packet or scripted local-review.",
+    metavar="DIR",
+    help="Review run directory.",
 )
 def render_markdown(*, packet_dir: Path) -> None:
     click.echo(str(local_summary.summarize_packet(packet_dir).markdown).rstrip())
 
 
-@render.command("github-pr", help="Render a local review packet to the GitHub PR surface.")
+@render.command(
+    "github-pr",
+    help=(
+        "Publish a packet's review to the pull request it recorded, as local post does, "
+        "but without checking that the packet covers the PR's head."
+    ),
+)
 @click.option(
     "--packet-dir",
     type=click.Path(path_type=Path),
     required=True,
-    help="Review run directory produced by local packet or scripted local-review.",
+    metavar="DIR",
+    help="Review run directory.",
 )
 def render_github_pr(*, packet_dir: Path) -> None:
     try:
@@ -4710,15 +5050,24 @@ def render_github_pr(*, packet_dir: Path) -> None:
     )
 
 
-@main.group(help="Publish small PR-visible review workflow breadcrumbs.")
+@main.group(help="Leave short notes on a pull request about what the remote review did.")
 def breadcrumb() -> None: ...
 
 
-@breadcrumb.command("remote-skip", help="Post why the remote review skipped a current-head run.")
-@click.option("--repo", required=True)
-@click.option("--pr", "pr_number", required=True, type=int)
-@click.option("--head", "head_sha", required=True)
-@click.option("--reason", required=True)
+@breadcrumb.command(
+    "remote-skip",
+    help=(
+        "Comment on a pull request that the remote review skipped its head because a local "
+        "review already approved it. Posts nothing for any other reason, or when the head "
+        "already has such a comment. Prints the outcome as JSON."
+    ),
+)
+@click.option("--repo", required=True, metavar="OWNER/NAME", help="Repository of the PR.")
+@click.option(
+    "--pr", "pr_number", required=True, type=int, metavar="NUMBER", help="Pull request number."
+)
+@click.option("--head", "head_sha", required=True, metavar="SHA", help="Head commit skipped.")
+@click.option("--reason", required=True, help="Skip reason from the review decision.")
 def breadcrumb_remote_skip(
     *,
     repo: str,
@@ -4873,15 +5222,35 @@ def _repo_parts(repo: str, *, repo_owner: str, repo_name: str) -> tuple[str, str
     return repo_owner or owner, repo_name or name
 
 
-@main.group(help="Generate model prompts.")
+@main.group(help="Write reviewer prompts from files that prepare and prefetch-pr wrote.")
 def prompt() -> None: ...
 
 
-@prompt.command("specialist")
-@click.option("--context", "context_path", required=True, type=click.Path(path_type=Path))
-@click.option("--specialist", required=True)
-@click.option("--pr-payload", type=click.Path(path_type=Path), default=None)
-@click.option("--output", required=True, type=click.Path(path_type=Path))
+@prompt.command(
+    "specialist", help="Write the review prompt for one specialist, with the repository's rules."
+)
+@click.option(
+    "--context",
+    "context_path",
+    required=True,
+    type=click.Path(path_type=Path),
+    help="Review context file from prepare.",
+)
+@click.option(
+    "--specialist",
+    required=True,
+    metavar="NAME",
+    help="Specialist to prompt, such as security or tests.",
+)
+@click.option(
+    "--pr-payload",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="PR payload file from prefetch-pr, for the diff. Skipped when missing.",
+)
+@click.option(
+    "--output", required=True, type=click.Path(path_type=Path), help="Where to write the prompt."
+)
 def prompt_specialist(
     *,
     context_path: Path,
@@ -4897,37 +5266,77 @@ def prompt_specialist(
     output.write_text(prompt_module.specialist_prompt(context, specialist, payload, rules))
 
 
-@main.group("follow-up", help="Prepare, run, and publish bounded follow-up reviews.")
+@main.group(
+    "follow-up",
+    help=(
+        "Check whether new commits answer a pull request's open review threads, step by "
+        "step: plan, prepare, prompt, then post."
+    ),
+)
 def follow_up_group() -> None: ...
 
 
-@follow_up_group.command("plan")
-@click.option("--context", "context_path", required=True, type=click.Path(path_type=Path))
-@click.option("--output", required=True, type=click.Path(path_type=Path))
+@follow_up_group.command(
+    "plan",
+    help="Write whether a follow-up review can judge the PR's open threads from the new commits.",
+)
+@click.option(
+    "--context",
+    "context_path",
+    required=True,
+    type=click.Path(path_type=Path),
+    help="Review context file from prepare.",
+)
+@click.option(
+    "--output", required=True, type=click.Path(path_type=Path), help="Where to write the plan."
+)
 def follow_up_plan(*, context_path: Path, output: Path) -> None:
     follow_up.plan_context(
         local_packet.ReviewContext.model_validate_json(context_path.read_text()), output
     )
 
 
-@follow_up_group.command("prepare")
-@click.option("--context", "context_path", required=True, type=click.Path(path_type=Path))
-@click.option("--output", required=True, type=click.Path(path_type=Path))
+@follow_up_group.command(
+    "prepare",
+    help="Write the follow-up context: the PR's open review threads and the evidence at its head.",
+)
+@click.option(
+    "--context",
+    "context_path",
+    required=True,
+    type=click.Path(path_type=Path),
+    help="Review context file from prepare.",
+)
+@click.option(
+    "--output",
+    required=True,
+    type=click.Path(path_type=Path),
+    help="Where to write the follow-up context.",
+)
 def follow_up_prepare(*, context_path: Path, output: Path) -> None:
     follow_up.prepare_context(
         local_packet.ReviewContext.model_validate_json(context_path.read_text()), output
     )
 
 
-@follow_up_group.command("prompt")
-@click.option("--context", "context_path", required=True, type=click.Path(path_type=Path))
+@follow_up_group.command("prompt", help="Write the prompt for the follow-up reviewer.")
+@click.option(
+    "--context",
+    "context_path",
+    required=True,
+    type=click.Path(path_type=Path),
+    help="Review context file from prepare.",
+)
 @click.option(
     "--follow-up-context",
     "follow_up_context_path",
     required=True,
     type=click.Path(path_type=Path),
+    help="Follow-up context file from follow-up prepare.",
 )
-@click.option("--output", required=True, type=click.Path(path_type=Path))
+@click.option(
+    "--output", required=True, type=click.Path(path_type=Path), help="Where to write the prompt."
+)
 def follow_up_prompt(
     *,
     context_path: Path,
@@ -4940,15 +5349,35 @@ def follow_up_prompt(
     output.write_text(follow_up.build_prompt(context, follow_up_context_path, rules))
 
 
-@follow_up_group.command("post")
-@click.option("--context", "context_path", required=True, type=click.Path(path_type=Path))
+@follow_up_group.command(
+    "post",
+    help=(
+        "Resolve the threads the follow-up reviewer judged answered and comment a summary "
+        "on the pull request."
+    ),
+    epilog="Requires $REPOSITORY (OWNER/NAME) and $PR_NUMBER.",
+)
+@click.option(
+    "--context",
+    "context_path",
+    required=True,
+    type=click.Path(path_type=Path),
+    help="Review context file from prepare.",
+)
 @click.option(
     "--follow-up-context",
     "follow_up_context_path",
     required=True,
     type=click.Path(path_type=Path),
+    help="Follow-up context file from follow-up prepare.",
 )
-@click.option("--result", "result_path", required=True, type=click.Path(path_type=Path))
+@click.option(
+    "--result",
+    "result_path",
+    required=True,
+    type=click.Path(path_type=Path),
+    help="The follow-up reviewer's JSON answer.",
+)
 def follow_up_post(
     *,
     context_path: Path,
@@ -4962,16 +5391,35 @@ def follow_up_post(
     )
 
 
-@main.group(help="Evaluate required review state.")
+@main.group(help="Check whether a pull request head has the review it needs to merge.")
 def required() -> None: ...
 
 
-@required.command("evaluate")
-@click.option("--repo", required=True)
-@click.option("--pr", "pr_number", required=True)
-@click.option("--head", "head_sha", required=True)
-@click.option("--timeout-seconds", type=int, default=1200)
-@click.option("--poll-seconds", type=int, default=30)
+@required.command(
+    "evaluate",
+    help=(
+        "Wait for a pull request head's review verdict. Passes on an approval, or when the "
+        "head needs no review. Fails on changes requested, a timeout, or three identical "
+        "errors in a row. Exits 0 when it passes and 14 when it fails."
+    ),
+)
+@click.option("--repo", required=True, metavar="OWNER/NAME", help="Repository of the PR.")
+@click.option("--pr", "pr_number", required=True, metavar="NUMBER", help="Pull request number.")
+@click.option("--head", "head_sha", required=True, metavar="SHA", help="Head commit to check.")
+@click.option(
+    "--timeout-seconds",
+    type=int,
+    default=1200,
+    show_default=True,
+    help="Seconds to wait for a verdict.",
+)
+@click.option(
+    "--poll-seconds",
+    type=int,
+    default=30,
+    show_default=True,
+    help="Seconds between checks.",
+)
 def required_evaluate(
     *,
     repo: str,
@@ -4994,9 +5442,10 @@ def required_evaluate(
 @main.command(
     "antigravity-qualify",
     help=(
-        "Run canary confinement checks against a candidate :code:`agy` release.\n"
-        "\n"
-        "The checks run on the first antigravity rung of the model ladder's :code:`preferred` list."
+        "Check that an Antigravity (agy) release keeps a reviewer inside its sandbox, before "
+        "this package pins it. Run it on each platform you review on. It installs the "
+        "release through mise and spends model tokens on the first Antigravity rung of the "
+        "model ladder. Exits 1 when a check fails."
     ),
 )
 @click.option(
@@ -5004,13 +5453,16 @@ def required_evaluate(
     "agy_version",
     default=antigravity.TESTED_AGY_VERSION,
     show_default=True,
-    help="Target agy version to qualify via mise.",
+    help="agy release to check.",
 )
 @click.option(
     "--antigravity-bin",
     default="agy",
     show_default=True,
-    help="Absolute path to agy; default resolves agy@--version via mise.",
+    help=(
+        "Antigravity CLI. The default resolves the --version release through mise; another "
+        "name is looked up on PATH."
+    ),
 )
 def antigravity_qualify_command(*, agy_version: str, antigravity_bin: str) -> None:
     rung = next((rung for rung in _load_ladder().preferred if rung.driver == "antigravity"), None)
