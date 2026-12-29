@@ -24,7 +24,7 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import IO, TYPE_CHECKING, Any, NoReturn, cast
 
-import click
+import rich_click as click
 from pydantic import ValidationError
 
 if TYPE_CHECKING:
@@ -104,14 +104,19 @@ EXIT_MEANINGS: dict[int, str] = {
 
 
 def _exit_code_epilog() -> str:
-    lines = "\n".join(f"  {code:<4}{meaning}" for code, meaning in sorted(EXIT_MEANINGS.items()))
-    # Constraint: Click rewraps an epilog into a paragraph unless it starts with \b.
-    return (
-        f"\b\nExit codes:\n{lines}\n\n"
+    rows = [f"{code:<4}{meaning}" for code, meaning in sorted(EXIT_MEANINGS.items())]
+    # Constraint: rich-click prints each epilog paragraph as one line, and an empty one as a
+    # blank line.
+    paragraphs = [
+        "Exit codes:",
+        *rows,
+        "",
         "Reviewers run on the rungs of the model ladder, each written driver:model[:effort]. "
-        "The design doc says where to set the ladder and how a run picks a rung.\n\n"
-        "Design: docs/architecture/code-review.rst"
-    )
+        "The design doc says where to set the ladder and how a run picks a rung.",
+        "",
+        "Design: docs/architecture/code-review.rst",
+    ]
+    return "\n\n".join(paragraphs)
 
 
 class _NamedExit(click.ClickException):
@@ -138,7 +143,7 @@ def _exit(code: int, *, detail: str | None = None) -> NoReturn:
     raise _NamedExit(code, detail)
 
 
-class _NamedExitGroup(click.Group):
+class _NamedExitGroup(click.RichGroup):
     def main(
         self,
         args: Sequence[str] | None = None,
@@ -164,7 +169,7 @@ class _NamedExitGroup(click.Group):
             if not isinstance(exc, _NamedExit):
                 _echo_exit_meaning(exc.exit_code)
             sys.exit(exc.exit_code)
-        except click.exceptions.Abort:
+        except click.Abort:
             # Constraint: non-standalone Click re-raises Abort instead of exiting 1.
             click.echo("Aborted!", err=True)
             _echo_exit_meaning(EXIT_INTERRUPTED)
@@ -175,6 +180,13 @@ class _NamedExitGroup(click.Group):
         sys.exit(0)
 
 
+@click.rich_config(
+    help_config=click.RichHelpConfiguration(
+        text_paragraph_linebreaks="\n\n",
+        padding_helptext=(0, 1, 0, 1),
+        padding_helptext_first_line=(0, 0, 1, 0),
+    )
+)
 @click.group(
     cls=_NamedExitGroup,
     context_settings={"help_option_names": ["-h", "--help"]},
