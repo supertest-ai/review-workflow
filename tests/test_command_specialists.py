@@ -9,7 +9,6 @@ import pytest
 from click.testing import CliRunner
 from conftest import (
     NO_ISSUES,
-    TriageVerdict,
     claude_print_output,
     finding,
     follow_up_context,
@@ -18,7 +17,6 @@ from conftest import (
     review_context,
     review_decision,
     specialist_answer,
-    triage_answer,
     write_manifest,
 )
 from pytest_git_guard import GitSandbox, GitSandboxFactory
@@ -131,28 +129,6 @@ command = ["python3", "tools/gate.py"]
         "system-map"
         not in json.loads((first_packet / "review-decision.json").read_text())["specialists"]
     )
-
-    triage_file = first_packet / "triage-result.json"
-    decision = local_packet.ReviewDecisionRecord.model_validate_json(
-        (first_packet / "review-decision.json").read_text()
-    )
-    triage_file.write_text(
-        triage_answer(
-            {
-                name: TriageVerdict(engage=(name == "tests"), reason="checked")
-                for name in decision.specialists
-                if name != "clarity"
-            }
-        )
-    )
-    triaged = CliRunner().invoke(
-        cli.main,
-        ["triage", "apply", "--packet-dir", str(first_packet), "--result", str(triage_file)],
-    )
-    assert triaged.exit_code == 0, triaged.output
-    assert json.loads((first_packet / "manifest.json").read_text())["command_specialists"] == [
-        "system-map"
-    ]
 
     for path in json.loads((first_packet / "manifest.json").read_text())["prompt_paths"]:
         stem = (first_packet / path).stem

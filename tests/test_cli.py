@@ -370,51 +370,6 @@ def test_pr_packet_converges_from_persisted_evidence_using_reviewed_policy(
         assert "fix: address review" in prompt
 
 
-@pytest.mark.usefixtures("stub_repository_rules")
-def test_packet_build_writes_shared_packet_from_prepared_artifacts(tmp_path) -> None:
-    decision = review_decision(
-        "first", reason="no prior bot review found", specialists=("security",), head_sha="abc123"
-    )
-    context = review_context(decision)
-    payload = pr_payload(title="Remote packet", body="Body", diff="diff --git a/x b/x\n+new\n")
-    context_path = tmp_path / "review-context.json"
-    decision_path = tmp_path / "review-decision.json"
-    payload_path = tmp_path / "pr-payload.json"
-    output_dir = tmp_path / "review-packet"
-    context_path.write_text(context.model_dump_json(exclude_unset=True))
-    decision_path.write_text(decision.model_dump_json(exclude_unset=True))
-    payload_path.write_text(payload.model_dump_json())
-
-    result = CliRunner().invoke(
-        cli.main,
-        [
-            "packet",
-            "build",
-            "--context",
-            str(context_path),
-            "--decision",
-            str(decision_path),
-            "--pr-payload",
-            str(payload_path),
-            "--output-dir",
-            str(output_dir),
-        ],
-    )
-
-    assert result.exit_code == 0, result.output
-    manifest = json.loads((output_dir / "manifest.json").read_text())
-    assert manifest["kind"] == "specialist"
-    [prompt_path] = manifest["prompt_paths"]
-    prompt = (output_dir / prompt_path).read_text()
-    assert "Remote packet" in prompt
-    assert payload.diff in prompt
-    assert (
-        json.loads((output_dir / "review-decision.json").read_text())["specialists"]
-        == decision.specialists
-    )
-    assert json.loads((output_dir / "pr-payload.json").read_text()) == payload.model_dump()
-
-
 def test_local_changed_files_parses_renames_and_deletions(monkeypatch) -> None:
     def fake_run_git(args: list[str]) -> str:
         if args[:3] == ["diff", "--numstat", "--find-renames"]:
@@ -612,56 +567,6 @@ def test_local_packet_clears_generated_files_between_runs(monkeypatch, tmp_path)
     assert not (output_dir / "pr-payload.json").exists()
     assert not (output_dir / "review-run.json").exists()
     assert not (output_dir / "usage.json").exists()
-
-
-def test_local_summarize_cli_writes_outputs(tmp_path) -> None:
-    packet_dir = tmp_path / "packet"
-    packet_dir.mkdir()
-    manifest = packet_manifest(
-        packet_dir,
-        kind="none",
-        mode="no_review",
-        pr_number=1648,
-        head_sha="abc123",
-        results_dir=str(packet_dir / "results"),
-    )
-    manifest.reason = "docs-only"
-    manifest.prompts_dir = str(packet_dir / "prompts")
-    write_manifest(manifest)
-    json_output = packet_dir / "local-summary.json"
-    markdown_output = packet_dir / "local-summary.md"
-
-    result = CliRunner().invoke(
-        cli.main,
-        [
-            "local",
-            "summarize",
-            "--packet-dir",
-            str(packet_dir),
-            "--json-output",
-            str(json_output),
-            "--markdown-output",
-            str(markdown_output),
-            "--format",
-            "json",
-        ],
-    )
-
-    assert result.exit_code == 0, result.output
-    assert json.loads(result.output)["verdict"] == "approve"
-    assert json.loads(json_output.read_text())["status"] == "no_review"
-    parsed_review = classify._latest_local_review_for_head(
-        [
-            {
-                "body": markdown_output.read_text(),
-                "author_association": "OWNER",
-                "created_at": "2026-01-01",
-            }
-        ],
-        "abc123",
-    )
-    assert parsed_review is not None
-    assert parsed_review.verdict == "approve"
 
 
 def test_local_validate_cli_rejects_invalid_packet(tmp_path) -> None:
@@ -2392,138 +2297,6 @@ def _rewrite_triage_packet_selection(
         path.write_text(json.dumps(payload))
 
 
-@pytest.mark.usefixtures("stub_repository_rules")
-def test_triage_prompt_cli_writes_prompt_to_packet(tmp_path: Path) -> None:
-    packet_dir = tmp_path / "packet"
-    _write_triage_packet(packet_dir)
-
-    result = CliRunner().invoke(
-        cli.main,
-        ["triage", "prompt", "--packet-dir", str(packet_dir)],
-    )
-    assert result.exit_code == 0, result.output
-    prompt_path = packet_dir / "triage-prompt.md"
-    assert prompt_path.exists()
-    body = prompt_path.read_text()
-    for specialist in TRIAGE_SPECIALISTS:
-        assert specialist in body
-    assert "Adjust user lookup" in body
-    assert "+new" in body
-    assert str(prompt_path) in result.output
-
-
-def test_triage_apply_cli_filters_specialists_and_writes_audit(tmp_path: Path) -> None:
-    packet_dir = tmp_path / "packet"
-    _write_triage_packet(packet_dir)
-    result_path = packet_dir / "triage-result.json"
-    engaged = ("behavior", "tests")
-    result_path.write_text(
-        triage_answer(
-            {
-                specialist: TriageVerdict(
-                    engage=specialist in engaged,
-                    reason="logic change in users.py"
-                    if specialist in engaged
-                    else "nothing in this lens",
-                )
-                for specialist in TRIAGE_SPECIALISTS
-            }
-        )
-    )
-
-    result = CliRunner().invoke(
-        cli.main,
-        [
-            "triage",
-            "apply",
-            "--packet-dir",
-            str(packet_dir),
-            "--result",
-            str(result_path),
-        ],
-    )
-    assert result.exit_code == 0, result.output
-
-    audit = json.loads((packet_dir / "review-triage.json").read_text())
-    assert audit["engaged"] == list(engaged)
-    assert sorted(audit["skipped"]) == sorted(
-        specialist for specialist in TRIAGE_SPECIALISTS if specialist not in engaged
-    )
-    assert audit["reasons"]["behavior"] == "logic change in users.py"
-
-    decision = json.loads((packet_dir / "review-decision.json").read_text())
-    assert decision["specialists"]
-    assert decision["triage"]["engaged"] == ["behavior", "tests"]
-
-    manifest = json.loads((packet_dir / "manifest.json").read_text())
-    engaged_prompts = [Path(p).stem for p in manifest["prompt_paths"]]
-    assert engaged_prompts == ["behavior", "tests"]
-
-
-def test_triage_apply_cli_rejects_unparseable_result(tmp_path: Path) -> None:
-    packet_dir = tmp_path / "packet"
-    _write_triage_packet(packet_dir)
-    result_path = packet_dir / "triage-result.json"
-    result_path.write_text("the model returned no JSON at all")
-    decision_before = (packet_dir / "review-decision.json").read_bytes()
-    manifest_before = (packet_dir / "manifest.json").read_bytes()
-
-    result = CliRunner().invoke(
-        cli.main,
-        [
-            "triage",
-            "apply",
-            "--packet-dir",
-            str(packet_dir),
-            "--result",
-            str(result_path),
-        ],
-    )
-    assert result.exit_code != 0
-    assert not (packet_dir / "review-triage.json").exists()
-    assert (packet_dir / "review-decision.json").read_bytes() == decision_before
-    assert (packet_dir / "manifest.json").read_bytes() == manifest_before
-
-
-def test_triage_apply_cli_is_noop_for_non_specialist_packet(tmp_path: Path) -> None:
-    packet_dir = tmp_path / "packet"
-    packet_dir.mkdir()
-    manifest = packet_manifest(
-        packet_dir,
-        kind="follow_up",
-        mode="follow_up",
-        review_intent="implementation-convergence",
-        pr_number=1545,
-        head_sha="abc123",
-        results_dir=str(packet_dir / "results"),
-    )
-    manifest.reason = "small fix"
-    manifest.review_tree_sha = "tree000"
-    manifest.prompts_dir = str(packet_dir / "prompts")
-    write_manifest(manifest)
-    (packet_dir / "review-decision.json").write_text(
-        review_decision("follow_up", reason="small fix", head_sha="abc123").model_dump_json(
-            exclude_unset=True
-        )
-    )
-    result_path = packet_dir / "triage-result.json"
-    result_path.write_text(triage_answer({"security": TriageVerdict(engage=True, reason="x")}))
-
-    result = CliRunner().invoke(
-        cli.main,
-        [
-            "triage",
-            "apply",
-            "--packet-dir",
-            str(packet_dir),
-            "--result",
-            str(result_path),
-        ],
-    )
-    assert result.exit_code == 0, result.output
-    assert not (packet_dir / "review-triage.json").exists()
-
-
 @pytest.fixture
 def triage_packet(reviewer_seed, tmp_path, monkeypatch):
     factory, seed, _ = reviewer_seed
@@ -2733,63 +2506,6 @@ def test_local_review_dispatches_selected_specialists_and_records_provenance(
         audit = json.loads((packet_dir / "review-triage.json").read_text())
         assert audit["model_invoked"] is False
         assert audit["candidates"] == []
-
-
-def test_triage_apply_falls_back_when_no_candidate_is_engaged_even_with_carried_owners(
-    tmp_path: Path,
-) -> None:
-    packet_dir = tmp_path / "packet"
-    _write_triage_packet(packet_dir)
-    _rewrite_triage_packet_selection(
-        packet_dir,
-        mode="escalated",
-        review_intent="implementation-convergence",
-        specialists=("security", "behavior", "runtime"),
-    )
-    decision_path = packet_dir / "review-decision.json"
-    decision = local_packet.ReviewDecisionRecord.model_validate_json(decision_path.read_text())
-    decision.prior_review_context = local_packet.PriorReviewContext(
-        run_id="prior-run",
-        head_sha="old123",
-        review_tree_sha=None,
-        verdict="changes-requested",
-        completed_at="2026-12-16T00:00:00Z",
-        findings=[
-            local_packet.PriorFinding(
-                id="runtime:a.py:1:1",
-                specialist="runtime",
-                priority="P2",
-                file="a.py",
-                line=1,
-                title="Crash",
-                issue="Fails on empty input.",
-                blocking=True,
-                disposition="open",
-            )
-        ],
-    )
-    decision_path.write_text(decision.model_dump_json(exclude_unset=True))
-    manifest_before = (packet_dir / "manifest.json").read_bytes()
-    result_path = packet_dir / "triage-result.json"
-    result_path.write_text(
-        triage_answer(
-            {
-                "security": TriageVerdict(engage=False, reason="No auth changes."),
-                "behavior": TriageVerdict(engage=False, reason="No logic changes."),
-            }
-        )
-    )
-
-    result = CliRunner().invoke(
-        cli.main,
-        ["triage", "apply", "--packet-dir", str(packet_dir), "--result", str(result_path)],
-    )
-
-    assert result.exit_code == 0, result.output
-    assert (packet_dir / "manifest.json").read_bytes() == manifest_before
-    audit = json.loads((packet_dir / "review-triage.json").read_text())
-    assert audit["candidates"] == ["security", "behavior"]
-    assert audit["engaged"] == []
 
 
 def test_run_codex_reviewers_discards_logs_from_a_previous_run(monkeypatch, tmp_path) -> None:
@@ -3974,9 +3690,7 @@ def test_specialists_are_judged_by_the_base_commits_rules_not_the_reviewed_heads
         assert "Tests may pin any literal." not in rendered
 
 
-def test_clarity_batches_changed_files_by_budget_whatever_triage_says(
-    tmp_path: Path, monkeypatch: MonkeyPatch
-) -> None:
+def test_clarity_batches_changed_files_by_budget(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
     repo, _ = _base_with_rules(tmp_path, monkeypatch)
     repo.write("money.py", "def total(items):\n    return sum(items)\n")
     repo.write("logic.py", "def double(x):\n    return x + x\n")
@@ -4031,27 +3745,6 @@ def test_clarity_batches_changed_files_by_budget_whatever_triage_says(
         path
         for path in data_only_manifest.prompt_paths
         if specialist_of(Path(path).stem) == "clarity"
-    ]
-
-    result_path = packet_dir / "triage-result.json"
-    result_path.write_text(
-        triage_answer(
-            {
-                "tests": TriageVerdict(engage=True, reason="logic changed"),
-                "security": TriageVerdict(engage=False, reason="nothing in this lens"),
-            }
-        )
-    )
-    result = CliRunner().invoke(
-        cli.main, ["triage", "apply", "--packet-dir", str(packet_dir), "--result", str(result_path)]
-    )
-
-    assert result.exit_code == 0, result.output
-    applied = json.loads((packet_dir / "manifest.json").read_text())
-    assert sorted(Path(path).stem for path in applied["prompt_paths"]) == [
-        "clarity--1",
-        "clarity--2",
-        "tests",
     ]
 
 

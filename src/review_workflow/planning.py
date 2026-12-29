@@ -27,7 +27,7 @@ NoBaselineReporter = Callable[[str], None]
 
 @dataclass(frozen=True)
 class RebasedReview:
-    base_sha: str
+    branch_base_sha: str
     files: tuple[ReviewChangedFile, ...]
     diff: str
     unchanged: frozenset[str]
@@ -60,10 +60,10 @@ def plan_local_review_from_artifact(
     if artifact is None:
         return _no_baseline(on_no_baseline, "no_prior_review")
     head_sha = reviewed_oid
-    base_sha = artifact.reviewed_oid
-    if not base_sha:
+    prior_review_sha = artifact.reviewed_oid
+    if not prior_review_sha:
         return _no_baseline(on_no_baseline, "prior_names_no_head")
-    if base_sha == head_sha:
+    if prior_review_sha == head_sha:
         return _no_baseline(on_no_baseline, "prior_reviewed_this_head")
     if not artifact.baseline_candidate:
         return _no_baseline(on_no_baseline, "prior_reached_no_verdict")
@@ -72,27 +72,27 @@ def plan_local_review_from_artifact(
     rebased_diff = None
     resolved = None
     if anchor_resolver is not None:
-        resolved = anchor_resolver(base_sha)
+        resolved = anchor_resolver(prior_review_sha)
         if resolved is None:
             return _no_baseline(on_no_baseline, "anchor_orphaned")
 
     if isinstance(resolved, RebasedReview):
         if not artifact.approved:
             return _no_baseline(on_no_baseline, "anchor_orphaned")
-        base_sha = resolved.base_sha
+        diff_base_sha = resolved.branch_base_sha
         files, commits = resolved.files, ()
         rebased_diff = resolved.diff
         anchor_in_history = False
     else:
         if resolved is not None:
-            base_sha = resolved.sha
+            prior_review_sha = resolved.sha
             anchor_in_history = resolved.in_history
-            if base_sha == head_sha:
+            if prior_review_sha == head_sha:
                 return _no_baseline(on_no_baseline, "anchor_is_head_unproven")
-        files, commits = diff_loader(base_sha, head_sha)
+        diff_base_sha = prior_review_sha
+        files, commits = diff_loader(diff_base_sha, head_sha)
 
     routing = routing_loader()
-    classified_base_sha = artifact.reviewed_oid if isinstance(resolved, RebasedReview) else base_sha
     if artifact.failed:
         latest_bot_activity = artifact.completed_at or latest_bot_activity or ""
     decision = ReviewDecisionRecord.from_decision(
@@ -101,7 +101,7 @@ def plan_local_review_from_artifact(
             prior_bot_pr_comments=prior_bot_pr_comments,
             latest_bot_verdict=_review_verdict(artifact.verdict),
             latest_bot_activity=latest_bot_activity,
-            base_sha=classified_base_sha,
+            base_sha=prior_review_sha,
             head_sha=head_sha,
             files=files,
             commits_since_review=commits,
@@ -110,7 +110,7 @@ def plan_local_review_from_artifact(
             anchor_in_history=anchor_in_history,
         )
     )
-    decision.base_sha = base_sha
+    decision.base_sha = diff_base_sha
     prior_context = _prior_review_context(artifact)
     _add_round_history(prior_context, artifact, rounds)
     decision.prior_review_context = prior_context
@@ -132,14 +132,14 @@ def plan_local_review_from_artifact(
             decision.mode = "escalated"
             decision.review_intent = "implementation-convergence"
             decision.reason = (
-                f"local review loop continuing from failed local review at {classified_base_sha[:12]}; "
+                f"local review loop continuing from failed local review at {prior_review_sha[:12]}; "
                 f"running targeted specialists: {', '.join(selected)}"
             )
             decision.specialists = list(selected)
 
     return LocalReviewPlan(
         decision=decision,
-        review_base_sha=base_sha,
+        review_base_sha=diff_base_sha,
         rebased_diff=rebased_diff,
     )
 

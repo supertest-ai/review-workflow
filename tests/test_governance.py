@@ -72,7 +72,7 @@ def _specialists(repo: Path) -> tuple[str, ...]:
     routing = governance.light_routing(
         _ROUTING, branch_base=_git(repo, "rev-parse", "main"), reviewed="HEAD"
     )
-    return routing.full_specialists
+    return routing.tier_specialists
 
 
 def test_branch_only_inside_light_projects_gets_security_and_compliance(repo: Path) -> None:
@@ -82,7 +82,7 @@ def test_branch_only_inside_light_projects_gets_security_and_compliance(repo: Pa
     )
     paths = ("apps/site/try/index.html",)
     light = set(_ROUTING.full_specialists) & set(_ROUTING.light_specialists)
-    assert set(routing.full_specialists) == light
+    assert set(routing.tier_specialists) == light
     convergence = classify.classify_local_convergence(
         prior_bot_inline_comments=0,
         prior_bot_pr_comments=0,

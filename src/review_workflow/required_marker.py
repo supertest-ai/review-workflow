@@ -8,7 +8,7 @@ CANDIDATE_RE = re.compile(
     r"^[ \t]*<!-- review-workflow-cache-required:v1(?:[ \t]|-->)",
     re.MULTILINE,
 )
-RE = re.compile(
+DECLARATION_RE = re.compile(
     r"^[ \t]*<!-- review-workflow-cache-required:v1 "
     r"head=([a-f0-9]{40}) tree=([a-f0-9]{40}) base=([a-f0-9]{40}) task=([a-f0-9]{8}) "
     r"packet=([a-f0-9]{64}) -->[ \t]*$",
@@ -19,7 +19,7 @@ _FIELDS = ("head", "tree", "base", "task", "packet")
 
 def render(*, head: str, tree: str, base: str, task: str, packet: str) -> str:
     marker = f"{PREFIX}head={head} tree={tree} base={base} task={task} packet={packet} -->"
-    if RE.fullmatch(marker) is None:
+    if DECLARATION_RE.fullmatch(marker) is None:
         raise ValueError(f"refusing to render an inexact required-cache declaration: {marker}")
     return marker
 
@@ -28,7 +28,7 @@ def parse(body: str) -> dict[str, str] | None:
     candidates = CANDIDATE_RE.findall(body)
     if not candidates:
         return None
-    matches = RE.findall(body)
+    matches = DECLARATION_RE.findall(body)
     if len(candidates) != 1 or len(matches) != 1:
         raise ValueError("expected one well-formed required-cache declaration")
     return dict(zip(_FIELDS, matches[0], strict=True))

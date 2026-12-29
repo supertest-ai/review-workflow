@@ -644,9 +644,9 @@ class Dispositions(BaseModel):
     dispositions: list[DismissedFinding]
 
 
-def load_dispositions(reviewed_oid_dir: Path) -> list[DismissedFinding]:
+def load_dispositions(reviewed_dir: Path) -> list[DismissedFinding]:
     try:
-        text = (reviewed_oid_dir / DISPOSITIONS_NAME).read_text()
+        text = (reviewed_dir / DISPOSITIONS_NAME).read_text()
     except FileNotFoundError:
         return []
     return Dispositions.model_validate_json(text).dispositions
@@ -659,15 +659,15 @@ def record_disposition(
     reason: str,
     finding: NormalizedFinding,
 ) -> list[DismissedFinding]:
-    reviewed_oid_dir = reviewed_oid_dir_for(ledger_artifact_path)
-    if not reviewed_oid_dir.is_dir():
-        raise FileNotFoundError(reviewed_oid_dir)
-    dispositions = [item for item in load_dispositions(reviewed_oid_dir) if item.id != finding_id]
+    reviewed_dir = reviewed_oid_dir_for(ledger_artifact_path)
+    if not reviewed_dir.is_dir():
+        raise FileNotFoundError(reviewed_dir)
+    dispositions = [item for item in load_dispositions(reviewed_dir) if item.id != finding_id]
     dispositions.append(
         DismissedFinding(id=finding_id, rationale=reason, recorded_at=_now_utc(), finding=finding)
     )
     payload = Dispositions(dispositions=dispositions).model_dump_json(indent=2, exclude_unset=True)
-    _write_atomically(reviewed_oid_dir / DISPOSITIONS_NAME, payload)
+    _write_atomically(reviewed_dir / DISPOSITIONS_NAME, payload)
     return dispositions
 
 

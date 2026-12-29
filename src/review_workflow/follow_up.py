@@ -1,11 +1,8 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import subprocess
-import sys
-import textwrap
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal
@@ -16,13 +13,11 @@ from review_workflow import prompt as prompt_module
 from review_workflow.classify import is_test_file
 from review_workflow.contract import finding_comment_blocking, run_gh
 from review_workflow.git_environment import clean_git_env
-from review_workflow.renderers.github_pr import load_pr_risk_profile, risk_profile_bullets
 
 if TYPE_CHECKING:
     from review_workflow.local_packet import ReviewContext
 
 BOT_LOGINS = {"chatgpt-codex-connector", "github-actions", "github-actions[bot]"}
-SUMMARY_PREFIX = "<!-- claude-review-summary -->"
 MAX_DIFF_CHARS = 60_000
 MAX_REVIEW_DELTA_CHARS = 40_000
 MAX_REVIEW_TEST_DELTA_CHARS = 20_000
@@ -728,157 +723,6 @@ def _build_prompt_from_payload(
     )
 
 
-def _resolve_thread(thread_id: str) -> None:
-    query = """
-    mutation($threadId: ID!) {
-      resolveReviewThread(input: {threadId: $threadId}) {
-        thread { id isResolved }
-      }
-    }
-    """
-    data = json.loads(
-        run_gh(["api", "graphql", "-f", f"query={query}", "-f", f"threadId={thread_id}"])
-    )
-    try:
-        resolved = data["data"]["resolveReviewThread"]["thread"]["isResolved"]
-    except (KeyError, TypeError) as exc:
-        raise RuntimeError(
-            f"GitHub GraphQL response did not confirm resolution for `{thread_id}`."
-        ) from exc
-    if resolved is not True:
-        raise RuntimeError(f"GitHub did not resolve review thread `{thread_id}`.")
-
-
-def _post_summary(repository: str, pr_number: str, body: str) -> None:
-    run_gh(["pr", "comment", pr_number, "--repo", repository, "--body", body])
-
-
-def _summary_body(
-    *,
-    pr_number: str,
-    context: ReviewContext,
-    result: FollowUpAnswer,
-    resolved: list[ThreadItem],
-    unresolved: list[DecidedThread],
-    needs_full_review: list[DecidedThread],
-    failed_resolutions: list[str],
-) -> str:
-    verdict = _verdict(result, unresolved, needs_full_review, failed_resolutions)
-    state = "all threads resolved" if verdict == "approve" else "threads need attention"
-    lines = [
-        SUMMARY_PREFIX,
-        f"<!-- claude-review-verdict: {verdict} -->",
-        "",
-        f"## Follow-up review - {state}, {verdict}",
-    ]
-    profile_lines = risk_profile_bullets(context.risk_profile)
-    if profile_lines:
-        lines.extend(["", "### Risk profile", "", *profile_lines])
-    assessment_lines = _assessment_lines(result.overall_assessment)
-    if assessment_lines:
-        lines.extend(["", "### Assessment", "", *assessment_lines])
-    lines.extend(["", "### Thread status", ""])
-    lines.extend(
-        _thread_status_table(
-            resolved=resolved,
-            unresolved=unresolved,
-            needs_full_review=needs_full_review,
-        )
-    )
-    if failed_resolutions:
-        lines.extend(["", "### Follow-up Posting Issues", ""])
-        for failure in failed_resolutions:
-            lines.append(f"- {failure}")
-    lines.extend(
-        [
-            "",
-            "<sub>Follow-up used compact prior-thread context, latest PR diff, "
-            "and bounded current-HEAD evidence for each open thread.</sub>",
-        ]
-    )
-    return "\n".join(lines)
-
-
-def _thread_status_table(
-    *,
-    resolved: list[ThreadItem],
-    unresolved: list[DecidedThread],
-    needs_full_review: list[DecidedThread],
-) -> list[str]:
-    rows = ["| Finding | Status |", "| --- | --- |"]
-    if not resolved and not unresolved and not needs_full_review:
-        rows.append("| None | :white_check_mark: No prior bot threads were open. |")
-        return rows
-    for item in resolved:
-        rows.append(f"| {_table_cell(_finding_label(item))} | :white_check_mark: Resolved |")
-    for item in unresolved:
-        rows.append(
-            f"| {_table_cell(_finding_label(item))} | :x: Open - {_table_cell(item.reason)} |"
-        )
-    for item in needs_full_review:
-        rows.append(
-            f"| {_table_cell(_finding_label(item))} | :warning: Needs full review - {_table_cell(item.reason)} |"
-        )
-    return rows
-
-
-def _finding_label(item: ThreadItem) -> str:
-    title = _finding_title(item.first_comment_body)
-    location = _format_location(item)
-    url = item.first_comment_url
-    if url:
-        title = f"[{title}]({url})"
-    return f"{title}<br><sub>{location}</sub>"
-
-
-def _finding_title(body: str) -> str:
-    for line in body.splitlines():
-        cleaned = _strip_markdown(line)
-        if cleaned:
-            return cleaned
-    return "Prior review thread"
-
-
-def _strip_markdown(value: str) -> str:
-    cleaned = re.sub(r"<!--.*?-->", "", value)
-    cleaned = re.sub(r"!\[[^\]]*\]\([^)]+\)", "", cleaned)
-    cleaned = re.sub(r"</?sub>", "", cleaned)
-    cleaned = re.sub(r"[*_`]+", "", cleaned)
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    return cleaned or ""
-
-
-def _format_location(item: ThreadItem) -> str:
-    path = item.path or "unknown"
-    line = item.line
-    return f"`{path}:{line}`" if line else f"`{path}`"
-
-
-def _table_cell(value: str) -> str:
-    return value.replace("|", "\\|").replace("\n", "<br>")
-
-
-def _assessment_lines(value: object) -> list[str]:
-    text = str(value or "").strip()
-    if not text:
-        return []
-    sentences = re.split(r"(?<=[.!?])\s+(?=[A-Z0-9`_])", text)
-    if len(sentences) > 1:
-        return [f"- {sentence.strip()}" for sentence in sentences if sentence.strip()]
-    return textwrap.wrap(text, width=100) or [text]
-
-
-def _verdict(
-    result: FollowUpAnswer,
-    unresolved: list[DecidedThread],
-    needs_full_review: list[DecidedThread],
-    failed_resolutions: list[str],
-) -> str:
-    if unresolved or needs_full_review or failed_resolutions:
-        return "changes-requested"
-    return result.verdict
-
-
 def validate_follow_up_result_decisions(
     follow_up_context: FollowUpContext,
     result: FollowUpAnswer,
@@ -947,58 +791,3 @@ def _decided(items_by_id: dict[str, ThreadItem], reasons: dict[str, str]) -> lis
             item = items_by_id[item_id]
             decided.append(DecidedThread(**item.model_dump(exclude_unset=True), reason=reason))
     return decided
-
-
-def post_follow_up(context: ReviewContext, follow_up_context_path: Path, result_path: Path) -> None:
-    repository = env("REPOSITORY")
-    pr_number = env("PR_NUMBER")
-    follow_up_context = FollowUpContext.model_validate_json(follow_up_context_path.read_text())
-    result = FollowUpAnswer.model_validate_json(result_path.read_text())
-    # Constraint: the CI workflow writes the review context without a risk profile, so the profile comes from the PR body.
-    if not context.risk_profile:
-        profile = load_pr_risk_profile(repository, pr_number)
-        if profile:
-            context = context.model_copy(update={"risk_profile": profile})
-    decision_validation = validate_follow_up_result_decisions(follow_up_context, result)
-    validation_errors = decision_validation.validation_errors
-    thread_ids = decision_validation.thread_ids
-
-    resolved_items = []
-    failed_resolutions = list(validation_errors)
-    if not validation_errors:
-        for item in decision_validation.resolved_items:
-            item_id = item.item_id
-            thread_id = thread_ids.get(item_id)
-            if thread_id is None:
-                failed_resolutions.append(f"Missing thread ID for resolved item `{item_id}`.")
-                continue
-            try:
-                _resolve_thread(thread_id)
-                resolved_items.append(item)
-            except subprocess.CalledProcessError as exc:
-                failed_resolutions.append(
-                    f"{item.first_comment_url}: {(exc.stderr or exc.stdout).strip()}"
-                )
-            except RuntimeError as exc:
-                failed_resolutions.append(f"{item.first_comment_url}: {exc}")
-    unresolved_items = decision_validation.unresolved_items
-    full_review_items = decision_validation.needs_full_review_items
-    body = _summary_body(
-        pr_number=pr_number,
-        context=context,
-        result=result,
-        resolved=resolved_items,
-        unresolved=unresolved_items,
-        needs_full_review=full_review_items,
-        failed_resolutions=failed_resolutions,
-    )
-    _post_summary(repository, pr_number, body)
-    print(body)
-
-
-def env(name: str) -> str:
-    value = os.environ.get(name)
-    if not value:
-        print(f"Missing required environment variable: {name}")
-        sys.exit(1)
-    return value

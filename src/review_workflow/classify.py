@@ -217,7 +217,7 @@ def classify_review(
     ignored_label_event: bool = False,
     routing: LocalConvergenceRouting | None = None,
 ) -> ReviewDecision:
-    full_specialists = _full_specialists_for_files(files, routing)
+    tier_specialists = _tier_specialists_for_files(files, routing)
     if ignored_label_event:
         return _decision(
             "ignored_event",
@@ -247,7 +247,7 @@ def classify_review(
             files,
             commits_since_review,
             compare_capped,
-            specialists=full_specialists,
+            specialists=tier_specialists,
         )
 
     if base_sha is None:
@@ -263,7 +263,7 @@ def classify_review(
             files,
             commits_since_review,
             compare_capped,
-            specialists=full_specialists,
+            specialists=tier_specialists,
         )
 
     if compare_capped:
@@ -279,7 +279,7 @@ def classify_review(
             files,
             commits_since_review,
             compare_capped,
-            specialists=full_specialists,
+            specialists=tier_specialists,
         )
 
     changed_lines = sum(file.additions + file.deletions for file in files)
@@ -297,7 +297,7 @@ def classify_review(
             files,
             commits_since_review,
             compare_capped,
-            specialists=full_specialists,
+            specialists=tier_specialists,
         )
 
     additions = sum(file.additions for file in files)
@@ -333,7 +333,7 @@ def classify_review(
             files,
             commits_since_review,
             compare_capped,
-            specialists=full_specialists,
+            specialists=tier_specialists,
         )
 
     if additions == 0:
@@ -349,7 +349,7 @@ def classify_review(
             files,
             commits_since_review,
             compare_capped,
-            specialists=full_specialists,
+            specialists=tier_specialists,
         )
 
     if new_code_files:
@@ -366,7 +366,7 @@ def classify_review(
             files,
             commits_since_review,
             compare_capped,
-            specialists=full_specialists,
+            specialists=tier_specialists,
         )
 
     if files and all(is_test_file(file.filename) for file in files):
@@ -397,7 +397,7 @@ def classify_review(
             files,
             commits_since_review,
             compare_capped,
-            specialists=full_specialists,
+            specialists=tier_specialists,
         )
 
     messages = [commit.message for commit in commits_since_review]
@@ -414,7 +414,7 @@ def classify_review(
             files,
             commits_since_review,
             compare_capped,
-            specialists=full_specialists,
+            specialists=tier_specialists,
         )
 
     if latest_bot_verdict == "approve" and len(files) <= 3 and production_additions <= 20:
@@ -460,7 +460,7 @@ def classify_review(
         files,
         commits_since_review,
         compare_capped,
-        specialists=full_specialists,
+        specialists=tier_specialists,
     )
 
 
@@ -481,7 +481,7 @@ def classify_local_convergence(
     from review_workflow.routing import LocalConvergenceRouting
 
     routing = routing or LocalConvergenceRouting()
-    full_specialists = _full_specialists_for_files(files, routing)
+    tier_specialists = _tier_specialists_for_files(files, routing)
     paths = tuple(file.filename for file in files)
     matched_rules = routing.matching_rules(paths)
     messages = [commit.message for commit in commits_since_review]
@@ -514,7 +514,7 @@ def classify_local_convergence(
             files,
             commits_since_review,
             compare_capped,
-            specialists=full_specialists,
+            specialists=tier_specialists,
             escalation_trigger="compare_capped",
         )
 
@@ -555,7 +555,7 @@ def classify_local_convergence(
             files,
             commits_since_review,
             compare_capped,
-            specialists=full_specialists,
+            specialists=tier_specialists,
             escalation_trigger=trigger,
         )
 
@@ -690,18 +690,18 @@ def _decision(
     )
 
 
-def _full_specialists_for_files(
+def _tier_specialists_for_files(
     files: tuple[ReviewChangedFile, ...],
     routing: LocalConvergenceRouting | None,
 ) -> tuple[str, ...]:
     from review_workflow.routing import DEFAULT_FULL_SPECIALISTS
 
-    if routing is None or not files or "design" not in routing.full_specialists:
-        return DEFAULT_FULL_SPECIALISTS if routing is None else routing.full_specialists
+    if routing is None or not files or "design" not in routing.tier_specialists:
+        return DEFAULT_FULL_SPECIALISTS if routing is None else routing.tier_specialists
     matched_rules = routing.matching_rules(tuple(file.filename for file in files))
     if any("design" in rule.specialists for rule in matched_rules):
-        return routing.full_specialists
-    return tuple(specialist for specialist in routing.full_specialists if specialist != "design")
+        return routing.tier_specialists
+    return tuple(specialist for specialist in routing.tier_specialists if specialist != "design")
 
 
 def _review_intent(mode: ReviewMode) -> ReviewIntent:
@@ -1470,7 +1470,7 @@ def verify_declared_pr_native_authority(
     candidates = list(required_marker.CANDIDATE_RE.finditer(body))
     if not candidates:
         return AuthorityVerification("absent", "required packet declaration is absent")
-    declarations = list(required_marker.RE.finditer(body))
+    declarations = list(required_marker.DECLARATION_RE.finditer(body))
     if len(declarations) != 1 or len(candidates) != 1:
         return AuthorityVerification("invalid", "required packet declaration is malformed")
     # Constraint: scripts/ci-review-cache-recovery.sh compares the declared tree with the head's own tree, so this check leaves it out.

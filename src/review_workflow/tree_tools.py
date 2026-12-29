@@ -130,10 +130,10 @@ def call_tool(
 
 def run_tool(root: Path, name: str, arguments: Mapping[str, object]) -> Iterator[str]:
     root = root.resolve()
-    target = _confined(root, _text(arguments, "path", default="."))
+    target = _confined(root, _string_argument(arguments, "path", default="."))
     if name == "search":
         try:
-            pattern = re.compile(_text(arguments, "pattern"))
+            pattern = re.compile(_string_argument(arguments, "pattern"))
         except re.error as exc:
             raise TreeToolError(f"Invalid regular expression: {exc}") from exc
         for path in _files(root, target, arguments.get("glob")):
@@ -147,7 +147,7 @@ def run_tool(root: Path, name: str, arguments: Mapping[str, object]) -> Iterator
                 if pattern.search(line):
                     yield f"{path}:{number}:{line[:_MAX_LINE_CHARS]}"
     elif name == "find_files":
-        yield from _files(root, target, _text(arguments, "glob"))
+        yield from _files(root, target, _string_argument(arguments, "glob"))
     elif name == "list_directory":
         if not target.is_dir():
             raise TreeToolError(f"`{target.relative_to(root)}` is not a directory.")
@@ -157,7 +157,9 @@ def run_tool(root: Path, name: str, arguments: Mapping[str, object]) -> Iterator
         raise TreeToolError(f"Unknown tool `{name}`.")
 
 
-def _text(arguments: Mapping[str, object], key: str, *, default: str | None = None) -> str:
+def _string_argument(
+    arguments: Mapping[str, object], key: str, *, default: str | None = None
+) -> str:
     value = arguments.get(key, default)
     if not isinstance(value, str) or not value:
         raise TreeToolError(f"`{key}` must be a non-empty string.")

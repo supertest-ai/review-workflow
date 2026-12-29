@@ -49,7 +49,7 @@ def test_a_malformed_user_file_fails_loudly(tmp_path: Path, body: str) -> None:
 
 
 @pytest.mark.parametrize(
-    ("rungs", "driver", "unusable", "exclude", "expected", "notes"),
+    ("rungs", "driver", "unusable_reasons", "exclude", "expected", "notes"),
     [
         ((CLAUDE, ANTIGRAVITY, CODEX), None, {}, (), CLAUDE, 0),
         ((CLAUDE, ANTIGRAVITY, CODEX), None, {"claude": "out of quota"}, (), ANTIGRAVITY, 1),
@@ -81,18 +81,18 @@ def test_a_malformed_user_file_fails_loudly(tmp_path: Path, body: str) -> None:
 def test_a_run_takes_the_first_usable_rung_its_filter_allows(
     rungs: tuple[Rung, ...],
     driver: str | None,
-    unusable: dict[str, str],
+    unusable_reasons: dict[str, str],
     exclude: set[Rung] | tuple[Rung, ...],
     expected: Rung | None,
     notes: int,
 ) -> None:
     chosen, skipped = ladder.first_usable(
-        rungs, driver=driver, unusable=unusable.get, exclude=exclude
+        rungs, driver=driver, unusable_reason=unusable_reasons.get, exclude=exclude
     )
 
     assert chosen == expected
     assert len(skipped) == notes
-    for reason in unusable.values():
+    for reason in unusable_reasons.values():
         assert any(reason in note for note in skipped)
 
 

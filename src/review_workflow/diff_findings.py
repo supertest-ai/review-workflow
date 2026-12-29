@@ -38,39 +38,7 @@ def findings(diff: str, rules: Sequence[DiffRuleConfig]) -> list[extract_result.
         for rule in rules:
             if not any(fnmatch.fnmatchcase(change.path, glob) for glob in rule.paths):
                 continue
-            pattern = re.compile(rule.pattern)
-            old = [
-                (pattern.sub("", text), m[0])
-                for text in change.removed
-                for m in pattern.finditer(text)
-            ]
-            new = [
-                (line, pattern.sub("", text), m[0])
-                for line, text in change.added
-                for m in pattern.finditer(text)
-            ]
-            old_matches = Counter(match for _, match in old)
-            new_matches = Counter(match for *_, match in new)
-            introduced = (
-                Counter[str]()
-                if rule.changed_only and not (old_matches - new_matches)
-                else new_matches - old_matches
-            )
-            old_pairs = Counter(old)
-            new_pairs = Counter((rest, match) for _, rest, match in new)
-            added_pairs = new_pairs - old_pairs
-            rematched_lines = {rest for rest, _ in added_pairs} & {
-                rest for rest, _ in old_pairs - new_pairs
-            }
-            line = next(
-                (
-                    line
-                    for line, rest, match in new
-                    if match in introduced
-                    or (rest in rematched_lines and (rest, match) in added_pairs)
-                ),
-                None,
-            )
+            line = _first_flagged_line(change, rule)
             if line is None:
                 continue
             reported.append(
@@ -87,3 +55,50 @@ def findings(diff: str, rules: Sequence[DiffRuleConfig]) -> list[extract_result.
     return extract_result.findings_from_answer(
         extract_result.SpecialistAnswer(cannot_review=None, findings=reported), SPECIALIST
     )
+
+
+def _first_flagged_line(change: clarity.FileChange, rule: DiffRuleConfig) -> int | None:
+    pattern = re.compile(rule.pattern)
+    removed = [
+        (pattern.sub("", text), found[0])
+        for text in change.removed
+        for found in pattern.finditer(text)
+    ]
+    added = [
+        (line, pattern.sub("", text), found[0])
+        for line, text in change.added
+        for found in pattern.finditer(text)
+    ]
+    introduced = _introduced_matches(
+        Counter(matched for _, matched in removed),
+        Counter(matched for *_, matched in added),
+        changed_only=rule.changed_only,
+    )
+    rematched = _rematched_lines(
+        Counter(removed), Counter((unmatched, matched) for _, unmatched, matched in added)
+    )
+    return next(
+        (
+            line
+            for line, unmatched, matched in added
+            if matched in introduced or (unmatched, matched) in rematched
+        ),
+        None,
+    )
+
+
+def _introduced_matches(
+    removed: Counter[str], added: Counter[str], *, changed_only: bool
+) -> Counter[str]:
+    if changed_only and not (removed - added):
+        return Counter()
+    return added - removed
+
+
+def _rematched_lines(
+    removed: Counter[tuple[str, str]], added: Counter[tuple[str, str]]
+) -> set[tuple[str, str]]:
+    gone_lines = {unmatched for unmatched, _ in removed - added}
+    return {
+        (unmatched, matched) for unmatched, matched in added - removed if unmatched in gone_lines
+    }

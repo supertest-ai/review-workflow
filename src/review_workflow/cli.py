@@ -19,7 +19,7 @@ import tempfile
 import time as _time
 import uuid
 from contextlib import suppress
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any, NoReturn, cast
@@ -33,7 +33,6 @@ if TYPE_CHECKING:
 from review_workflow import (
     antigravity,
     antigravity_qualify,
-    breadcrumbs,
     classify,
     driver_quota,
     extract_result,
@@ -49,7 +48,6 @@ from review_workflow import (
     run_artifact,
 )
 from review_workflow import prompt as prompt_module
-from review_workflow import required as required_module
 from review_workflow import triage as triage_module
 from review_workflow.classify import (
     ReviewChangedFile,
@@ -183,228 +181,6 @@ class _NamedExitGroup(click.Group):
     ),
 )
 def main() -> None: ...
-
-
-@main.command(
-    help=(
-        "Decide what kind of review a pull request head needs and write the decision and "
-        "review context files. Prints the decision as JSON."
-    ),
-)
-@click.option("--repo", required=True, metavar="OWNER/NAME", help="Repository of the PR.")
-@click.option("--repo-owner", required=True, help="Repository owner, copied into the context.")
-@click.option("--repo-name", required=True, help="Repository name, copied into the context.")
-@click.option(
-    "--pr", "pr_number", required=True, type=int, metavar="NUMBER", help="Pull request number."
-)
-@click.option(
-    "--head", "head_sha", required=True, metavar="SHA", help="PR head commit to classify."
-)
-@click.option(
-    "--event-name",
-    default="",
-    help=(
-        "GitHub event that started the run, such as pull_request or issue_comment. "
-        "An issue_comment run needs no review unless --remote-review-requested is set."
-    ),
-)
-@click.option(
-    "--event-action",
-    default="",
-    help="GitHub event action, such as synchronize, labeled or ready_for_review.",
-)
-@click.option(
-    "--draft",
-    "is_draft",
-    is_flag=True,
-    help=(
-        "The PR is a draft. A draft pull_request run needs no review unless the action is "
-        "ready_for_review or --remote-review-requested is set."
-    ),
-)
-@click.option(
-    "--remote-review-requested",
-    is_flag=True,
-    help="Someone asked for a remote review, so a draft or comment run still gets one.",
-)
-@click.option(
-    "--decision-output",
-    type=click.Path(path_type=Path),
-    default=Path("review-decision.json"),
-    show_default=True,
-    help="Where to write the review decision.",
-)
-@click.option(
-    "--context-output",
-    type=click.Path(path_type=Path),
-    default=Path("review-context.json"),
-    show_default=True,
-    help="Where to write the review context.",
-)
-@click.option(
-    "--follow-up-plan-output",
-    type=click.Path(path_type=Path),
-    default=Path("follow-up-plan.json"),
-    show_default=True,
-    help="Where to write the follow-up plan. Written only for a follow-up review.",
-)
-@click.option(
-    "--github-output",
-    type=click.Path(path_type=Path),
-    default=None,
-    help=(
-        "File to append the decision's mode, specialists and reason to, in GitHub Actions "
-        "output format. Defaults to $GITHUB_OUTPUT when set."
-    ),
-)
-def prepare(
-    *,
-    repo: str,
-    repo_owner: str,
-    repo_name: str,
-    pr_number: int,
-    head_sha: str,
-    event_name: str,
-    event_action: str,
-    is_draft: bool,
-    remote_review_requested: bool,
-    decision_output: Path,
-    context_output: Path,
-    follow_up_plan_output: Path,
-    github_output: Path | None,
-) -> None:
-    decision = ReviewDecisionRecord.from_decision(
-        classify_review_from_github(
-            repo,
-            pr_number,
-            head_sha,
-            event_name=event_name,
-            event_action=event_action,
-            is_draft=is_draft,
-            remote_review_requested=remote_review_requested,
-        )
-    )
-    context = _context_payload(
-        repo=repo,
-        repo_owner=repo_owner,
-        repo_name=repo_name,
-        pr_number=pr_number,
-        head_sha=head_sha,
-        decision=decision,
-    )
-
-    decision_output.write_text(decision.model_dump_json(indent=2, exclude_unset=True))
-    context_output.write_text(context.model_dump_json(indent=2, exclude_unset=True))
-
-    if decision.mode == "follow_up":
-        follow_up.plan_context(context, follow_up_plan_output)
-        plan = follow_up.FollowUpPlan.model_validate_json(follow_up_plan_output.read_text())
-        if not plan.viable:
-            specialists = list(DEFAULT_FULL_SPECIALISTS)
-            reason = "bounded follow-up evidence unavailable: " + plan.reason
-            decision.mode = "escalated"
-            decision.reason = reason
-            decision.specialists = specialists
-            decision.follow_up_plan = plan
-            decision_output.write_text(decision.model_dump_json(indent=2, exclude_unset=True))
-
-            context = _context_payload(
-                repo=repo,
-                repo_owner=repo_owner,
-                repo_name=repo_name,
-                pr_number=pr_number,
-                head_sha=head_sha,
-                decision=decision,
-            )
-            context_output.write_text(context.model_dump_json(indent=2, exclude_unset=True))
-
-    _write_github_outputs(github_output, decision)
-    click.echo(decision.model_dump_json(indent=2, exclude_unset=True))
-
-
-@main.command(
-    "prefetch-pr",
-    help=(
-        "Fetch a pull request's title, body, refs and diff into a JSON payload for the "
-        "packet build and prompt specialist commands. It fetches the PR's refs from origin and "
-        "diffs them with local git, so a large diff is not cut off."
-    ),
-)
-@click.option("--repo", required=True, metavar="OWNER/NAME", help="Repository of the PR.")
-@click.option(
-    "--pr", "pr_number", required=True, type=int, metavar="NUMBER", help="Pull request number."
-)
-@click.option("--head", "head_sha", required=True, metavar="SHA", help="PR head commit to record.")
-@click.option(
-    "--output",
-    type=click.Path(path_type=Path),
-    default=Path("pr-payload.json"),
-    show_default=True,
-    help="Where to write the payload.",
-)
-def prefetch_pr(*, repo: str, pr_number: int, head_sha: str, output: Path) -> None:
-    payload = _prefetch_pr_payload(repo=repo, pr_number=pr_number, head_sha=head_sha)
-    output.write_text(payload.model_dump_json(indent=2))
-
-
-@main.group(help="Build a review packet from files that prepare and prefetch-pr wrote.")
-def packet() -> None: ...
-
-
-@packet.command(
-    "build",
-    help=(
-        "Write a review packet: the manifest, reviewer prompts and result paths. "
-        "Prints the manifest as JSON."
-    ),
-)
-@click.option(
-    "--context",
-    "context_path",
-    required=True,
-    type=click.Path(path_type=Path),
-    help="Review context file from prepare.",
-)
-@click.option(
-    "--decision",
-    "decision_path",
-    required=True,
-    type=click.Path(path_type=Path),
-    help="Review decision file from prepare.",
-)
-@click.option(
-    "--pr-payload",
-    type=click.Path(path_type=Path),
-    default=None,
-    help="PR payload file from prefetch-pr. Skipped when missing.",
-)
-@click.option(
-    "--output-dir",
-    required=True,
-    type=click.Path(path_type=Path),
-    metavar="DIR",
-    help="Directory to write the packet into.",
-)
-def packet_build(
-    *,
-    context_path: Path,
-    decision_path: Path,
-    pr_payload: Path | None,
-    output_dir: Path,
-) -> None:
-    context = local_packet.ReviewContext.model_validate_json(context_path.read_text())
-    decision = ReviewDecisionRecord.model_validate_json(decision_path.read_text())
-    payload: local_packet.PrPayload | None = None
-    if pr_payload is not None and pr_payload.exists():
-        payload = local_packet.PrPayload.model_validate_json(pr_payload.read_text())
-
-    manifest = local_packet.write_packet(
-        context=context,
-        decision=decision,
-        pr_payload=payload,
-        output_dir=output_dir,
-    )
-    click.echo(manifest.model_dump_json(indent=2, exclude_unset=True))
 
 
 @main.group(
@@ -1016,7 +792,10 @@ def _rebased_review(
         on_no_baseline("rebase_every_patch_changed")
         return None
     return planning.RebasedReview(
-        base_sha=base, files=tuple(changed), diff="".join(patches), unchanged=frozenset(unchanged)
+        branch_base_sha=base,
+        files=tuple(changed),
+        diff="".join(patches),
+        unchanged=frozenset(unchanged),
     )
 
 
@@ -1227,7 +1006,7 @@ def _choose_rung(
         return None, None
     blocks: list[driver_quota.QuotaBlock] = []
 
-    def unusable(name: str) -> str | None:
+    def unusable_reason(name: str) -> str | None:
         return _driver_unusable(
             name,
             claude_bin=claude_bin,
@@ -1239,7 +1018,7 @@ def _choose_rung(
     rung, notes = ladder.first_usable(
         models.preferred,
         driver=driver or ("codex" if harness else None),
-        unusable=unusable,
+        unusable_reason=unusable_reason,
         exclude=exclude,
     )
     for note in notes:
@@ -1460,60 +1239,6 @@ def _github_file_status(raw_status: str) -> str:
     if status_code == "R":
         return "renamed"
     return "modified"
-
-
-@local.command(
-    "summarize",
-    help=(
-        "Print the summary of a packet's reviewer results and record the run in this "
-        "clone's review ledger. Unlike finalize, it writes no validation file and exits 0 "
-        "when evidence is missing."
-    ),
-)
-@click.option(
-    "--packet-dir",
-    type=click.Path(path_type=Path),
-    required=True,
-    metavar="DIR",
-    help="Review run directory.",
-)
-@click.option(
-    "--json-output",
-    type=click.Path(path_type=Path),
-    default=None,
-    help="Also write the summary as JSON to this file.",
-)
-@click.option(
-    "--markdown-output",
-    type=click.Path(path_type=Path),
-    default=None,
-    help="Also write the summary as Markdown to this file.",
-)
-@click.option(
-    "--format",
-    "output_format",
-    type=click.Choice(["markdown", "json"]),
-    default="markdown",
-    show_default=True,
-    help="Print the summary as Markdown or as JSON.",
-)
-def local_summarize_command(
-    *,
-    packet_dir: Path,
-    json_output: Path | None,
-    markdown_output: Path | None,
-    output_format: str,
-) -> None:
-    summary = local_summary.write_summary(
-        packet_dir=packet_dir,
-        json_output=json_output,
-        markdown_output=markdown_output,
-        ledger_root=_ledger_root(),
-    )
-    if output_format == "json":
-        click.echo(summary.model_dump_json(indent=2, exclude_unset=True))
-    else:
-        click.echo(str(summary.markdown).rstrip())
 
 
 @local.command(
@@ -3044,13 +2769,6 @@ def _execute_local_follow_up(
         )
     (packet_dir / "local-summary.md").write_text(str(summary.markdown))
     click.echo(str(summary.markdown).rstrip())
-
-
-@main.group(hidden=True, help="Old name for the scripted command group.")
-def codex() -> None: ...
-
-
-codex.add_command(scripted_local_review_command, "local-review")
 
 
 def _default_local_review_dir(*, repo: str, target: object, cwd: Path, reviewed_oid: str) -> Path:
@@ -4900,197 +4618,6 @@ files. Answer with the JSON object its result contract asks for.
 """
 
 
-@main.group(
-    help=(
-        "Narrow a packet's specialist reviewers to those relevant to its diff, by hand. "
-        "local run triages on its own."
-    )
-)
-def triage() -> None: ...
-
-
-@triage.command(
-    "prompt",
-    help=(
-        "Write the prompt that asks a model which specialists the diff needs, and print its "
-        "path. Give the prompt to a model, save its answer, then run triage apply."
-    ),
-)
-@click.option(
-    "--packet-dir",
-    type=click.Path(path_type=Path),
-    required=True,
-    metavar="DIR",
-    help="Review run directory.",
-)
-@click.option(
-    "--output",
-    type=click.Path(path_type=Path),
-    default=None,
-    help="Where to write the prompt. Defaults to <packet-dir>/triage-prompt.md.",
-)
-def triage_prompt(*, packet_dir: Path, output: Path | None) -> None:
-    context = local_packet.ReviewContext.model_validate_json(
-        (packet_dir / "review-context.json").read_text()
-    )
-    decision = ReviewDecisionRecord.model_validate_json(
-        (packet_dir / "review-decision.json").read_text()
-    )
-    pr_payload_path = packet_dir / "pr-payload.json"
-    pr_payload: local_packet.PrPayload | None = None
-    if pr_payload_path.exists():
-        pr_payload = local_packet.PrPayload.model_validate_json(pr_payload_path.read_text())
-    candidates = triage_module.candidates(decision)
-    rendered = triage_module.build_triage_prompt(
-        context=context,
-        pr_payload=pr_payload,
-        candidates=candidates,
-        rules=prompt_module.repository_rules(
-            context.head_sha, pr_payload.diff if pr_payload else ""
-        ),
-    )
-    target = output or packet_dir / "triage-prompt.md"
-    target.write_text(rendered)
-    click.echo(str(target))
-
-
-@triage.command(
-    "apply",
-    help=(
-        "Drop the specialists a triage answer did not engage from the packet, and write "
-        "review-triage.json. When it engages none, the packet keeps every specialist."
-    ),
-)
-@click.option(
-    "--packet-dir",
-    type=click.Path(path_type=Path),
-    required=True,
-    metavar="DIR",
-    help="Review run directory.",
-)
-@click.option(
-    "--result",
-    "result_path",
-    type=click.Path(path_type=Path),
-    default=None,
-    help="The model's triage answer. Defaults to <packet-dir>/triage-result.json.",
-)
-def triage_apply(*, packet_dir: Path, result_path: Path | None) -> None:
-    manifest_path = packet_dir / "manifest.json"
-    manifest = local_packet.PacketManifest.model_validate_json(manifest_path.read_text())
-    if manifest.kind != "specialist":
-        click.echo(f"triage is a no-op for kind={manifest.kind!r}")
-        return
-
-    decision_path = packet_dir / "review-decision.json"
-    decision = ReviewDecisionRecord.model_validate_json(decision_path.read_text())
-    candidates = triage_module.candidates(decision)
-    if not candidates:
-        _write_no_candidates_triage_audit(packet_dir)
-        click.echo("triage skipped: no specialist candidates.")
-        return
-    response = (result_path or packet_dir / "triage-result.json").read_text()
-    parsed = triage_module.parse_triage_result(response, expected=candidates)
-
-    updated = triage_module.apply_triage(decision=decision, triage=parsed)
-    audit = updated.triage
-    if audit is None:
-        raise click.ClickException("triage application produced no audit payload")
-
-    (packet_dir / "review-triage.json").write_text(
-        audit.model_dump_json(indent=2, exclude_unset=True)
-    )
-    if not audit.engaged:
-        click.echo("triage engaged no specialists; falling back to unfiltered specialist set.")
-        return
-    decision_path.write_text(updated.model_dump_json(indent=2, exclude_unset=True))
-
-    engaged = set(updated.specialists)
-    manifest.prompt_paths = [
-        path for path in manifest.prompt_paths if specialist_of(Path(path).stem) in engaged
-    ]
-    manifest_path.write_text(manifest.model_dump_json(indent=2, exclude_unset=True))
-    click.echo(f"engaged={list(audit.engaged)} skipped={list(audit.skipped)}")
-
-
-@main.group(help="Show a packet's review as Markdown, or publish it to its pull request.")
-def render() -> None: ...
-
-
-@render.command(
-    "markdown", help="Print a packet's review summary as Markdown. Writes and posts nothing."
-)
-@click.option(
-    "--packet-dir",
-    type=click.Path(path_type=Path),
-    required=True,
-    metavar="DIR",
-    help="Review run directory.",
-)
-def render_markdown(*, packet_dir: Path) -> None:
-    click.echo(str(local_summary.summarize_packet(packet_dir).markdown).rstrip())
-
-
-@render.command(
-    "github-pr",
-    help=(
-        "Publish a packet's review to the pull request it recorded, as local post does, "
-        "but without checking that the packet covers the PR's head."
-    ),
-)
-@click.option(
-    "--packet-dir",
-    type=click.Path(path_type=Path),
-    required=True,
-    metavar="DIR",
-    help="Review run directory.",
-)
-def render_github_pr(*, packet_dir: Path) -> None:
-    try:
-        summary = local_summary.post_summary(packet_dir, ledger_root=_ledger_root())
-    except ValueError as exc:
-        raise click.ClickException(str(exc)) from exc
-    click.echo(
-        f"Rendered local review to GitHub PR for {summary.repo}#{summary.pr_number} "
-        f"at {summary.head_sha}"
-    )
-
-
-@main.group(help="Leave short notes on a pull request about what the remote review did.")
-def breadcrumb() -> None: ...
-
-
-@breadcrumb.command(
-    "remote-skip",
-    help=(
-        "Comment on a pull request that the remote review skipped its head because a local "
-        "review already approved it. Posts nothing for any other reason, or when the head "
-        "already has such a comment. Prints the outcome as JSON."
-    ),
-)
-@click.option("--repo", required=True, metavar="OWNER/NAME", help="Repository of the PR.")
-@click.option(
-    "--pr", "pr_number", required=True, type=int, metavar="NUMBER", help="Pull request number."
-)
-@click.option("--head", "head_sha", required=True, metavar="SHA", help="Head commit skipped.")
-@click.option("--reason", required=True, help="Skip reason from the review decision.")
-def breadcrumb_remote_skip(
-    *,
-    repo: str,
-    pr_number: int,
-    head_sha: str,
-    reason: str,
-) -> None:
-    result = breadcrumbs.post_remote_skip_record(
-        repo=repo,
-        pr_number=pr_number,
-        head_sha=head_sha,
-        reason=reason,
-    )
-    payload = {key: value for key, value in asdict(result).items() if value is not None}
-    click.echo(json.dumps(payload, indent=2, sort_keys=True))
-
-
 def _prefetch_pr_payload(
     *, repo: str, pr_number: int, head_sha: str, diff: str | None = None
 ) -> local_packet.PrPayload:
@@ -5228,223 +4755,6 @@ def _repo_parts(repo: str, *, repo_owner: str, repo_name: str) -> tuple[str, str
     return repo_owner or owner, repo_name or name
 
 
-@main.group(help="Write reviewer prompts from files that prepare and prefetch-pr wrote.")
-def prompt() -> None: ...
-
-
-@prompt.command(
-    "specialist", help="Write the review prompt for one specialist, with the repository's rules."
-)
-@click.option(
-    "--context",
-    "context_path",
-    required=True,
-    type=click.Path(path_type=Path),
-    help="Review context file from prepare.",
-)
-@click.option(
-    "--specialist",
-    required=True,
-    metavar="NAME",
-    help="Specialist to prompt, such as security or tests.",
-)
-@click.option(
-    "--pr-payload",
-    type=click.Path(path_type=Path),
-    default=None,
-    help="PR payload file from prefetch-pr, for the diff. Skipped when missing.",
-)
-@click.option(
-    "--output", required=True, type=click.Path(path_type=Path), help="Where to write the prompt."
-)
-def prompt_specialist(
-    *,
-    context_path: Path,
-    specialist: str,
-    pr_payload: Path | None,
-    output: Path,
-) -> None:
-    context = local_packet.ReviewContext.model_validate_json(context_path.read_text())
-    payload: local_packet.PrPayload | None = None
-    if pr_payload and pr_payload.exists():
-        payload = local_packet.PrPayload.model_validate_json(pr_payload.read_text())
-    rules = prompt_module.repository_rules(context.head_sha, payload.diff if payload else "")
-    output.write_text(prompt_module.specialist_prompt(context, specialist, payload, rules))
-
-
-@main.group(
-    "follow-up",
-    help=(
-        "Check whether new commits answer a pull request's open review threads, step by "
-        "step: plan, prepare, prompt, then post."
-    ),
-)
-def follow_up_group() -> None: ...
-
-
-@follow_up_group.command(
-    "plan",
-    help="Write whether a follow-up review can judge the PR's open threads from the new commits.",
-)
-@click.option(
-    "--context",
-    "context_path",
-    required=True,
-    type=click.Path(path_type=Path),
-    help="Review context file from prepare.",
-)
-@click.option(
-    "--output", required=True, type=click.Path(path_type=Path), help="Where to write the plan."
-)
-def follow_up_plan(*, context_path: Path, output: Path) -> None:
-    follow_up.plan_context(
-        local_packet.ReviewContext.model_validate_json(context_path.read_text()), output
-    )
-
-
-@follow_up_group.command(
-    "prepare",
-    help="Write the follow-up context: the PR's open review threads and the evidence at its head.",
-)
-@click.option(
-    "--context",
-    "context_path",
-    required=True,
-    type=click.Path(path_type=Path),
-    help="Review context file from prepare.",
-)
-@click.option(
-    "--output",
-    required=True,
-    type=click.Path(path_type=Path),
-    help="Where to write the follow-up context.",
-)
-def follow_up_prepare(*, context_path: Path, output: Path) -> None:
-    follow_up.prepare_context(
-        local_packet.ReviewContext.model_validate_json(context_path.read_text()), output
-    )
-
-
-@follow_up_group.command("prompt", help="Write the prompt for the follow-up reviewer.")
-@click.option(
-    "--context",
-    "context_path",
-    required=True,
-    type=click.Path(path_type=Path),
-    help="Review context file from prepare.",
-)
-@click.option(
-    "--follow-up-context",
-    "follow_up_context_path",
-    required=True,
-    type=click.Path(path_type=Path),
-    help="Follow-up context file from follow-up prepare.",
-)
-@click.option(
-    "--output", required=True, type=click.Path(path_type=Path), help="Where to write the prompt."
-)
-def follow_up_prompt(
-    *,
-    context_path: Path,
-    follow_up_context_path: Path,
-    output: Path,
-) -> None:
-    context = local_packet.ReviewContext.model_validate_json(context_path.read_text())
-    diff = follow_up.FollowUpContext.model_validate_json(follow_up_context_path.read_text()).diff
-    rules = prompt_module.repository_rules(context.head_sha, diff)
-    output.write_text(follow_up.build_prompt(context, follow_up_context_path, rules))
-
-
-@follow_up_group.command(
-    "post",
-    help=(
-        "Resolve the threads the follow-up reviewer judged answered and comment a summary "
-        "on the pull request."
-    ),
-    epilog="Requires $REPOSITORY (OWNER/NAME) and $PR_NUMBER.",
-)
-@click.option(
-    "--context",
-    "context_path",
-    required=True,
-    type=click.Path(path_type=Path),
-    help="Review context file from prepare.",
-)
-@click.option(
-    "--follow-up-context",
-    "follow_up_context_path",
-    required=True,
-    type=click.Path(path_type=Path),
-    help="Follow-up context file from follow-up prepare.",
-)
-@click.option(
-    "--result",
-    "result_path",
-    required=True,
-    type=click.Path(path_type=Path),
-    help="The follow-up reviewer's JSON answer.",
-)
-def follow_up_post(
-    *,
-    context_path: Path,
-    follow_up_context_path: Path,
-    result_path: Path,
-) -> None:
-    follow_up.post_follow_up(
-        local_packet.ReviewContext.model_validate_json(context_path.read_text()),
-        follow_up_context_path,
-        result_path,
-    )
-
-
-@main.group(help="Check whether a pull request head has the review it needs to merge.")
-def required() -> None: ...
-
-
-@required.command(
-    "evaluate",
-    help=(
-        "Wait for a pull request head's review verdict. Passes on an approval, or when the "
-        "head needs no review. Fails on changes requested, a timeout, or three identical "
-        "errors in a row. Exits 0 when it passes and 14 when it fails."
-    ),
-)
-@click.option("--repo", required=True, metavar="OWNER/NAME", help="Repository of the PR.")
-@click.option("--pr", "pr_number", required=True, metavar="NUMBER", help="Pull request number.")
-@click.option("--head", "head_sha", required=True, metavar="SHA", help="Head commit to check.")
-@click.option(
-    "--timeout-seconds",
-    type=int,
-    default=1200,
-    show_default=True,
-    help="Seconds to wait for a verdict.",
-)
-@click.option(
-    "--poll-seconds",
-    type=int,
-    default=30,
-    show_default=True,
-    help="Seconds between checks.",
-)
-def required_evaluate(
-    *,
-    repo: str,
-    pr_number: str,
-    head_sha: str,
-    timeout_seconds: int,
-    poll_seconds: int,
-) -> None:
-    if required_module.gate(
-        repository=repo,
-        pr_number=pr_number,
-        head_sha=head_sha,
-        timeout_seconds=timeout_seconds,
-        poll_seconds=poll_seconds,
-        max_consecutive_errors=3,
-    ):
-        _exit(EXIT_GATE_UNSATISFIED)
-
-
 @main.command(
     "antigravity-qualify",
     help=(
@@ -5529,19 +4839,6 @@ def _context_payload(
         specialists=decision.specialists,
         decision=decision,
     )
-
-
-def _write_github_outputs(path: Path | None, decision: ReviewDecisionRecord) -> None:
-    output_path = path or (
-        Path(os.environ["GITHUB_OUTPUT"]) if os.environ.get("GITHUB_OUTPUT") else None
-    )
-    if output_path is None:
-        return
-    reason = decision.reason.replace("\r", " ").replace("\n", " ")
-    with output_path.open("a") as fh:
-        fh.write(f"mode={decision.mode}\n")
-        fh.write(f"specialists={json.dumps(decision.specialists)}\n")
-        fh.write(f"reason={reason}\n")
 
 
 if __name__ == "__main__":

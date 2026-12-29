@@ -15,6 +15,8 @@ if TYPE_CHECKING:
 
 LIGHT_TAG = "governance-light"
 
+Tier = Literal["light", "full"]
+
 
 def _git(*args: str, check: bool = True) -> str:
     return subprocess.run(
@@ -68,20 +70,20 @@ def _project_roots(ref: str, raw: object) -> list[str]:
     return list(dict.fromkeys(roots))
 
 
-def projects_at(ref: str) -> dict[str, bool]:
+def project_tiers_at(ref: str) -> dict[str, Tier]:
     workspace = yaml.safe_load(_git("show", f"{ref}:.moon/workspace.yml", check=False))
     if not isinstance(workspace, dict):
         return {}
-    projects: dict[str, bool] = {}
+    projects: dict[str, Tier] = {}
     for root in _project_roots(ref, workspace.get("projects")):
         config = _git("show", f"{ref}:{'' if root == '.' else root + '/'}moon.yml", check=False)
         loaded = yaml.safe_load(config)
         tags = loaded.get("tags") if isinstance(loaded, dict) else None
-        projects[root] = isinstance(tags, list) and LIGHT_TAG in tags
+        projects[root] = "light" if isinstance(tags, list) and LIGHT_TAG in tags else "full"
     return projects
 
 
-def tier(paths: Iterable[str], projects: Mapping[str, bool]) -> Literal["light", "full"]:
+def tier(paths: Iterable[str], projects: Mapping[str, Tier]) -> Tier:
     paths = list(paths)
 
     def owner(path: str) -> str:
@@ -89,7 +91,7 @@ def tier(paths: Iterable[str], projects: Mapping[str, bool]) -> Literal["light",
         return max(roots, key=len, default=".")
 
     light = all(
-        PurePosixPath(path).name != "moon.yml" and projects.get(owner(path), False)
+        PurePosixPath(path).name != "moon.yml" and projects.get(owner(path)) == "light"
         for path in paths
     )
     return "light" if paths and light else "full"
@@ -105,14 +107,9 @@ def changed_paths(base: str, reviewed: str) -> list[str]:
 def light_routing(
     routing: LocalConvergenceRouting, *, branch_base: str, reviewed: str
 ) -> LocalConvergenceRouting:
-    if tier(changed_paths(branch_base, reviewed), projects_at(branch_base)) == "full":
+    if tier(changed_paths(branch_base, reviewed), project_tiers_at(branch_base)) == "full":
         return routing
-    light = tuple(name for name in routing.full_specialists if name in routing.light_specialists)
-    if not light:
+    light = routing.__replace__(rules=(), full_review_rules=(), governance_tier="light")
+    if not light.tier_specialists:
         raise ValueError("no light specialist is in the full specialist set")
-    return routing.__replace__(
-        full_specialists=light,
-        rules=(),
-        full_review_rules=(),
-        governance_tier="light",
-    )
+    return light

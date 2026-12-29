@@ -78,16 +78,22 @@ class LocalConvergenceRouting:
     full_review_rules: tuple[FullReviewRule, ...] = ()
     governance_tier: Literal["full", "light"] = "full"
 
+    @property
+    def tier_specialists(self) -> tuple[str, ...]:
+        if self.governance_tier == "light":
+            return tuple(name for name in self.full_specialists if name in self.light_specialists)
+        return self.full_specialists
+
     def matching_rules(self, paths: tuple[str, ...]) -> tuple[RoutingRule, ...]:
         return tuple(rule for rule in self.rules if rule.matches(paths))
 
     def convergence_specialists(self, owners: tuple[str, ...] = ()) -> tuple[str, ...]:
         if self.governance_tier == "light":
-            tier_specialists = self.full_specialists
+            rerun = self.tier_specialists
         else:
-            tier_specialists = (DELTA, CLARITY) if CLARITY in self.full_specialists else (DELTA,)
+            rerun = (DELTA, CLARITY) if CLARITY in self.full_specialists else (DELTA,)
         selected: list[str] = []
-        for specialist in (*owners, *tier_specialists):
+        for specialist in (*owners, *rerun):
             if specialist not in selected:
                 selected.append(specialist)
         return tuple(selected)

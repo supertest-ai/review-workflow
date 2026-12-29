@@ -94,7 +94,7 @@ def first_usable(
     rungs: Sequence[Rung],
     *,
     driver: str | None,
-    unusable: Callable[[str], str | None],
+    unusable_reason: Callable[[str], str | None],
     exclude: Collection[Rung] = (),
 ) -> tuple[Rung | None, list[str]]:
     notes: list[str] = []
@@ -103,7 +103,7 @@ def first_usable(
             continue
         if rung in exclude:
             continue
-        reason = unusable(rung.driver)
+        reason = unusable_reason(rung.driver)
         if reason is None:
             return rung, notes
         notes.append(f"Skipping {rung}: {reason}")
