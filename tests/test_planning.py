@@ -3,9 +3,9 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import pytest
-from conftest import recorded_finding, review_decision
+from conftest import recorded_finding, review_decision, validation_report
 from pytest_git_guard import GitSandboxFactory
-from review_workflow import classify, planning
+from review_workflow import classify, planning, run_artifact
 from review_workflow.classify import ReviewChangedFile, ReviewCommit
 from review_workflow.routing import LocalConvergenceRouting
 from review_workflow.run_artifact import DismissedFinding, LedgerEntry
@@ -645,3 +645,50 @@ def test_an_unchanged_base_converges_on_the_tree_that_was_reviewed(
     assert plan is not None
     assert plan.review_base_sha == reviewed_tree
     assert [item.filename for item in plan.decision.files] == ["reviewed.py"]
+
+
+def test_a_convergence_pass_carries_every_earlier_rounds_decisions(tmp_path: Path) -> None:
+    ledger_root = tmp_path / "runs"
+    requested = recorded_finding("runtime", _CLI_PATH, 10, title="Define the round")
+    declined = recorded_finding("security", _CLI_PATH, 20, title="Validate the caller")
+    runs_by_head = {}
+    for head, finding, completed_at in (
+        ("head1", requested, "2026-12-17T09:00:00+00:00"),
+        ("head2", declined, "2026-12-17T10:00:00+00:00"),
+    ):
+        run = run_artifact.build_review_run(
+            validation_report(finding, head_sha=head),
+            publication_level=run_artifact.LOCAL_PUBLICATION_LEVEL,
+            completed_at=completed_at,
+        )
+        runs_by_head[head] = run_artifact.persist_review_run(
+            run, packet_dir=tmp_path / head, ledger_root=ledger_root
+        )
+    run_artifact.record_disposition(
+        ledger_artifact_path=run_artifact.ledger_artifact_path(runs_by_head["head2"], ledger_root),
+        finding_id=declined.id,
+        reason="The caller is internal.",
+        finding=declined,
+    )
+
+    plan = planning.plan_local_review_from_artifact(
+        artifact=run_artifact.latest_artifact_for_pr(pr_number=1648, ledger_root=ledger_root),
+        reviewed_oid="head3",
+        diff_loader=lambda base, head: (
+            (ReviewChangedFile(_CLI_PATH, "modified", additions=1),),
+            (ReviewCommit("head3", "fix: address review", "2026-12-17T11:00:00Z"),),
+        ),
+        routing_loader=lambda: LocalConvergenceRouting(),
+        prior_bot_inline_comments=0,
+        prior_bot_pr_comments=0,
+        latest_bot_activity=None,
+        rounds=run_artifact.rounds_for_pr(pr_number=1648, ledger_root=ledger_root),
+    )
+
+    assert plan is not None
+    context = plan.decision.prior_review_context
+    assert context is not None
+    assert {
+        (item.id, item.raised_in_round, item.disposition)
+        for item in (*context.findings, *context.settled)
+    } == {(requested.id, 1, "requested"), (declined.id, 2, "declined")}

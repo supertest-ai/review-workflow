@@ -4,7 +4,7 @@ import shutil
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from review_workflow import clarity, diff_findings, follow_up, governance, routing
 from review_workflow import prompt as prompt_module
@@ -76,8 +76,9 @@ class PriorFinding(BaseModel):
     title: str
     issue: str
     blocking: bool
-    disposition: Literal["open", "declined"]
+    disposition: Literal["open", "declined", "requested"]
     rationale: str | None = None
+    raised_in_round: int | None = None
 
 
 _OWNER_SPECIALISTS: frozenset[str] = (frozenset(DEFAULT_FULL_SPECIALISTS) - {CLARITY}) | {DELTA}
@@ -90,6 +91,7 @@ class PriorReviewContext(BaseModel):
     verdict: str | None
     completed_at: str
     findings: list[PriorFinding]
+    settled: list[PriorFinding] = Field(default_factory=list)
 
     def blocking_finding_owners(self) -> tuple[str, ...]:
         if self.verdict != "changes-requested":

@@ -29,6 +29,24 @@ Converge on a feature branch before pushing. Keep `.review/` gitignored and the 
      Stage or commit locally and return to step 1 (subsequent runs diff only the delta). Do not push or run `local post` mid-loop.
    - **`approve`:** done. Non-blocking findings do not block publication; if you polish, return to step 1.
 
+## When to stop
+
+A round is one pass that reaches a verdict. Wording findings come from the
+`clarity` and `economy` specialists. After the first round they tend to
+reverse earlier rounds' wording rather than find defects.
+
+- **Round 1:** fix every blocking finding.
+- **Round 2 onward:** decline each new P2 or P3 wording finding with
+  `review-workflow local decline` and a reason, rather than rewriting the
+  passage. The decline makes it advisory. A wording finding that shows the
+  text states something false is a correctness finding: fix it.
+- **Cap at 3 rounds, or 2 for a low-risk change.** Do not start another.
+  Hand the open findings to the human when the last round still ends
+  `changes-requested`. Stop sooner when a finding needs a design decision you
+  cannot make, or the same finding returns after you fixed it.
+
+The same cap applies to review rounds on a pull request.
+
 ## Publish and Verify Once
 
 1. **Commit if staged** (run formatters before the final review so `HEAD^{tree} == review_tree_sha`), then push once and open/update the PR.

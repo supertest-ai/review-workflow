@@ -576,10 +576,19 @@ def _intent_instructions(context: ReviewContext, review_intent: str) -> str:
             "reason given. Restating it is not a finding. Raise it again only by rebutting "
             "that reason in the finding itself, naming what the reason gets wrong. "
             "Set `rebuttal` to that explanation, or null when there is no rebuttal.",
+            "- Do not raise a finding on a line no change since the previous review touched: "
+            "an earlier round passed it. Only an unresolved prior finding may sit there. "
+            "This applies on every pass, including one that runs the full specialist panel.",
+            "- A settled decision below is a request an earlier round made. A finding that "
+            "reverses one, or raises a declined one again, must name the round it reverses "
+            "and the new evidence that round lacked. Without both it is not a finding. "
+            "A request marked `requested` may still be unfixed: raising it again for that "
+            "reason reverses nothing.",
             _previous_review_line(decision),
             f"- Changed files since that review: {changed_files}.",
             f"- Commit messages since that review: {commits}.",
             f"- Prior findings context: {prior_findings}.",
+            f"- Settled decisions from earlier rounds: {_settled_summary(decision)}.",
         ]
     )
 
@@ -620,6 +629,13 @@ def _prior_findings_summary(decision: ReviewDecisionRecord) -> str:
     return "; ".join(group for group in groups if group) or "none"
 
 
+def _settled_summary(decision: ReviewDecisionRecord) -> str:
+    context = decision.prior_review_context
+    if context is None or not context.settled:
+        return "none"
+    return "; ".join(_prior_finding_row(item) for item in context.settled)
+
+
 def _prior_findings_group(findings: list[PriorFinding]) -> str:
     parts = [_prior_finding_row(item) for item in findings[:PRIOR_FINDINGS_PER_DISPOSITION]]
     if not parts:
@@ -631,13 +647,16 @@ def _prior_findings_group(findings: list[PriorFinding]) -> str:
 def _prior_finding_row(item: PriorFinding) -> str:
     title = item.title or item.issue or "untitled"
     advisory = " [ADVISORY]" if not item.blocking else ""
+    raised = f"round {item.raised_in_round}: " if item.raised_in_round is not None else ""
     return (
-        f"{item.priority}/{item.specialist} {item.file}:{item.line} "
+        f"{raised}{item.priority}/{item.specialist} {item.file}:{item.line} "
         f"{title}{advisory}{_disposition(item)} [ID: {item.id}]"
     )
 
 
 def _disposition(item: PriorFinding) -> str:
+    if item.disposition == "requested":
+        return " [REQUESTED: the fix is not verified]"
     if item.disposition != "declined":
         return ""
     rationale = item.rationale or "no reason recorded"

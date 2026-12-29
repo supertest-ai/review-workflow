@@ -510,7 +510,7 @@ def latest_artifact_for_pr(
     ledger_root: Path,
     exclude_head: object | None = None,
 ) -> LedgerEntry | None:
-    latest = _unique_latest(_read_entries(_target_entry_paths(pr_number, ledger_root)))
+    latest = _unique_latest(_pr_entries(pr_number, ledger_root))
     if latest is not None and exclude_head is not None and latest.head_sha == exclude_head:
         return None
     return latest
@@ -522,14 +522,44 @@ def latest_artifact_for_target(
     ledger_root: Path,
     exclude_tree: object | None = None,
 ) -> LedgerEntry | None:
-    paths = sorted(ledger_root.glob(f"pr-*/*/*/{PACKET_ARTIFACT_NAME}"))
-    latest = _unique_latest(_read_entries(paths, branch=branch))
+    latest = _unique_latest(_branch_entries(branch, ledger_root))
     if latest is not None and latest.reviewed_oid == exclude_tree:
         return None
     return latest
 
 
+def rounds_for_pr(*, pr_number: object, ledger_root: Path) -> list[LedgerEntry]:
+    return _newest_run_per_reviewed_object(_pr_entries(pr_number, ledger_root))
+
+
+def rounds_for_target(*, branch: str, ledger_root: Path) -> list[LedgerEntry]:
+    return _newest_run_per_reviewed_object(_branch_entries(branch, ledger_root))
+
+
+def _pr_entries(pr_number: object, ledger_root: Path) -> list[LedgerEntry]:
+    return _read_entries(_target_entry_paths(pr_number, ledger_root))
+
+
+def _branch_entries(branch: str, ledger_root: Path) -> list[LedgerEntry]:
+    paths = sorted(ledger_root.glob(f"pr-*/*/*/{PACKET_ARTIFACT_NAME}"))
+    return _read_entries(paths, branch=branch)
+
+
+def _newest_run_per_reviewed_object(entries: list[LedgerEntry]) -> list[LedgerEntry]:
+    newest: dict[str, LedgerEntry] = {}
+    for _, entry in _candidates_newest_first(entries):
+        newest.setdefault(entry.reviewed_oid, entry)
+    return list(reversed(newest.values()))
+
+
 def _unique_latest(entries: list[LedgerEntry]) -> LedgerEntry | None:
+    ordered = _candidates_newest_first(entries)
+    if not ordered or (len(ordered) > 1 and ordered[0][0] == ordered[1][0]):
+        return None
+    return ordered[0][1]
+
+
+def _candidates_newest_first(entries: list[LedgerEntry]) -> list[tuple[datetime, LedgerEntry]]:
     ordered: list[tuple[datetime, LedgerEntry]] = []
     for entry in entries:
         if not entry.baseline_candidate:
@@ -537,14 +567,12 @@ def _unique_latest(entries: list[LedgerEntry]) -> LedgerEntry | None:
         try:
             completed_at = datetime.fromisoformat(entry.completed_at)
         except ValueError:
-            return None
+            return []
         if completed_at.utcoffset() is None:
-            return None
+            return []
         ordered.append((completed_at, entry))
     ordered.sort(key=lambda item: item[0], reverse=True)
-    if not ordered or (len(ordered) > 1 and ordered[0][0] == ordered[1][0]):
-        return None
-    return ordered[0][1]
+    return ordered
 
 
 def _target_entry_paths(target_id: object, ledger_root: Path) -> list[Path]:

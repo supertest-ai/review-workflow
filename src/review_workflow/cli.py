@@ -692,6 +692,7 @@ def _apply_local_convergence_context(
             on_no_baseline=no_baseline.append,
         ),
         on_no_baseline=no_baseline.append,
+        rounds=run_artifact.rounds_for_pr(pr_number=pr_number, ledger_root=_ledger_root()),
     )
     if plan is not None:
         diff = plan.rebased_diff
@@ -797,6 +798,11 @@ def _write_branch_local_packet(
             on_no_baseline=no_baseline.append,
         ),
         on_no_baseline=no_baseline.append,
+        rounds=(
+            run_artifact.rounds_for_target(branch=branch, ledger_root=_ledger_root())
+            if prior is not None
+            else ()
+        ),
     )
     if plan is not None:
         review_base_sha = plan.review_base_sha

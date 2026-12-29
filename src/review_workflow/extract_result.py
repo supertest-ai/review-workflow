@@ -144,9 +144,12 @@ def findings_from_answer(
         else:
             ordinal = len(findings) + 1
         finding_id = f"{specialist}:{file}:{reported.line}:{ordinal}"
-        undeclinable = rule is not None or specialist == "economy"
-        blocking = undeclinable or (severity in {"high", "medium"} and tier != "opinion")
+        blocks_at_any_severity = rule is not None or specialist == "economy"
+        blocking = blocks_at_any_severity or (severity in {"high", "medium"} and tier != "opinion")
         same_anchor_blocker = False
+        declinable = not blocks_at_any_severity or (
+            isinstance(reported, ConvergenceFinding) and specialist in {CLARITY, "economy"}
+        )
         if isinstance(reported, ConvergenceFinding):
             supported_refinement = (
                 reported.convergence == "same-check-refinement"
@@ -185,7 +188,7 @@ def findings_from_answer(
             priority = "P2"
         if (
             blocking
-            and not undeclinable
+            and declinable
             and not same_anchor_blocker
             and (file, reported.line) not in decline_blocking_anchors
             and priority in {"P2", "P3"}

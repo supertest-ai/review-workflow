@@ -15,7 +15,7 @@ from review_workflow.local_packet import PriorFinding, PriorReviewContext, Revie
 from review_workflow.routing import LocalConvergenceRouting
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Sequence
 
     from review_workflow.extract_result import NormalizedFinding
     from review_workflow.run_artifact import DismissedFinding, LedgerEntry
@@ -55,6 +55,7 @@ def plan_local_review_from_artifact(
     compare_capped: bool = False,
     anchor_resolver: AnchorResolver | None = None,
     on_no_baseline: NoBaselineReporter | None = None,
+    rounds: Sequence[LedgerEntry] = (),
 ) -> LocalReviewPlan | None:
     if artifact is None:
         return _no_baseline(on_no_baseline, "no_prior_review")
@@ -111,6 +112,7 @@ def plan_local_review_from_artifact(
     )
     decision.base_sha = base_sha
     prior_context = _prior_review_context(artifact)
+    _add_round_history(prior_context, artifact, rounds)
     decision.prior_review_context = prior_context
     if isinstance(resolved, RebasedReview):
         prior_context.findings = [
@@ -157,6 +159,37 @@ def _prior_review_context(artifact: LedgerEntry) -> PriorReviewContext:
         completed_at=artifact.completed_at,
         findings=_prior_findings(artifact),
     )
+
+
+# Constraint: a longer list crowds the delta out of the prompt.
+MAX_SETTLED_DECISIONS = 20
+
+
+def _add_round_history(
+    context: PriorReviewContext, artifact: LedgerEntry, rounds: Sequence[LedgerEntry]
+) -> None:
+    run_ids = [entry.run_id for entry in rounds]
+    if artifact.run_id not in run_ids:
+        return
+    earlier = rounds[: run_ids.index(artifact.run_id)]
+    for item in context.findings:
+        item.raised_in_round = len(earlier) + 1
+    context.settled = _settled_decisions(artifact, earlier)
+
+
+def _settled_decisions(artifact: LedgerEntry, earlier: Sequence[LedgerEntry]) -> list[PriorFinding]:
+    raised_later = {item.id for item in artifact.findings}
+    settled: list[PriorFinding] = []
+    for round_number, entry in reversed(list(enumerate(earlier, start=1))):
+        for item in _prior_findings(entry):
+            if item.id in raised_later or (item.disposition == "open" and not item.blocking):
+                continue
+            if item.disposition == "open":
+                item.disposition = "requested"
+            item.raised_in_round = round_number
+            settled.append(item)
+        raised_later.update(item.id for item in entry.findings)
+    return settled[:MAX_SETTLED_DECISIONS]
 
 
 def _no_baseline(reporter: NoBaselineReporter | None, reason: str) -> None:

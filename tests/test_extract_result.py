@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+from typing import Literal
+
+import pytest
 from conftest import finding, specialist_answer
 from review_workflow import extract_result
 from review_workflow.contract import finding_comment_blocking
+from review_workflow.local_packet import PriorFinding
 
 
 def _findings(
@@ -95,3 +99,53 @@ def test_every_economy_finding_blocks() -> None:
     )
 
     assert reported.blocking is True
+
+
+@pytest.mark.parametrize(
+    ("convergence", "blocking"),
+    [(None, True), ("new", False), ("regression", True)],
+    ids=["first-round", "later-round", "regression-in-a-later-round"],
+)
+def test_a_declined_economy_finding_is_advisory_after_the_first_round_unless_the_fix_regressed(
+    convergence: Literal["new", "regression"] | None, blocking: bool
+) -> None:
+    reported = finding(
+        file="docs/loop.md",
+        line=9,
+        severity="low",
+        title="Drop the restated scope",
+        issue="The owner already says this.",
+    )
+    answer: extract_result.ReviewAnswer = (
+        extract_result.SpecialistAnswer(cannot_review=None, findings=[reported])
+        if convergence is None
+        else extract_result.ConvergenceAnswer(
+            cannot_review=None,
+            findings=[
+                extract_result.ConvergenceFinding(
+                    **reported.model_dump(),
+                    convergence=convergence,
+                    prior_finding_id=None,
+                    rebuttal=None,
+                )
+            ],
+        )
+    )
+    decline = PriorFinding(
+        id="economy:docs/loop.md:9:1",
+        specialist="economy",
+        priority="P2",
+        file="docs/loop.md",
+        line=9,
+        title="Drop the restated scope",
+        issue="The owner already says this.",
+        blocking=True,
+        disposition="declined",
+        rationale="Round 1 asked for this sentence.",
+    )
+
+    [normalized] = extract_result.findings_from_answer(
+        answer, "economy", same_tree_declines=[decline]
+    )
+
+    assert normalized.blocking is blocking
