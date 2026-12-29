@@ -21,7 +21,7 @@ import uuid
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import IO, TYPE_CHECKING, Any, NoReturn, cast
 
 import click
@@ -34,6 +34,8 @@ from review_workflow import (
     antigravity,
     antigravity_qualify,
     classify,
+    comment_ban,
+    docstring_ban,
     driver_quota,
     extract_result,
     follow_up,
@@ -77,6 +79,7 @@ EXIT_TRUST_VIOLATION = 12
 EXIT_SUBPROCESS_FAILURE = 13
 EXIT_GATE_UNSATISFIED = 14
 EXIT_DRIVER_QUOTA_EXHAUSTED = 15
+EXIT_COMMENTS_FOUND = 16
 EXIT_INTERRUPTED = 130
 
 EXIT_MEANINGS: dict[int, str] = {
@@ -95,6 +98,7 @@ EXIT_MEANINGS: dict[int, str] = {
         "no review driver is usable (out of provider quota or not installed) — "
         "no driver verdict was produced"
     ),
+    EXIT_COMMENTS_FOUND: "the comment ban ran and found comments to remove",
     EXIT_INTERRUPTED: "interrupted (Ctrl-C or EOF) — nothing ran to completion",
 }
 
@@ -4753,6 +4757,56 @@ def _repo_parts(repo: str, *, repo_owner: str, repo_name: str) -> tuple[str, str
         raise click.ClickException("--repo must be OWNER/NAME when owner/name are omitted")
     owner, name = repo.split("/", 1)
     return repo_owner or owner, repo_name or name
+
+
+@main.command(
+    "comment-ban",
+    help=(
+        "Reject comments and docstrings in every tracked file of this repository. Reads "
+        "Python, TypeScript, JavaScript, Rust, Go, shell, fish, Lua, YAML, TOML and "
+        "Dockerfiles, with or without a chezmoi .tmpl suffix. Allows a comment that starts "
+        "with Constraint:, tool directives such as noqa or go:embed, and model docstrings in "
+        "the Attrs: form. Exits 16 and lists each one that breaks the ban."
+    ),
+)
+@click.option(
+    "--exclude",
+    "excluded",
+    multiple=True,
+    metavar="GLOB",
+    help="Skip files whose repository path matches, such as 'vendor/**'. Repeatable.",
+)
+def comment_ban_command(*, excluded: tuple[str, ...]) -> None:
+    repo_root = local_run.git_repo_root()
+    tracked = follow_up.run_git(["ls-files", "-z", "--full-name", ":/"]).split("\0")
+    paths = [
+        path
+        for path in tracked
+        if path and not any(PurePosixPath(path).full_match(glob) for glob in excluded)
+    ]
+    python_files = frozenset(path for path in tracked if path.endswith(".py"))
+    listed = [
+        *(
+            (finding.path, finding.line, finding.text)
+            for finding in comment_ban.find(repo_root, paths)
+        ),
+        *(
+            (finding.path, finding.line, f"{finding.problem}: {finding.text}")
+            for finding in docstring_ban.find(repo_root, paths, python_files=python_files)
+        ),
+    ]
+    if not listed:
+        return
+    for path, line, text in sorted(listed):
+        click.echo(f"{path}:{line}: {text}")
+    click.echo(
+        f"\n{len(listed)} comments break the ban. Let names, types and structure carry the "
+        "meaning. Keep only a constraint from outside this code that nothing here can "
+        "enforce, and start it with `Constraint:`. If a program prints the text as help or "
+        "publishes it in a schema, move it into an explicit help or description argument "
+        "first."
+    )
+    _exit(EXIT_COMMENTS_FOUND)
 
 
 @main.command(
