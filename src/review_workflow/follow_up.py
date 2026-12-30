@@ -728,7 +728,6 @@ def validate_follow_up_result_decisions(
     result: FollowUpAnswer,
 ) -> DecisionValidation:
     items_by_id = {item.item_id: item for item in follow_up_context.unresolved_threads}
-    thread_ids = follow_up_context.thread_ids
     unresolved_reasons = {
         item.item_id: item.reason or "Still unresolved."
         for item in result.unresolved
@@ -739,49 +738,68 @@ def validate_follow_up_result_decisions(
         for item in result.needs_full_review
         if item.item_id
     }
-    validation_errors: list[str] = []
-    for item_id in sorted(set(unresolved_reasons) - set(items_by_id)):
-        validation_errors.append(f"Unknown unresolved item `{item_id}`.")
-    for item_id in sorted(set(full_review_reasons) - set(items_by_id)):
-        validation_errors.append(f"Unknown needs_full_review item `{item_id}`.")
     resolved_ids = set(result.resolved_item_ids)
-    for item_id in sorted(resolved_ids - set(items_by_id)):
-        validation_errors.append(f"Unknown resolved item `{item_id}`.")
-    for item_id in sorted(resolved_ids & set(unresolved_reasons)):
-        validation_errors.append(f"Item `{item_id}` was both resolved and unresolved.")
-    for item_id in sorted(resolved_ids & set(full_review_reasons)):
-        validation_errors.append(f"Item `{item_id}` was both resolved and needs_full_review.")
-    for item_id in sorted(set(unresolved_reasons) & set(full_review_reasons)):
-        validation_errors.append(f"Item `{item_id}` was both unresolved and needs_full_review.")
+    validation_errors = _decision_errors(
+        known_ids=set(items_by_id),
+        resolved_ids=resolved_ids,
+        unresolved_ids=set(unresolved_reasons),
+        full_review_ids=set(full_review_reasons),
+    )
     for item_id in items_by_id:
-        if (
-            item_id not in resolved_ids
-            and item_id not in unresolved_reasons
-            and item_id not in full_review_reasons
-        ):
+        if item_id not in resolved_ids | unresolved_reasons.keys() | full_review_reasons.keys():
             unresolved_reasons[item_id] = "No follow-up decision was returned."
+
+    resolved_items: list[ThreadItem] = []
     if validation_errors:
         for item_id in sorted(resolved_ids & set(items_by_id)):
             unresolved_reasons.setdefault(
                 item_id,
                 "Skipped resolution because follow-up result was invalid.",
             )
-
-    resolved_items: list[ThreadItem] = []
-    if not validation_errors:
+    else:
         for item_id in sorted(resolved_ids - set(unresolved_reasons) - set(full_review_reasons)):
             if item_id in items_by_id:
                 resolved_items.append(items_by_id[item_id])
-    unresolved_items = _decided(items_by_id, unresolved_reasons)
-    full_review_items = _decided(items_by_id, full_review_reasons)
 
     return DecisionValidation(
         resolved_items=resolved_items,
-        unresolved_items=unresolved_items,
-        needs_full_review_items=full_review_items,
+        unresolved_items=_decided(items_by_id, unresolved_reasons),
+        needs_full_review_items=_decided(items_by_id, full_review_reasons),
         validation_errors=validation_errors,
-        thread_ids=thread_ids,
+        thread_ids=follow_up_context.thread_ids,
     )
+
+
+def _decision_errors(
+    *,
+    known_ids: set[str],
+    resolved_ids: set[str],
+    unresolved_ids: set[str],
+    full_review_ids: set[str],
+) -> list[str]:
+    return [
+        *(
+            f"Unknown unresolved item `{item_id}`."
+            for item_id in sorted(unresolved_ids - known_ids)
+        ),
+        *(
+            f"Unknown needs_full_review item `{item_id}`."
+            for item_id in sorted(full_review_ids - known_ids)
+        ),
+        *(f"Unknown resolved item `{item_id}`." for item_id in sorted(resolved_ids - known_ids)),
+        *(
+            f"Item `{item_id}` was both resolved and unresolved."
+            for item_id in sorted(resolved_ids & unresolved_ids)
+        ),
+        *(
+            f"Item `{item_id}` was both resolved and needs_full_review."
+            for item_id in sorted(resolved_ids & full_review_ids)
+        ),
+        *(
+            f"Item `{item_id}` was both unresolved and needs_full_review."
+            for item_id in sorted(unresolved_ids & full_review_ids)
+        ),
+    ]
 
 
 def _decided(items_by_id: dict[str, ThreadItem], reasons: dict[str, str]) -> list[DecidedThread]:

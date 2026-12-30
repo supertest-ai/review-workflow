@@ -68,7 +68,7 @@ def write_summary(
     summary.review_run = run_artifact.write_review_run(
         packet_dir=packet_dir,
         summary=summary,
-        publication_level="level_0_local",
+        publication_level=run_artifact.LOCAL_PUBLICATION_LEVEL,
         ledger_root=ledger_root,
         saved_summary=saved_summary,
     )
@@ -148,7 +148,7 @@ def _post_summary(
     summary.review_run = run_artifact.write_review_run(
         packet_dir=packet_dir,
         summary=summary,
-        publication_level="level_2_github_pr",
+        publication_level=run_artifact.GITHUB_PR_PUBLICATION_LEVEL,
         published_to_github=True,
         ledger_root=ledger_root,
     )

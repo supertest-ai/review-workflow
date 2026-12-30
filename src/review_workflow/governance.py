@@ -83,18 +83,18 @@ def project_tiers_at(ref: str) -> dict[str, Tier]:
     return projects
 
 
-def tier(paths: Iterable[str], projects: Mapping[str, Tier]) -> Tier:
+def change_tier(paths: Iterable[str], projects: Mapping[str, Tier]) -> Tier:
     paths = list(paths)
 
-    def owner(path: str) -> str:
+    def owning_project(path: str) -> str:
         roots = [root for root in projects if root == "." or path.startswith(root + "/")]
         return max(roots, key=len, default=".")
 
-    light = all(
-        PurePosixPath(path).name != "moon.yml" and projects.get(owner(path)) == "light"
-        for path in paths
-    )
-    return "light" if paths and light else "full"
+    def keeps_change_light(path: str) -> bool:
+        edits_moon_config = PurePosixPath(path).name == "moon.yml"
+        return not edits_moon_config and projects.get(owning_project(path)) == "light"
+
+    return "light" if paths and all(keeps_change_light(path) for path in paths) else "full"
 
 
 def changed_paths(base: str, reviewed: str) -> list[str]:
@@ -107,7 +107,7 @@ def changed_paths(base: str, reviewed: str) -> list[str]:
 def light_routing(
     routing: LocalConvergenceRouting, *, branch_base: str, reviewed: str
 ) -> LocalConvergenceRouting:
-    if tier(changed_paths(branch_base, reviewed), project_tiers_at(branch_base)) == "full":
+    if change_tier(changed_paths(branch_base, reviewed), project_tiers_at(branch_base)) == "full":
         return routing
     light = routing.__replace__(rules=(), full_review_rules=(), governance_tier="light")
     if not light.tier_specialists:

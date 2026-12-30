@@ -2376,33 +2376,6 @@ def test_base_sha_can_use_latest_claude_approval_status() -> None:
     assert _base_sha_for_latest_review([], (), statuses, commits) == "second"
 
 
-def test_collected_claude_approval_statuses_include_commit_sha(monkeypatch) -> None:
-    from review_workflow import classify as review
-
-    commits = (_commit("reviewed", oid="reviewed"),)
-
-    monkeypatch.setattr(
-        review,
-        "_gh_json",
-        lambda args: [
-            {
-                "context": "Review / verdict",
-                "state": "success",
-                "created_at": "2026-05-15T10:00:00Z",
-            }
-        ],
-    )
-
-    assert review._pull_claude_approval_statuses("supertest-ai/supertest", commits) == (
-        {
-            "context": "Review / verdict",
-            "state": "success",
-            "created_at": "2026-05-15T10:00:00Z",
-            "sha": "reviewed",
-        },
-    )
-
-
 def test_message_has_hint_matches_multi_word_substrings() -> None:
     assert _message_has_hint("Merge main before review", ("merge main",))
     assert not _message_has_hint("merge the main branch", ("merge main",))

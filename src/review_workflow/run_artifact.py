@@ -37,7 +37,6 @@ PACKET_ARTIFACT_NAME = "review-run.json"
 USAGE_ARTIFACT_NAME = "usage.json"
 DISPOSITIONS_NAME = "dispositions.json"
 GITHUB_PR_PUBLICATION_LEVEL = "level_2_github_pr"
-GITHUB_RECORD_PUBLICATION_LEVEL = "level_1_github_record"
 LOCAL_PUBLICATION_LEVEL = "level_0_local"
 DECLINE_SCHEMA_VERSION = 1
 

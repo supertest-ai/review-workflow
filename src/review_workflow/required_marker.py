@@ -10,8 +10,8 @@ CANDIDATE_RE = re.compile(
 )
 DECLARATION_RE = re.compile(
     r"^[ \t]*<!-- review-workflow-cache-required:v1 "
-    r"head=([a-f0-9]{40}) tree=([a-f0-9]{40}) base=([a-f0-9]{40}) task=([a-f0-9]{8}) "
-    r"packet=([a-f0-9]{64}) -->[ \t]*$",
+    r"head=(?P<head>[a-f0-9]{40}) tree=(?P<tree>[a-f0-9]{40}) base=(?P<base>[a-f0-9]{40}) "
+    r"task=(?P<task>[a-f0-9]{8}) packet=(?P<packet>[a-f0-9]{64}) -->[ \t]*$",
     re.MULTILINE,
 )
 _FIELDS = ("head", "tree", "base", "task", "packet")
@@ -28,10 +28,10 @@ def parse(body: str) -> dict[str, str] | None:
     candidates = CANDIDATE_RE.findall(body)
     if not candidates:
         return None
-    matches = DECLARATION_RE.findall(body)
+    matches = list(DECLARATION_RE.finditer(body))
     if len(candidates) != 1 or len(matches) != 1:
         raise ValueError("expected one well-formed required-cache declaration")
-    return dict(zip(_FIELDS, matches[0], strict=True))
+    return matches[0].groupdict()
 
 
 def _main(argv: list[str]) -> int:

@@ -967,16 +967,6 @@ def _pull_reviews(repo: str, pr_number: int) -> tuple[dict[str, Any], ...]:
     )
 
 
-def _pull_claude_approval_statuses(
-    repo: str, commits: tuple[ReviewCommit, ...]
-) -> tuple[dict[str, Any], ...]:
-    return tuple(
-        status
-        for status in _pull_review_approval_statuses(repo, commits)
-        if str(status.get("context") or "") == REVIEW_VERDICT_STATUS_CONTEXT
-    )
-
-
 def _pull_review_approval_statuses(
     repo: str, commits: tuple[ReviewCommit, ...]
 ) -> tuple[dict[str, Any], ...]:
@@ -1474,7 +1464,9 @@ def verify_declared_pr_native_authority(
     if len(declarations) != 1 or len(candidates) != 1:
         return AuthorityVerification("invalid", "required packet declaration is malformed")
     # Constraint: scripts/ci-review-cache-recovery.sh compares the declared tree with the head's own tree, so this check leaves it out.
-    declared_head, _declared_tree, base_sha, task_hash, packet_sha256 = declarations[0].groups()
+    declared_head, base_sha, task_hash, packet_sha256 = declarations[0].group(
+        "head", "base", "task", "packet"
+    )
     if declared_head != head_sha:
         return AuthorityVerification("invalid", "required packet declaration is stale")
     if comments is None:
