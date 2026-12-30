@@ -1513,6 +1513,25 @@ def test_local_run_rejects_unpushed_local_head(monkeypatch, tmp_path) -> None:
     assert "remote1234567890" in result.output
 
 
+@pytest.mark.parametrize("mismatch", ["local-head", "pr-tree"])
+def test_a_review_refuses_code_other_than_the_head_it_names(
+    monkeypatch, tmp_path, mismatch: str
+) -> None:
+    repo = _checkout(tmp_path, monkeypatch)
+    head = _head(repo)
+    parent = repo.run("rev-parse", "HEAD~1").stdout.strip()
+    tree = repo.run("rev-parse", "HEAD^{tree}").stdout.strip()
+    parent_tree = repo.run("rev-parse", "HEAD~1^{tree}").stdout.strip()
+
+    with pytest.raises(click.ClickException):
+        cli._resolve_review_target(
+            pr_number=1648 if mismatch == "pr-tree" else None,
+            head_sha=parent if mismatch == "local-head" else head,
+            base_ref="origin/main",
+            reviewed_tree=parent_tree if mismatch == "pr-tree" else tree,
+        )
+
+
 def test_default_local_review_dir_creates_unique_runs_under_stable_scope(tmp_path) -> None:
     first = cli._default_local_review_dir(
         repo="supertest-ai/supertest",

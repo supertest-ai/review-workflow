@@ -2225,47 +2225,16 @@ def _execute_local_review(
     tried_rungs: set[ladder.Rung] = {rung} if rung is not None else set()
     resolved_repo = _resolve_repo(repo)
     reviewed_tree = _reviewed_tree(tree_sha_arg)
-    local_head = _git_output(["rev-parse", "HEAD"]).strip()
-    if local_head and local_head != head_sha_arg:
-        raise click.ClickException(
-            "Local HEAD does not match --head; refusing to review stale code. "
-            f"local={local_head[:12]} --head={head_sha_arg[:12]}. Check out the "
-            "expected SHA before invoking, or update --head."
-        )
-    head_sha = head_sha_arg
-    target: ReviewTarget
-    if pr_number is not None:
-        target = PrTarget(pr_number=pr_number, head_sha=head_sha, base_ref=base_ref)
-        pushed_tree = _git_output(["rev-parse", f"{head_sha}^{{tree}}"]).strip()
-        if pushed_tree and pushed_tree != reviewed_tree:
-            raise click.ClickException(
-                f"The index does not match the tree of PR #{pr_number}'s head "
-                f"{head_sha[:12]}. Commit and push staged work, or review the branch "
-                "without --pr."
-            )
-    else:
-        resolved_base_sha = _resolve_base_sha(base_ref)
-        branch_name = _git_output(["branch", "--show-current"]).strip()
-        if branch_name:
-            target = BranchTarget(
-                branch=branch_name,
-                target_id=(
-                    f"branch-{_safe_target_part(branch_name)}"
-                    f"-{_safe_target_part(resolved_base_sha[:12])}"
-                ),
-                base_sha=resolved_base_sha,
-            )
-        else:
-            target = BranchTarget(
-                branch="(explicit-shas)",
-                target_id=f"diff-{resolved_base_sha[:12]}-{reviewed_tree[:12]}",
-                base_sha=resolved_base_sha,
-            )
-
+    target = _resolve_review_target(
+        pr_number=pr_number,
+        head_sha=head_sha_arg,
+        base_ref=base_ref,
+        reviewed_tree=reviewed_tree,
+    )
     manifest = _acquire_local_packet(
         repo=resolved_repo,
         target=target,
-        head_sha=head_sha,
+        head_sha=head_sha_arg,
         reviewed_tree=reviewed_tree,
         event_action=event_action,
         packet_dir=packet_dir,
@@ -2282,16 +2251,13 @@ def _execute_local_review(
         antigravity_bin=antigravity_bin,
     )
     if command_exit:
-        manifest.review_origin = "ci" if os.environ.get("GITHUB_ACTIONS") == "true" else "local"
-        (packet_dir / "manifest.json").write_text(
-            manifest.model_dump_json(indent=2, exclude_unset=True)
-        )
-        _, validation_json = _finalize_and_echo_scripted_review(
+        _exit_after_failed_command_specialists(
+            command_exit,
+            manifest=manifest,
             packet_dir=packet_dir,
             json_output=json_output,
             markdown_output=markdown_output,
         )
-        _exit(command_exit, detail=_validation_pointer(validation_json))
     if rung is not None and manifest.kind != "none":
         claude_bin, codex_bin, antigravity_bin = _prepare_driver_bins(
             rung.driver,
@@ -2341,23 +2307,96 @@ def _execute_local_review(
         json_output=json_output,
         markdown_output=markdown_output,
     )
-    summary = result.summary
     exit_code = review_exit or result.exit_code
     if exit_code:
-        quota_block = (
-            None
-            if exit_code == EXIT_TRUST_VIOLATION or rung is None
-            else driver_quota.active_block(rung.driver, state_dir=driver_quota.state_dir())
+        _exit_after_failed_review(
+            exit_code,
+            rung=rung,
+            manifest=manifest,
+            packet_dir=packet_dir,
+            validation_json=validation_json,
         )
-        if quota_block is not None:
-            _hand_off_to_in_session_review(
-                block=quota_block,
-                manifest=manifest,
-                packet_dir=packet_dir,
-                detail=_validation_pointer(validation_json),
+    return result.summary
+
+
+def _resolve_review_target(
+    *, pr_number: int | None, head_sha: str, base_ref: str, reviewed_tree: str
+) -> ReviewTarget:
+    local_head = _git_output(["rev-parse", "HEAD"]).strip()
+    if local_head and local_head != head_sha:
+        raise click.ClickException(
+            "Local HEAD does not match --head; refusing to review stale code. "
+            f"local={local_head[:12]} --head={head_sha[:12]}. Check out the "
+            "expected SHA before invoking, or update --head."
+        )
+    if pr_number is not None:
+        pushed_tree = _git_output(["rev-parse", f"{head_sha}^{{tree}}"]).strip()
+        if pushed_tree and pushed_tree != reviewed_tree:
+            raise click.ClickException(
+                f"The index does not match the tree of PR #{pr_number}'s head "
+                f"{head_sha[:12]}. Commit and push staged work, or review the branch "
+                "without --pr."
             )
-        _exit(exit_code, detail=_validation_pointer(validation_json))
-    return summary
+        return PrTarget(pr_number=pr_number, head_sha=head_sha, base_ref=base_ref)
+    resolved_base_sha = _resolve_base_sha(base_ref)
+    branch_name = _git_output(["branch", "--show-current"]).strip()
+    if branch_name:
+        return BranchTarget(
+            branch=branch_name,
+            target_id=(
+                f"branch-{_safe_target_part(branch_name)}"
+                f"-{_safe_target_part(resolved_base_sha[:12])}"
+            ),
+            base_sha=resolved_base_sha,
+        )
+    return BranchTarget(
+        branch="(explicit-shas)",
+        target_id=f"diff-{resolved_base_sha[:12]}-{reviewed_tree[:12]}",
+        base_sha=resolved_base_sha,
+    )
+
+
+def _exit_after_failed_command_specialists(
+    command_exit: int,
+    *,
+    manifest: local_packet.PacketManifest,
+    packet_dir: Path,
+    json_output: Path | None,
+    markdown_output: Path | None,
+) -> NoReturn:
+    manifest.review_origin = "ci" if os.environ.get("GITHUB_ACTIONS") == "true" else "local"
+    (packet_dir / "manifest.json").write_text(
+        manifest.model_dump_json(indent=2, exclude_unset=True)
+    )
+    _, validation_json = _finalize_and_echo_scripted_review(
+        packet_dir=packet_dir,
+        json_output=json_output,
+        markdown_output=markdown_output,
+    )
+    _exit(command_exit, detail=_validation_pointer(validation_json))
+
+
+def _exit_after_failed_review(
+    exit_code: int,
+    *,
+    rung: ladder.Rung | None,
+    manifest: local_packet.PacketManifest,
+    packet_dir: Path,
+    validation_json: Path,
+) -> NoReturn:
+    quota_block = (
+        None
+        if exit_code == EXIT_TRUST_VIOLATION or rung is None
+        else driver_quota.active_block(rung.driver, state_dir=driver_quota.state_dir())
+    )
+    if quota_block is not None:
+        _hand_off_to_in_session_review(
+            block=quota_block,
+            manifest=manifest,
+            packet_dir=packet_dir,
+            detail=_validation_pointer(validation_json),
+        )
+    _exit(exit_code, detail=_validation_pointer(validation_json))
 
 
 @scripted.command(
