@@ -47,8 +47,8 @@ class ValidationIssue(BaseModel):
     path: str
 
 
-class DismissedFinding(BaseModel):
-    """A finding the author answered, and why.
+class DeclinedFinding(BaseModel):
+    """A finding the author declined, and why.
 
     Attrs:
         recorded_at: set only for an answer recorded after its run finished.
@@ -63,7 +63,6 @@ class DismissedFinding(BaseModel):
 class RunCounts(BaseModel):
     finding_count: int
     blocking_count: int
-    dismissal_count: int
     missing_result_count: int
     malformed_result_count: int
     specialist_count: int
@@ -148,7 +147,6 @@ class ReviewRun(BaseModel):
     counts: RunCounts
     specialists: list[SpecialistRunEntry]
     findings: list[NormalizedFinding]
-    dismissed_findings: list[DismissedFinding]
     errors: list[ValidationIssue]
     warnings: list[ValidationIssue]
     triage: TriageAudit | None = None
@@ -169,8 +167,7 @@ class LedgerEntry:
     review_tree_sha: str | None = None
     branch_base_sha: str | None = None
     findings: tuple[NormalizedFinding, ...] = ()
-    dismissed_findings: tuple[DismissedFinding, ...] = ()
-    dispositions: tuple[DismissedFinding, ...] = ()
+    dispositions: tuple[DeclinedFinding, ...] = ()
 
     @property
     def reviewed_oid(self) -> str:
@@ -438,7 +435,6 @@ def build_review_run(
     completed_at: str | None = None,
 ) -> ReviewRun:
     findings = summary.findings
-    dismissed_findings = summary.dismissed_findings
     specialists = _specialists(summary)
     run = ReviewRun(
         schema_version=SCHEMA_VERSION,
@@ -467,12 +463,10 @@ def build_review_run(
         counts=_counts(
             summary,
             findings=findings,
-            dismissed_findings=dismissed_findings,
             specialists=specialists,
         ),
         specialists=specialists,
         findings=findings,
-        dismissed_findings=dismissed_findings,
         errors=summary.errors,
         warnings=summary.warnings,
     )
@@ -602,14 +596,13 @@ def _ledger_entry(run: ReviewRun, path: Path) -> LedgerEntry:
         review_tree_sha=run.review_tree_sha,
         branch_base_sha=run.branch_base_sha,
         findings=tuple(run.findings),
-        dismissed_findings=tuple(run.dismissed_findings),
         dispositions=tuple(load_dispositions(reviewed_oid_dir_for(path))),
     )
 
 
 def recorded_declines(
     *, target: object, branch: str | None, ledger_root: Path
-) -> list[tuple[str, DismissedFinding]]:
+) -> list[tuple[str, DeclinedFinding]]:
     paths = (
         sorted(ledger_root.glob(f"pr-*/*/*/{PACKET_ARTIFACT_NAME}"))
         if branch
@@ -625,7 +618,7 @@ def recorded_declines(
             if run.target_type != "branch" or run.branch != branch:
                 continue
         reviewed_dirs.add(reviewed_oid_dir_for(path))
-    declines: list[tuple[str, DismissedFinding]] = []
+    declines: list[tuple[str, DeclinedFinding]] = []
     for reviewed_dir in sorted(reviewed_dirs):
         try:
             answers = load_dispositions(reviewed_dir)
@@ -640,10 +633,10 @@ def reviewed_oid_dir_for(ledger_artifact_path: Path) -> Path:
 
 
 class Dispositions(BaseModel):
-    dispositions: list[DismissedFinding]
+    dispositions: list[DeclinedFinding]
 
 
-def load_dispositions(reviewed_dir: Path) -> list[DismissedFinding]:
+def load_dispositions(reviewed_dir: Path) -> list[DeclinedFinding]:
     try:
         text = (reviewed_dir / DISPOSITIONS_NAME).read_text()
     except FileNotFoundError:
@@ -657,13 +650,13 @@ def record_disposition(
     finding_id: str,
     reason: str,
     finding: NormalizedFinding,
-) -> list[DismissedFinding]:
+) -> list[DeclinedFinding]:
     reviewed_dir = reviewed_oid_dir_for(ledger_artifact_path)
     if not reviewed_dir.is_dir():
         raise FileNotFoundError(reviewed_dir)
     dispositions = [item for item in load_dispositions(reviewed_dir) if item.id != finding_id]
     dispositions.append(
-        DismissedFinding(id=finding_id, rationale=reason, recorded_at=_now_utc(), finding=finding)
+        DeclinedFinding(id=finding_id, rationale=reason, recorded_at=_now_utc(), finding=finding)
     )
     payload = Dispositions(dispositions=dispositions).model_dump_json(indent=2, exclude_unset=True)
     _write_atomically(reviewed_dir / DISPOSITIONS_NAME, payload)
@@ -693,7 +686,6 @@ def _fingerprint_payload(summary: ValidationReport) -> dict[str, object]:
         "verdict": summary.verdict,
         "specialists": dumped(_specialists(summary)),
         "findings": dumped(summary.findings),
-        "dismissed_findings": dumped(summary.dismissed_findings),
         "missing_results": summary.missing_results,
         "malformed_results": summary.malformed_results,
         "errors": dumped(summary.errors),
@@ -709,7 +701,6 @@ def _counts(
     summary: ValidationReport,
     *,
     findings: list[NormalizedFinding],
-    dismissed_findings: list[DismissedFinding],
     specialists: list[SpecialistRunEntry],
 ) -> RunCounts:
     by_priority = Counter(finding.priority for finding in findings)
@@ -719,7 +710,6 @@ def _counts(
     return RunCounts(
         finding_count=summary.finding_count or len(findings),
         blocking_count=summary.blocking_count,
-        dismissal_count=summary.dismissal_count or len(dismissed_findings),
         missing_result_count=len(summary.missing_results),
         malformed_result_count=len(summary.malformed_results),
         specialist_count=len(specialists),

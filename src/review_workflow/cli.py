@@ -1298,14 +1298,6 @@ def _github_file_status(raw_status: str) -> str:
     show_default=True,
     help="Print the summary as Markdown or as JSON.",
 )
-@click.option(
-    "--dismiss-finding",
-    "dismiss_finding",
-    multiple=True,
-    callback=lambda _ctx, _param, value: _parse_dismissal_options(value),
-    metavar="ID:REASON",
-    help="Dismiss a finding in this packet, with the reason. Repeat for more findings.",
-)
 def local_finalize_command(
     *,
     packet_dir: Path,
@@ -1313,7 +1305,6 @@ def local_finalize_command(
     json_output: Path | None,
     markdown_output: Path | None,
     output_format: str,
-    dismiss_finding: tuple[local_validate.Dismissal, ...],
 ) -> None:
     validation_json = validation_json or packet_dir / "local-validation.json"
     result = _finalize_local_review(
@@ -1321,7 +1312,6 @@ def local_finalize_command(
         validation_json=validation_json,
         json_output=json_output,
         markdown_output=markdown_output,
-        dismissals=dismiss_finding,
     )
     if result.summary is None:
         click.echo(result.report.model_dump_json(indent=2, exclude_unset=True))
@@ -1379,7 +1369,6 @@ def _finalize_local_review(
     validation_json: Path | None = None,
     json_output: Path | None = None,
     markdown_output: Path | None = None,
-    dismissals: tuple[local_validate.Dismissal, ...] = (),
 ) -> FinalizeResult:
     validation_json = validation_json or packet_dir / "local-validation.json"
     json_output = json_output or packet_dir / "local-summary.json"
@@ -1389,7 +1378,7 @@ def _finalize_local_review(
     if decline_failure is not None:
         json_output.unlink(missing_ok=True)
         markdown_output.unlink(missing_ok=True)
-    report = decline_failure or local_validate.validate_packet(packet_dir, dismissals=dismissals)
+    report = decline_failure or local_validate.validate_packet(packet_dir)
     validation_payload = report.model_dump_json(indent=2, exclude_unset=True)
     validation_json.parent.mkdir(parents=True, exist_ok=True)
     validation_json.write_text(validation_payload)
@@ -1409,7 +1398,6 @@ def _finalize_local_review(
         packet_dir=packet_dir,
         json_output=json_output,
         markdown_output=markdown_output,
-        dismissals=dismissals,
         ledger_root=ledger_root,
     )
     review_run = summary.review_run
@@ -1443,15 +1431,6 @@ def _review_run_uploader() -> Path | None:
 
 def _validation_pointer(validation_json: Path | None) -> str | None:
     return None if validation_json is None else f"See {validation_json}"
-
-
-def _parse_dismissal_options(values: tuple[str, ...]) -> tuple[local_validate.Dismissal, ...]:
-    dismissals: list[local_validate.Dismissal] = []
-    for raw_value in values:
-        if not raw_value.strip():
-            raise click.BadParameter("must use finding-id:rationale")
-        dismissals.append(local_validate.RawDismissal(raw=raw_value.strip()))
-    return tuple(dismissals)
 
 
 @local.command(
@@ -1560,9 +1539,7 @@ def local_validate_command(
     packet_dir: Path,
     json_output: Path | None,
 ) -> None:
-    report = local_validate.validate_packet(
-        packet_dir, dismissals=local_summary.packet_dismissals(packet_dir)
-    )
+    report = local_validate.validate_packet(packet_dir)
     payload = report.model_dump_json(indent=2, exclude_unset=True)
     if json_output is not None:
         json_output.write_text(payload)
@@ -1913,14 +1890,6 @@ def _local_run_next_step_hint(
     default=None,
     help="Also write the summary as Markdown to this file.",
 )
-@click.option(
-    "--dismiss-finding",
-    "dismiss_finding",
-    multiple=True,
-    callback=lambda _ctx, _param, value: _parse_dismissal_options(value),
-    metavar="ID:REASON",
-    help="Dismiss a finding in this packet, with the reason. Repeat for more findings.",
-)
 def local_run_command(
     *,
     repo: str | None,
@@ -1939,7 +1908,6 @@ def local_run_command(
     antigravity_bin: str,
     json_output: Path | None,
     markdown_output: Path | None,
-    dismiss_finding: tuple[local_validate.Dismissal, ...],
 ) -> None:
     resolved_repo = resolve_repository(repo)
     resolved = _resolve_local_run_or_fail(
@@ -1986,7 +1954,6 @@ def local_run_command(
             triage_enabled=triage_enabled,
             json_output=json_output,
             markdown_output=markdown_output,
-            dismiss_finding=dismiss_finding,
         )
     hint = _local_run_next_step_hint(summary, pr_number=resolved.pr_number)
     if hint:
@@ -2245,7 +2212,6 @@ def _execute_local_review(
     triage_enabled: bool,
     json_output: Path | None,
     markdown_output: Path | None,
-    dismiss_finding: tuple[local_validate.Dismissal, ...],
     antigravity_bin: str = "agy",
 ) -> local_summary.LocalSummary | None:
     models = _load_ladder()
@@ -2324,7 +2290,6 @@ def _execute_local_review(
             packet_dir=packet_dir,
             json_output=json_output,
             markdown_output=markdown_output,
-            dismissals=dismiss_finding,
         )
         _exit(command_exit, detail=_validation_pointer(validation_json))
     if rung is not None and manifest.kind != "none":
@@ -2375,7 +2340,6 @@ def _execute_local_review(
         packet_dir=packet_dir,
         json_output=json_output,
         markdown_output=markdown_output,
-        dismissals=dismiss_finding,
     )
     summary = result.summary
     exit_code = review_exit or result.exit_code
@@ -2623,7 +2587,6 @@ def _finalize_and_echo_scripted_review(
     packet_dir: Path,
     json_output: Path | None,
     markdown_output: Path | None,
-    dismissals: tuple[local_validate.Dismissal, ...],
 ) -> tuple[FinalizeResult, Path]:
     validation_json = packet_dir / "local-validation.json"
     result = _finalize_local_review(
@@ -2631,7 +2594,6 @@ def _finalize_and_echo_scripted_review(
         validation_json=validation_json,
         json_output=json_output or packet_dir / "local-summary.json",
         markdown_output=markdown_output or packet_dir / "local-summary.md",
-        dismissals=dismissals,
     )
     if result.summary is None:
         click.echo(result.report.model_dump_json(indent=2, exclude_unset=True))
@@ -2924,7 +2886,7 @@ def _run_command_specialists(
 
 
 def _command_declines(
-    declines: list[tuple[str, run_artifact.DismissedFinding]], name: str
+    declines: list[tuple[str, run_artifact.DeclinedFinding]], name: str
 ) -> list[dict[str, object]]:
     return [
         {

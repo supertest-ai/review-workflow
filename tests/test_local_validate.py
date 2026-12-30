@@ -15,15 +15,13 @@ from conftest import (
     thread_item,
     write_manifest,
 )
-from review_workflow import diff_findings, local_summary, local_validate, run_artifact
-from review_workflow.follow_up import FollowUpAnswer, FollowUpDecision
+from review_workflow import local_summary, local_validate, run_artifact
+from review_workflow.follow_up import FollowUpAnswer
 from review_workflow.local_packet import (
-    PacketManifest,
     PriorFinding,
     PriorReviewContext,
 )
 from review_workflow.renderers import github_pr
-from review_workflow.routing import DiffRuleConfig
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -112,39 +110,6 @@ def test_validate_follow_up_rejects_missing_expected_decision(follow_up_packet) 
     assert report.valid is False
     assert report.verdict == "changes-requested"
     assert [item.item_id for item in report.follow_up_unresolved] == ["T1"]
-
-
-def test_dismissing_a_diff_rule_finding_keeps_an_unresolved_follow_up_rejected(tmp_path) -> None:
-    packet_dir, results_dir = _follow_up_packet(tmp_path)
-    manifest = PacketManifest.model_validate_json((packet_dir / "manifest.json").read_text())
-    manifest.diff_rule_findings = diff_findings.findings(
-        "+++ b/svc/moon.yml\n@@ -1 +1 @@\n-cmd --cpus 2\n+cmd --cpus 4\n",
-        [DiffRuleConfig(paths=("*/moon.yml",), pattern=r"--cpus\s+\S+", title="W", issue="I")],
-    )
-    write_manifest(manifest)
-    _write_follow_up_context(packet_dir, ["T1"])
-    _write_follow_up_result(
-        results_dir,
-        FollowUpAnswer(
-            verdict="changes-requested",
-            overall_assessment="Still broken.",
-            resolved_item_ids=[],
-            unresolved=[FollowUpDecision(item_id="T1", reason="Still broken.")],
-            needs_full_review=[],
-        ),
-    )
-
-    report = local_validate.validate_packet(
-        packet_dir,
-        dismissals=(
-            local_validate.ResolvedDismissal(
-                id=manifest.diff_rule_findings[0].id, rationale="Measured."
-            ),
-        ),
-    )
-
-    assert report.dismissal_count == 1
-    assert report.verdict == "changes-requested"
 
 
 def test_validate_follow_up_rejects_malformed_context(tmp_path) -> None:
@@ -399,17 +364,8 @@ def test_batched_clarity_results_stay_distinct_while_findings_record_clarity(tmp
         ("clarity", "clarity:a.py:4:1"),
         ("clarity", "clarity:b.py:9:1"),
     ]
-    summary = local_summary.summarize_packet(
-        packet_dir,
-        dismissals=(
-            local_validate.ResolvedDismissal(
-                id="clarity:a.py:4:1", rationale="term is defined in package docstring"
-            ),
-        ),
-    )
+    summary = local_summary.summarize_packet(packet_dir)
     assert sorted(local_summary._specialist_results(summary)) == ["clarity--1", "clarity--2"]
-    assert [item.id for item in summary.findings] == ["clarity:b.py:9:1"]
-    assert "| clarity | `b.py:9`" in summary.markdown
 
 
 @pytest.fixture(scope="module")

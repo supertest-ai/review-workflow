@@ -14,7 +14,7 @@ from review_workflow.classify import (
 from review_workflow.local_packet import DEFAULT_PACKET_DIR, PacketManifest, ReviewDecisionRecord
 from review_workflow.planning import declined_prior_findings
 from review_workflow.routing import CLARITY, specialist_of
-from review_workflow.run_artifact import DismissedFinding, ReviewRun, ValidationIssue
+from review_workflow.run_artifact import ReviewRun, ValidationIssue
 
 
 class ParsedSpecialistResult(BaseModel):
@@ -24,20 +24,6 @@ class ParsedSpecialistResult(BaseModel):
     source_result_file: str
     status: Literal["unparseable", "cannot_review", "findings", "no_issues"]
     reason: str | None = None
-
-
-@dataclass(frozen=True)
-class RawDismissal:
-    raw: str
-
-
-@dataclass(frozen=True)
-class ResolvedDismissal:
-    id: str
-    rationale: str
-
-
-Dismissal = RawDismissal | ResolvedDismissal
 
 
 class _PacketIdentity(BaseModel):
@@ -83,8 +69,6 @@ class _Outcome(BaseModel):
 
 
 class ValidationReport(_PacketIdentity, _Outcome):
-    dismissed_findings: list[DismissedFinding]
-    dismissal_count: int
     valid: bool
     review_run: ReviewRun | None = None
     skipped_specialists: dict[str, str] = {}
@@ -151,11 +135,7 @@ def snapshot_declines(packet_dir: Path, *, ledger_root: Path) -> ValidationRepor
     return None
 
 
-def validate_packet(
-    packet_dir: Path = DEFAULT_PACKET_DIR,
-    *,
-    dismissals: tuple[Dismissal, ...] = (),
-) -> ValidationReport:
+def validate_packet(packet_dir: Path = DEFAULT_PACKET_DIR) -> ValidationReport:
     manifest_path = packet_dir / "manifest.json"
     if not manifest_path.exists():
         return _invalid_report(
@@ -198,15 +178,12 @@ def validate_packet(
     report = ValidationReport(
         **_base_report(manifest).model_dump(exclude_unset=True),
         **outcome.model_dump(exclude_unset=True),
-        dismissed_findings=[],
-        dismissal_count=0,
         valid=False,
     )
 
     skipped = _skipped_specialists(packet_dir, manifest)
     if skipped:
         report.skipped_specialists = skipped
-    report = _apply_dismissals(report, dismissals=dismissals, packet_dir=packet_dir)
     if evidence_incomplete(report):
         report.verdict = None
     report.valid = report.verdict == "approve"
@@ -491,137 +468,6 @@ def _validate_follow_up_packet(packet_dir: Path, manifest: PacketManifest) -> _O
     )
 
 
-def _apply_dismissals(
-    report: ValidationReport,
-    *,
-    dismissals: tuple[Dismissal, ...],
-    packet_dir: Path,
-) -> ValidationReport:
-    if not dismissals:
-        return report
-
-    findings = report.findings
-    by_id = {finding.id: finding for finding in findings}
-    dismissed_ids: set[str] = set()
-    dismissed_findings: list[DismissedFinding] = []
-    errors = report.errors
-
-    for dismissal in dismissals:
-        resolved = _resolve_dismissal(dismissal, finding_ids=tuple(by_id))
-        if resolved is None:
-            raw = dismissal.raw if isinstance(dismissal, RawDismissal) else dismissal.id
-            errors.append(
-                _error(
-                    "dismissal.finding_id.unknown",
-                    f"Dismissed finding id `{raw}` was not found in this packet.",
-                    packet_dir / "manifest.json",
-                )
-            )
-            continue
-        finding_id, rationale = resolved
-        if not rationale:
-            errors.append(
-                _error(
-                    "dismissal.rationale.empty",
-                    f"Dismissed finding id `{finding_id}` must include a non-empty rationale.",
-                    packet_dir / "manifest.json",
-                )
-            )
-            continue
-        finding = by_id.get(finding_id)
-        if finding is None:
-            errors.append(
-                _error(
-                    "dismissal.finding_id.unknown",
-                    f"Dismissed finding id `{finding_id}` was not found in this packet.",
-                    packet_dir / "manifest.json",
-                )
-            )
-            continue
-        if finding_id in dismissed_ids:
-            errors.append(
-                _error(
-                    "dismissal.finding_id.duplicate",
-                    f"Dismissed finding id `{finding_id}` was provided more than once.",
-                    packet_dir / "manifest.json",
-                )
-            )
-            continue
-        dismissed_ids.add(finding_id)
-        dismissed_findings.append(
-            DismissedFinding(id=finding_id, rationale=rationale, finding=finding)
-        )
-
-    if dismissed_ids:
-        active_findings = [finding for finding in findings if finding.id not in dismissed_ids]
-        report.findings = active_findings
-        report.finding_count = len(active_findings)
-        report.blocking_count = sum(1 for finding in active_findings if finding.blocking)
-        _remove_dismissed_from_specialist_results(report, dismissed_ids=dismissed_ids)
-
-    report.dismissed_findings = dismissed_findings
-    report.dismissal_count = len(dismissed_findings)
-    if (
-        report.status == "complete"
-        and not report.blocking_count
-        and not report.missing_results
-        and not report.malformed_results
-    ):
-        report.verdict = (
-            _follow_up_verdict(
-                report.follow_up_result,
-                unresolved=report.follow_up_unresolved,
-                needs_full_review=report.follow_up_needs_full_review,
-                validation_errors=report.follow_up_validation_errors,
-            )
-            if report.packet_kind == "follow_up"
-            else "approve"
-        )
-    return report
-
-
-def _resolve_dismissal(
-    dismissal: Dismissal,
-    *,
-    finding_ids: tuple[str, ...],
-) -> tuple[str, str] | None:
-    if isinstance(dismissal, ResolvedDismissal):
-        finding_id = dismissal.id.strip()
-        if not finding_id:
-            return None
-        return finding_id, dismissal.rationale.strip()
-    raw = dismissal.raw
-    finding_id = _longest_matching_finding_id(raw, finding_ids=finding_ids)
-    if finding_id is None:
-        return None
-    if raw == finding_id:
-        return finding_id, ""
-    return finding_id, raw[len(finding_id) + 1 :].strip()
-
-
-def _longest_matching_finding_id(
-    raw: str,
-    *,
-    finding_ids: tuple[str, ...],
-) -> str | None:
-    match: str | None = None
-    for finding_id in finding_ids:
-        if raw != finding_id and not raw.startswith(f"{finding_id}:"):
-            continue
-        if match is None or len(finding_id) > len(match):
-            match = finding_id
-    return match
-
-
-def _remove_dismissed_from_specialist_results(
-    report: ValidationReport,
-    *,
-    dismissed_ids: set[str],
-) -> None:
-    for data in (report.specialist_results or {}).values():
-        data.findings = [finding for finding in data.findings if finding.id not in dismissed_ids]
-
-
 def _follow_up_verdict(
     result: follow_up.FollowUpAnswer | None,
     *,
@@ -785,8 +631,6 @@ def _invalid_report(
         findings=[],
         finding_count=0,
         blocking_count=0,
-        dismissed_findings=[],
-        dismissal_count=0,
     )
 
 

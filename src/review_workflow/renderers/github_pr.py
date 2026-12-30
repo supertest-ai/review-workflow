@@ -22,7 +22,6 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from review_workflow.follow_up import DecidedThread
-    from review_workflow.run_artifact import DismissedFinding
 
 SUMMARY_PREFIX = "<!-- claude-review-summary -->"
 PRIORITY_RANK = {"P0": 4, "P1": 3, "P2": 2, "P3": 1}
@@ -77,7 +76,6 @@ def build_summary(
     skipped: int,
     unposted: list[UnpostedFinding],
     failed: list[str],
-    dismissed_findings: tuple[DismissedFinding, ...] = (),
     synthesis: dict[str, Any] | None = None,
     source: str = "remote",
     from_cache: bool = False,
@@ -117,8 +115,7 @@ def build_summary(
             "",
             (
                 f"Verdict: **{verdict}**. "
-                f"{blocking_count} blocking finding(s), {len(findings)} active finding(s), "
-                f"{len(dismissed_findings)} dismissed finding(s)."
+                f"{blocking_count} blocking finding(s), {len(findings)} finding(s) in total."
             ),
         ]
     )
@@ -163,10 +160,6 @@ def build_summary(
             *finding_rows(findings, blocking=False),
         ]
     )
-    if dismissed_findings:
-        lines.extend(
-            ["", "### Dismissed Findings", "", *dismissed_finding_rows(dismissed_findings)]
-        )
     if missing or unparseable or failed:
         lines.extend(["", "### Aggregation Issues", ""])
         for specialist in missing:
@@ -252,7 +245,6 @@ def publish(
     findings: tuple[Finding, ...],
     missing: list[str],
     unparseable: list[str],
-    dismissed_findings: tuple[DismissedFinding, ...] = (),
     synthesis: dict[str, Any] | None = None,
     source: str = "remote",
     from_cache: bool = False,
@@ -325,7 +317,6 @@ def publish(
         skipped=skipped,
         unposted=unposted,
         failed=failed,
-        dismissed_findings=dismissed_findings,
         synthesis=synthesis,
         source=source,
         from_cache=from_cache,
@@ -590,19 +581,6 @@ def finding_rows(findings: tuple[Finding, ...], *, blocking: bool) -> list[str]:
     return rows
 
 
-def dismissed_finding_rows(dismissed_findings: Sequence[DismissedFinding]) -> list[str]:
-    rows = [
-        "| Priority | Specialist | File | Finding | Rationale |",
-        "|---|---|---|---|---|",
-    ]
-    for dismissed in dismissed_findings:
-        finding = dismissed.finding
-        rows.append(
-            f"| {_escape_table_cell(finding.priority)} | {_escape_table_cell(finding.specialist)} | `{_escape_table_cell(finding.file)}:{finding.line}` | {_escape_table_cell(finding.title or finding.issue)} | {_escape_table_cell(dismissed.rationale)} |"
-        )
-    return rows
-
-
 def follow_up_thread_rows(
     *,
     unresolved: tuple[DecidedThread, ...],
@@ -632,10 +610,6 @@ def _follow_up_thread_location(item: DecidedThread) -> str:
     path = item.path or "unknown"
     line = item.line
     return f"`{path}:{line}`" if line else f"`{path}`"
-
-
-def _escape_table_cell(value: object) -> str:
-    return str(value).replace("|", "\\|").replace("\n", " ")
 
 
 def _summary_title(context: RenderContext, source: str) -> str:

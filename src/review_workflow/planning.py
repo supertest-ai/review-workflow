@@ -18,7 +18,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
 
     from review_workflow.extract_result import NormalizedFinding
-    from review_workflow.run_artifact import DismissedFinding, LedgerEntry
+    from review_workflow.run_artifact import DeclinedFinding, LedgerEntry
 
 DiffLoader = Callable[[str, str], tuple[tuple[ReviewChangedFile, ...], tuple[ReviewCommit, ...]]]
 RoutingLoader = Callable[[], LocalConvergenceRouting]
@@ -201,7 +201,7 @@ def _no_baseline(reporter: NoBaselineReporter | None, reason: str) -> None:
 def _prior_findings(artifact: LedgerEntry) -> list[PriorFinding]:
     by_id = {item.id: item for item in artifact.findings}
     dispositions = []
-    for item in (*artifact.dismissed_findings, *artifact.dispositions):
+    for item in artifact.dispositions:
         current = by_id.get(item.id)
         if current is None or (
             current.title == item.finding.title
@@ -215,7 +215,7 @@ def _prior_findings(artifact: LedgerEntry) -> list[PriorFinding]:
     return [*(item for item in opened if item.id not in answered), *declined]
 
 
-def declined_prior_findings(dispositions: Iterable[DismissedFinding]) -> list[PriorFinding]:
+def declined_prior_findings(dispositions: Iterable[DeclinedFinding]) -> list[PriorFinding]:
     findings: list[PriorFinding] = []
     seen: set[str] = set()
     for item in dispositions:

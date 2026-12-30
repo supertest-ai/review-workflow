@@ -8,7 +8,7 @@ from pytest_git_guard import GitSandboxFactory
 from review_workflow import classify, planning, run_artifact
 from review_workflow.classify import ReviewChangedFile, ReviewCommit
 from review_workflow.routing import LocalConvergenceRouting
-from review_workflow.run_artifact import DismissedFinding, LedgerEntry
+from review_workflow.run_artifact import DeclinedFinding, LedgerEntry
 
 _CLI_PATH = "packages/review-workflow/src/review_workflow/cli.py"
 _RUNTIME_FINDING = recorded_finding("runtime", _CLI_PATH, 366, title="Rejected code remains")
@@ -105,7 +105,7 @@ def test_failed_artifact_includes_declined_blocking_owners_and_excludes_clarity_
         valid=False,
         findings=(declined_security, clarity_blocker, command_blocker, advisory_economy),
         dispositions=(
-            DismissedFinding(
+            DeclinedFinding(
                 id=declined_security.id,
                 finding=declined_security,
                 rationale="Caller validates input.",
@@ -416,7 +416,6 @@ def test_the_next_round_keeps_open_and_answered_findings(
     approved: bool, issue_changed: bool
 ) -> None:
     open_finding = recorded_finding("tests", severity="low")
-    dismissed = recorded_finding("runtime", severity="low")
     answered_later = recorded_finding("behavior")
     current = (
         answered_later.model_copy(update={"issue": "A different failure at the same anchor."})
@@ -431,13 +430,8 @@ def test_the_next_round_keeps_open_and_answered_findings(
         status="complete",
         valid=approved,
         findings=(open_finding, current),
-        dismissed_findings=(
-            DismissedFinding(
-                id=dismissed.id, finding=dismissed, rationale="Covered by the caller."
-            ),
-        ),
         dispositions=(
-            DismissedFinding(
+            DeclinedFinding(
                 id=answered_later.id, finding=answered_later, rationale="Intentional behavior."
             ),
         ),
@@ -468,12 +462,10 @@ def test_the_next_round_keeps_open_and_answered_findings(
         return
     assert [(item.id, item.disposition) for item in carried] == [
         (open_finding.id, "open"),
-        (dismissed.id, "declined"),
         (answered_later.id, "declined"),
     ]
     assert [item.rationale for item in carried if item.disposition == "declined"] == [
-        "Covered by the caller.",
-        "Intentional behavior.",
+        "Intentional behavior."
     ]
 
 

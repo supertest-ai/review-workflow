@@ -20,7 +20,6 @@ from conftest import (
 from review_workflow import classify, local_summary, run_artifact
 from review_workflow.follow_up import FollowUpAnswer, FollowUpDecision
 from review_workflow.local_summary import LocalSummary
-from review_workflow.local_validate import ResolvedDismissal
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -63,116 +62,6 @@ def test_summarize_specialist_packet_reports_findings(tmp_path) -> None:
     assert "Missing local coverage" in summary.markdown
     assert _specialist_status(summary, "security") == "no_issues"
     assert _specialist_status(summary, "tests") == "findings"
-
-
-def test_summarize_specialist_packet_approves_when_blocking_finding_dismissed(tmp_path) -> None:
-    packet_dir = tmp_path / "packet"
-    prompts_dir = packet_dir / "prompts"
-    results_dir = packet_dir / "results"
-    prompts_dir.mkdir(parents=True)
-    results_dir.mkdir()
-    write_manifest(
-        packet_manifest(
-            packet_dir,
-            str(prompts_dir / "tests.md"),
-            kind="specialist",
-            mode="first",
-            results_dir=str(results_dir),
-        )
-    )
-    (results_dir / "tests.json").write_text(
-        specialist_answer(
-            finding(
-                "packages/review-workflow/tests/test_cli.py",
-                42,
-                "medium",
-                "The local review path lacks coverage for malformed results.",
-                title="Missing local coverage",
-            )
-        )
-    )
-
-    summary = local_summary.summarize_packet(
-        packet_dir,
-        dismissals=(
-            ResolvedDismissal(
-                id="tests:packages/review-workflow/tests/test_cli.py:42:1",
-                rationale="self-referential test with no signal",
-            ),
-        ),
-    )
-
-    assert summary.verdict == "approve"
-    assert summary.blocking_count == 0
-    assert summary.finding_count == 0
-    assert summary.dismissal_count == 1
-    assert summary.dismissed_findings[0].rationale == "self-referential test with no signal"
-    assert "self-referential test with no signal" in summary.markdown
-
-
-def test_summarize_specialist_packet_keeps_other_blocking_findings_active(tmp_path) -> None:
-    packet_dir = tmp_path / "packet"
-    prompts_dir = packet_dir / "prompts"
-    results_dir = packet_dir / "results"
-    prompts_dir.mkdir(parents=True)
-    results_dir.mkdir()
-    write_manifest(
-        packet_manifest(
-            packet_dir,
-            str(prompts_dir / "tests.md"),
-            kind="specialist",
-            mode="first",
-            results_dir=str(results_dir),
-        )
-    )
-    (results_dir / "tests.json").write_text(
-        specialist_answer(
-            finding(
-                "a.py", 1, "medium", "The first issue is intentionally declined.", title="Declined"
-            ),
-            finding(
-                "b.py", 2, "medium", "The second issue remains actionable.", title="Still active"
-            ),
-        )
-    )
-
-    summary = local_summary.summarize_packet(
-        packet_dir,
-        dismissals=(
-            ResolvedDismissal(id="tests:a.py:1:1", rationale="not actionable for this PR"),
-        ),
-    )
-
-    assert summary.verdict == "changes-requested"
-    assert summary.blocking_count == 1
-    assert [finding.id for finding in summary.findings] == ["tests:b.py:2:2"]
-    assert summary.dismissal_count == 1
-
-
-def test_summarize_specialist_packet_rejects_unknown_dismissal_id(tmp_path) -> None:
-    packet_dir = tmp_path / "packet"
-    prompts_dir = packet_dir / "prompts"
-    results_dir = packet_dir / "results"
-    prompts_dir.mkdir(parents=True)
-    results_dir.mkdir()
-    write_manifest(
-        packet_manifest(
-            packet_dir,
-            str(prompts_dir / "tests.md"),
-            kind="specialist",
-            mode="first",
-            results_dir=str(results_dir),
-        )
-    )
-    (results_dir / "tests.json").write_text(NO_ISSUES)
-
-    summary = local_summary.summarize_packet(
-        packet_dir,
-        dismissals=(ResolvedDismissal(id="tests:missing.py:1:1", rationale="wrong finding"),),
-    )
-
-    assert summary.valid is False
-    assert summary.verdict is None
 
 
 def test_summarize_specialist_packet_marks_missing_results_incomplete(tmp_path) -> None:
@@ -526,38 +415,6 @@ def test_write_summary_run_artifact_records_specialist_metrics(monkeypatch, tmp_
     tests_result = next(item for item in review_run.specialists if item.name == "tests")
     assert tests_result.finding_count == 2
     assert tests_result.blocking_count == 1
-
-
-def test_write_summary_run_artifact_records_dismissed_findings(monkeypatch, tmp_path) -> None:
-    monkeypatch.chdir(tmp_path)
-    packet_dir = tmp_path / "packet"
-    prompts_dir = packet_dir / "prompts"
-    results_dir = packet_dir / "results"
-    prompts_dir.mkdir(parents=True)
-    results_dir.mkdir()
-    write_manifest(
-        packet_manifest(packet_dir, str(prompts_dir / "tests.md"), kind="specialist", mode="first")
-    )
-    (results_dir / "tests.json").write_text(
-        specialist_answer(
-            finding("a.py", 1, "medium", "The issue is intentionally declined.", title="Declined")
-        )
-    )
-
-    summary = local_summary.write_summary(
-        ledger_root=tmp_path / "runs",
-        packet_dir=packet_dir,
-        dismissals=(ResolvedDismissal(id="tests:a.py:1:1", rationale="operator judgment says no"),),
-    )
-
-    review_run = summary.review_run
-
-    assert review_run is not None
-    assert review_run.verdict == "approve"
-    assert review_run.counts.blocking_count == 0
-    assert review_run.counts.dismissal_count == 1
-    assert review_run.dismissed_findings[0].id == "tests:a.py:1:1"
-    assert review_run.dismissed_findings[0].rationale == "operator judgment says no"
 
 
 def test_post_summary_comments_on_pr(monkeypatch, tmp_path) -> None:
@@ -927,65 +784,6 @@ def test_post_summary_posts_local_findings_inline(monkeypatch, tmp_path) -> None
     assert "The output writer is untested." in payload["comments"][0]["body"]
 
 
-def test_post_summary_renders_dismissed_findings_without_inline_comments(
-    monkeypatch, tmp_path
-) -> None:
-    monkeypatch.chdir(tmp_path)
-    calls: list[list[str]] = []
-    packet_dir = tmp_path / "packet"
-    prompts_dir = packet_dir / "prompts"
-    results_dir = packet_dir / "results"
-    prompts_dir.mkdir(parents=True)
-    results_dir.mkdir()
-    write_manifest(
-        packet_manifest(packet_dir, str(prompts_dir / "tests.md"), kind="specialist", mode="first")
-    )
-    (results_dir / "tests.json").write_text(
-        specialist_answer(
-            finding(
-                "scripts/foo.py",
-                12,
-                "medium",
-                "The output writer is untested.",
-                title="Cover output writer",
-            )
-        )
-    )
-
-    def fake_run_gh(args: list[str], **_: object) -> str:
-        calls.append(args)
-        if args[:3] == ["api", "--paginate", "--slurp"]:
-            return "[[]]"
-        return ""
-
-    monkeypatch.setattr(local_summary.github_pr.contract, "run_gh", fake_run_gh)
-
-    local_summary.write_summary(
-        ledger_root=tmp_path / "runs",
-        packet_dir=packet_dir,
-        dismissals=(
-            ResolvedDismissal(
-                id="tests:scripts/foo.py:12:1",
-                rationale="absence test would only mirror implementation",
-            ),
-        ),
-    )
-    summary = local_summary.post_summary(packet_dir, ledger_root=tmp_path / "runs")
-
-    assert summary.verdict == "approve"
-    inline_calls = [
-        call
-        for call in calls
-        if call[:3] == ["api", "--method", "POST"]
-        and ("/pulls/1648/comments" in call[3] or "/pulls/1648/reviews" in call[3])
-    ]
-    assert inline_calls == []
-    pr_comment_calls = [c for c in calls if len(c) >= 2 and c[0] == "pr" and c[1] == "comment"]
-    assert pr_comment_calls, "expected a pr comment call"
-    body = pr_comment_calls[-1][-1]
-    assert "absence test would only mirror implementation" in body
-
-
 @pytest.mark.parametrize("result", [None, "I cannot return NO_ISSUES: missing source."])
 def test_post_summary_never_reuses_approval_over_incomplete_evidence(
     monkeypatch, tmp_path, result: str | None
@@ -1046,65 +844,6 @@ def test_post_summary_never_reuses_approval_over_incomplete_evidence(
     assert summary.valid is False
     assert not any("state=success" in call for call in calls)
     assert not any("/dismissals" in arg for call in calls for arg in call)
-
-
-def test_post_summary_applies_dismissals_to_a_packet_that_kept_its_results(
-    monkeypatch, tmp_path
-) -> None:
-    monkeypatch.chdir(tmp_path)
-    calls: list[list[str]] = []
-    packet_dir = tmp_path / "packet"
-    results_dir = packet_dir / "results"
-    prompts_dir = packet_dir / "prompts"
-    prompts_dir.mkdir(parents=True)
-    results_dir.mkdir()
-    write_manifest(
-        packet_manifest(
-            packet_dir,
-            str(prompts_dir / "tests.md"),
-            kind="specialist",
-            mode="first",
-            results_dir=str(results_dir),
-        )
-    )
-    (results_dir / "tests.json").write_text(
-        specialist_answer(
-            finding(
-                "packages/review-workflow/tests/test_cli.py",
-                42,
-                "medium",
-                "The local review path lacks coverage for malformed results.",
-                title="Missing local coverage",
-            )
-        )
-    )
-
-    def fake_run_gh(args: list[str], **_: object) -> str:
-        calls.append(args)
-        if args[:3] == ["api", "--paginate", "--slurp"]:
-            return "[[]]"
-        return ""
-
-    monkeypatch.setattr(local_summary.github_pr.contract, "run_gh", fake_run_gh)
-
-    local_summary.write_summary(
-        ledger_root=tmp_path / "runs",
-        packet_dir=packet_dir,
-        json_output=packet_dir / "local-summary.json",
-    )
-    summary = local_summary.post_summary(
-        packet_dir,
-        ledger_root=tmp_path / "runs",
-        dismissals=(
-            ResolvedDismissal(
-                id="tests:packages/review-workflow/tests/test_cli.py:42:1",
-                rationale="self-referential test with no signal",
-            ),
-        ),
-    )
-
-    assert summary.verdict == "approve"
-    assert summary.dismissal_count == 1
 
 
 def _write_follow_up_context(packet_dir: Path, item_ids: list[str]) -> None:

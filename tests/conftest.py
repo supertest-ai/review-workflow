@@ -374,8 +374,6 @@ def validation_report(*findings: NormalizedFinding, head_sha: str = "head123") -
         findings=list(findings),
         finding_count=len(findings),
         blocking_count=blocking,
-        dismissed_findings=[],
-        dismissal_count=0,
         valid=not blocking,
     )
 

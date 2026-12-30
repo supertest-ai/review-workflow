@@ -4,7 +4,7 @@ import contextlib
 import subprocess
 from typing import TYPE_CHECKING, Any
 
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import Field, ValidationError
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -38,12 +38,8 @@ class LocalSummary(local_validate.ValidationReport):
     markdown: str = Field(default="", exclude=True)
 
 
-def summarize_packet(
-    packet_dir: Path = DEFAULT_PACKET_DIR,
-    *,
-    dismissals: tuple[local_validate.Dismissal, ...] = (),
-) -> LocalSummary:
-    report = local_validate.validate_packet(packet_dir, dismissals=dismissals)
+def summarize_packet(packet_dir: Path = DEFAULT_PACKET_DIR) -> LocalSummary:
+    report = local_validate.validate_packet(packet_dir)
     return LocalSummary(
         **report.model_dump(exclude_unset=True),
         marker=LOCAL_SUMMARY_MARKER,
@@ -56,10 +52,9 @@ def write_summary(
     packet_dir: Path = DEFAULT_PACKET_DIR,
     json_output: Path | None = None,
     markdown_output: Path | None = None,
-    dismissals: tuple[local_validate.Dismissal, ...] = (),
     ledger_root: Path,
 ) -> LocalSummary:
-    summary = summarize_packet(packet_dir, dismissals=dismissals)
+    summary = summarize_packet(packet_dir)
     saved_summary = None
     with contextlib.suppress(FileNotFoundError, ValidationError):
         saved_summary = LocalSummary.model_validate_json(
@@ -90,17 +85,13 @@ def post_summary(
     packet_dir: Path = DEFAULT_PACKET_DIR,
     *,
     ledger_root: Path,
-    dismissals: tuple[local_validate.Dismissal, ...] | None = None,
     pr_number: int | None = None,
     repo: str | None = None,
     head_sha: str | None = None,
     from_cache: bool = False,
     cache_hash: str | None = None,
 ) -> LocalSummary:
-    summary = summarize_packet(
-        packet_dir,
-        dismissals=dismissals if dismissals is not None else packet_dismissals(packet_dir),
-    )
+    summary = summarize_packet(packet_dir)
     if pr_number is not None:
         summary.pr_number = pr_number
     if repo is not None:
@@ -132,7 +123,6 @@ def _post_summary(
         context=_github_context(summary),
         results=_specialist_results(summary),
         findings=_findings(summary),
-        dismissed_findings=tuple(summary.dismissed_findings),
         missing=summary.missing_results,
         unparseable=summary.malformed_results,
         synthesis=_local_synthesis(summary),
@@ -312,24 +302,6 @@ def _findings(summary: LocalSummary) -> tuple[Finding, ...]:
     return tuple(Finding.from_json(item) for item in summary.findings)
 
 
-class _SavedDismissals(BaseModel):
-    dismissed_findings: list[run_artifact.DismissedFinding]
-
-
-def packet_dismissals(packet_dir: Path) -> tuple[local_validate.Dismissal, ...]:
-    try:
-        saved = (packet_dir / "local-summary.json").read_bytes()
-    except FileNotFoundError:
-        try:
-            saved = (packet_dir / run_artifact.PACKET_ARTIFACT_NAME).read_bytes()
-        except FileNotFoundError:
-            return ()
-    return tuple(
-        local_validate.ResolvedDismissal(id=item.id, rationale=item.rationale)
-        for item in _SavedDismissals.model_validate_json(saved).dismissed_findings
-    )
-
-
 def _follow_up_assessment(summary: local_validate.ValidationReport) -> str:
     follow_up_result = summary.follow_up_result
     return follow_up_result.overall_assessment if follow_up_result is not None else ""
@@ -382,7 +354,6 @@ def render_markdown(summary: local_validate.ValidationReport) -> str:
         lines.append("")
 
     findings = summary.findings
-    dismissed_findings = summary.dismissed_findings
     if findings:
         blocking = [finding for finding in findings if finding.blocking]
         nonblocking = [finding for finding in findings if not finding.blocking]
@@ -390,16 +361,7 @@ def render_markdown(summary: local_validate.ValidationReport) -> str:
             lines.extend(["### Blocking Findings", "", *_finding_rows(blocking), ""])
         if nonblocking:
             lines.extend(["### Non-Blocking Findings", "", *_finding_rows(nonblocking), ""])
-    if dismissed_findings:
-        lines.extend(
-            [
-                "### Dismissed Findings",
-                "",
-                *github_pr.dismissed_finding_rows(dismissed_findings),
-                "",
-            ]
-        )
-    if not findings and not dismissed_findings:
+    else:
         lines.extend(["No findings were reported.", ""])
 
     assessment = _follow_up_assessment(summary)

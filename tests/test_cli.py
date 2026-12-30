@@ -754,62 +754,6 @@ def test_local_finalize_records_complete_findings_run(monkeypatch, tmp_path) -> 
     assert parsed_review.verdict == summary["verdict"]
 
 
-def test_local_finalize_dismisses_blocking_finding(monkeypatch, tmp_path) -> None:
-    monkeypatch.chdir(tmp_path)
-    packet_dir = tmp_path / "packet"
-    results_dir = packet_dir / "results"
-    prompts_dir = packet_dir / "prompts"
-    results_dir.mkdir(parents=True)
-    prompts_dir.mkdir()
-    manifest = packet_manifest(
-        packet_dir,
-        str(prompts_dir / "tests.md"),
-        kind="specialist",
-        mode="escalated",
-        review_intent="implementation-convergence",
-        pr_number=1648,
-        head_sha="abc123",
-        results_dir=str(results_dir),
-    )
-    manifest.reason = "test-only convergence"
-    manifest.prompts_dir = str(prompts_dir)
-    write_manifest(manifest)
-    (results_dir / "tests.json").write_text(
-        convergence_answer(
-            finding(
-                "packages/review-workflow/tests/test_cli.py",
-                12,
-                "medium",
-                "Add coverage for the new branch.",
-                title="Missing assertion",
-            )
-        )
-    )
-
-    result = CliRunner().invoke(
-        cli.main,
-        [
-            "local",
-            "finalize",
-            "--packet-dir",
-            str(packet_dir),
-            "--json-output",
-            str(packet_dir / "local-summary.json"),
-            "--markdown-output",
-            str(packet_dir / "local-summary.md"),
-            "--dismiss-finding",
-            "tests:packages/review-workflow/tests/test_cli.py:12:1:operator disagrees",
-        ],
-    )
-
-    assert result.exit_code == 0, result.output
-    summary = json.loads((packet_dir / "local-summary.json").read_text())
-    assert summary["verdict"] == "approve"
-    assert summary["dismissal_count"] == 1
-    artifact = json.loads((packet_dir / "review-run.json").read_text())
-    assert artifact["counts"]["dismissal_count"] == 1
-
-
 def _finalize_reported_finding(packet_dir: Path, reported: dict[str, Any]) -> dict[str, Any]:
     results_dir = packet_dir / "results"
     results_dir.mkdir(exist_ok=True)
@@ -5171,20 +5115,22 @@ def test_rebase_packet_preserves_review_of_the_same_file_patches(
             summary.target_id = None
             summary.target_type = "pr"
             summary.review_tree_sha = None
-        summary.dismissed_findings = [
-            run_artifact.DismissedFinding(
-                id=item.id, finding=item, rationale="Covered at the boundary."
-            )
-            for item in (declined, changed_decline)
-        ]
-        summary.dismissal_count = 2
-        run_artifact.persist_review_run(
+        prior_run = run_artifact.persist_review_run(
             run_artifact.build_review_run(
                 summary, publication_level=run_artifact.LOCAL_PUBLICATION_LEVEL
             ),
             packet_dir=tmp_path / "prior-packet",
             ledger_root=cli._ledger_root(),
         )
+        for item in (declined, changed_decline):
+            run_artifact.record_disposition(
+                ledger_artifact_path=run_artifact.ledger_artifact_path(
+                    prior_run, cli._ledger_root()
+                ),
+                finding_id=item.id,
+                reason="Covered at the boundary.",
+                finding=item,
+            )
 
     new_base = _rebase_fixture_branch(repo, change=update, tail=tail)
 
