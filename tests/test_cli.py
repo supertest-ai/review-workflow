@@ -49,6 +49,7 @@ from review_workflow import (
     follow_up,
     ladder,
     local_packet,
+    local_run,
     local_summary,
     local_validate,
     run_artifact,
@@ -1539,21 +1540,23 @@ def test_local_post_cli_posts_summary(monkeypatch, tmp_path) -> None:
     assert pr_comment_calls[-1][2] == "1648"
 
 
-def test_codex_local_review_rejects_unpushed_local_head(monkeypatch, tmp_path) -> None:
-    head = _head(_checkout(tmp_path, monkeypatch))
+def test_local_run_rejects_unpushed_local_head(monkeypatch, tmp_path) -> None:
+    repo = _checkout(tmp_path, monkeypatch)
+    head = _head(repo)
+    base = repo.run("rev-parse", "origin/main").stdout.strip()
 
     def fake_run_gh(args: list[str]) -> str:
-        if args[:1] == ["api"] and ".head.sha" in args:
-            return "remote1234567890\n"
+        if args[:2] == ["api", "repos/supertest-ai/supertest/pulls/1648"]:
+            return f"remote1234567890 main {base}\n"
         raise AssertionError(args)
 
-    monkeypatch.setattr(cli, "run_gh", fake_run_gh)
+    monkeypatch.setattr(local_run, "run_gh", fake_run_gh)
 
     result = CliRunner().invoke(
         cli.main,
         [
-            "scripted",
-            "local-review",
+            "local",
+            "run",
             "--repo",
             "supertest-ai/supertest",
             "--pr",
@@ -1562,27 +1565,8 @@ def test_codex_local_review_rejects_unpushed_local_head(monkeypatch, tmp_path) -
     )
 
     assert result.exit_code != 0
-    assert f"local={head[:12]}" in result.output
-    assert "pr=remote123456" in result.output
-
-
-def test_codex_local_review_rejects_unstaged_tracked_changes(monkeypatch, tmp_path) -> None:
-    repo = _checkout(tmp_path, monkeypatch)
-    repo.write("README.md", "edited, not staged\n")
-    monkeypatch.setattr(cli, "run_gh", lambda args: "supertest-ai/supertest")
-
-    result = CliRunner().invoke(
-        cli.main,
-        [
-            "scripted",
-            "local-review",
-            "--repo",
-            "supertest-ai/supertest",
-        ],
-    )
-
-    assert result.exit_code != 0
-    assert "README.md" in result.output
+    assert head in result.output
+    assert "remote1234567890" in result.output
 
 
 def test_default_local_review_dir_creates_unique_runs_under_stable_scope(tmp_path) -> None:
@@ -1666,14 +1650,12 @@ def test_codex_local_review_noops_unchanged_branch_with_custom_base(monkeypatch,
     repo.run("checkout", "--quiet", "-b", "codex/local-only")
     monkeypatch.chdir(repo.path)
 
-    monkeypatch.setattr(cli, "_current_branch_pr", lambda **_: None)
-
     packet_dir = tmp_path / "packet"
     result = CliRunner().invoke(
         cli.main,
         [
-            "scripted",
-            "local-review",
+            "local",
+            "run",
             "--repo",
             "supertest-ai/supertest",
             "--base",
@@ -1699,7 +1681,6 @@ def test_codex_local_review_uses_prior_branch_artifact_for_convergence(
     )
     prior_artifact = _approved_prior(prior)
 
-    monkeypatch.setattr(cli, "_current_branch_pr", lambda **_: None)
     monkeypatch.setattr(
         cli.run_artifact,
         "latest_artifact_for_target",
@@ -1716,8 +1697,8 @@ def test_codex_local_review_uses_prior_branch_artifact_for_convergence(
     result = CliRunner().invoke(
         cli.main,
         [
-            "scripted",
-            "local-review",
+            "local",
+            "run",
             "--repo",
             "supertest-ai/supertest",
             "--driver",
@@ -1738,30 +1719,6 @@ def test_codex_local_review_uses_prior_branch_artifact_for_convergence(
     assert decision["specialists"] == ["delta", "clarity"]
 
 
-@pytest.mark.usefixtures("stub_repository_rules")
-def test_local_review_without_an_output_dir_writes_a_packet(monkeypatch, tmp_path) -> None:
-    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
-    repo = _checkout(tmp_path, monkeypatch)
-    tree = repo.run("rev-parse", "HEAD^{tree}").stdout.strip()
-
-    monkeypatch.setattr(cli, "_current_branch_pr", lambda **_: None)
-    monkeypatch.setattr(cli.run_artifact, "latest_artifact_for_target", lambda **_: None)
-    monkeypatch.setattr(cli, "_run_codex_reviewers", _write_no_issues_for_all_reviewers)
-    monkeypatch.setattr(cli, "_run_triage_step", lambda *, manifest, **_: manifest)
-
-    result = CliRunner().invoke(
-        cli.main,
-        ["scripted", "local-review", "--repo", "supertest-ai/supertest", "--driver", "codex"],
-    )
-
-    assert result.exit_code == 0, result.output
-    written = re.search(r" in (\S+) \(", result.output)
-    assert written is not None, result.output
-    packet_dir = Path(written.group(1))
-    assert packet_dir.is_relative_to(tmp_path)
-    assert json.loads((packet_dir / "manifest.json").read_text())["review_tree_sha"] == tree
-
-
 def test_explicit_sha_reviews_reuse_the_branch_ledger(monkeypatch, tmp_path) -> None:
     repo, base = _base_with_rules(tmp_path, monkeypatch)
     repo.run("switch", "-c", "feature")
@@ -1780,8 +1737,8 @@ def test_explicit_sha_reviews_reuse_the_branch_ledger(monkeypatch, tmp_path) -> 
         result = CliRunner().invoke(
             cli.main,
             [
-                "scripted",
-                "local-review",
+                "local",
+                "run",
                 "--repo",
                 "example/project",
                 "--tree",
@@ -1835,7 +1792,6 @@ def test_codex_local_review_ignores_failed_branch_artifact_as_baseline(
         findings=(prior_finding,),
     )
 
-    monkeypatch.setattr(cli, "_current_branch_pr", lambda **_: None)
     monkeypatch.setattr(
         cli.run_artifact,
         "latest_artifact_for_target",
@@ -1852,8 +1808,8 @@ def test_codex_local_review_ignores_failed_branch_artifact_as_baseline(
     result = CliRunner().invoke(
         cli.main,
         [
-            "scripted",
-            "local-review",
+            "local",
+            "run",
             "--repo",
             "supertest-ai/supertest",
             "--driver",
@@ -1886,11 +1842,12 @@ def _write_no_issues_for_all_reviewers(**kwargs: object) -> int:
     return 0
 
 
-def test_scripted_local_review_with_head_and_pr_uses_pr_packet(monkeypatch, tmp_path) -> None:
+def test_local_run_with_head_and_pr_uses_pr_packet(monkeypatch, tmp_path) -> None:
     repo = _checkout(tmp_path, monkeypatch)
     head = _head(repo)
     tree = repo.run("rev-parse", "HEAD^{tree}").stdout.strip()
-    monkeypatch.setattr(cli, "run_gh", lambda args: head)
+    base = repo.run("rev-parse", "origin/main").stdout.strip()
+    monkeypatch.setattr(local_run, "run_gh", lambda args: f"{head} main {base}")
 
     def github(args: list[str]) -> object:
         endpoint = args[1]
@@ -1921,8 +1878,8 @@ def test_scripted_local_review_with_head_and_pr_uses_pr_packet(monkeypatch, tmp_
     result = CliRunner().invoke(
         cli.main,
         [
-            "scripted",
-            "local-review",
+            "local",
+            "run",
             "--repo",
             "supertest-ai/supertest",
             "--pr",
@@ -1943,62 +1900,6 @@ def test_scripted_local_review_with_head_and_pr_uses_pr_packet(monkeypatch, tmp_
     assert manifest["review_tree_sha"] == tree
     assert manifest["mode"] == "no_review"
     assert json.loads((packet_dir / "review-run.json").read_text())["verdict"] == "approve"
-
-
-def test_codex_local_review_rejects_merged_branch_pr(monkeypatch, tmp_path) -> None:
-    _checkout(tmp_path, monkeypatch, branch="codex/old")
-
-    def fake_run_gh(args: list[str]) -> str:
-        if "head=supertest-ai:codex/old" in args:
-            return json.dumps(
-                [
-                    {
-                        "number": 1727,
-                        "state": "closed",
-                        "merged_at": "2026-05-01",
-                        "head": {"sha": "x"},
-                    }
-                ]
-            )
-        raise AssertionError(args)
-
-    monkeypatch.setattr(cli, "run_gh", fake_run_gh)
-
-    result = CliRunner().invoke(
-        cli.main,
-        [
-            "scripted",
-            "local-review",
-            "--repo",
-            "supertest-ai/supertest",
-        ],
-    )
-
-    assert result.exit_code != 0
-    assert "attached to merged PR #1727" in result.output
-
-
-@pytest.mark.parametrize(
-    ("pulls", "expected"),
-    [
-        ([], None),
-        (
-            [
-                {"number": 9, "state": "closed", "merged_at": None, "head": {"sha": "new"}},
-                {"number": 8, "state": "open", "merged_at": None, "head": {"sha": "old"}},
-            ],
-            {"number": 8, "state": "OPEN", "head_sha": "old"},
-        ),
-        (
-            [{"number": 7, "state": "closed", "merged_at": "2026-10-01", "head": {"sha": "m"}}],
-            {"number": 7, "state": "MERGED", "head_sha": "m"},
-        ),
-    ],
-)
-def test_current_branch_pr_prefers_the_open_pr(monkeypatch, pulls, expected) -> None:
-    monkeypatch.setattr(cli, "run_gh", lambda args: json.dumps(pulls))
-
-    assert cli._current_branch_pr(repo="supertest-ai/supertest", branch="codex/b") == expected
 
 
 @pytest.fixture(params=["codex", "claude"])
@@ -2154,8 +2055,8 @@ def test_scripted_review_collects_a_verdict_without_a_pull_request(
     result = CliRunner().invoke(
         cli.main,
         [
-            "scripted",
-            "local-review",
+            "local",
+            "run",
             "--repo",
             "supertest-ai/supertest",
             "--head",
@@ -2477,8 +2378,8 @@ def test_local_review_dispatches_selected_specialists_and_records_provenance(
     result = CliRunner().invoke(
         cli.main,
         [
-            "scripted",
-            "local-review",
+            "local",
+            "run",
             "--repo",
             "supertest-ai/supertest",
             "--pr",
@@ -2755,13 +2656,8 @@ def test_run_claude_reviewers_discards_logs_from_a_previous_codex_run(
     assert "claude: not found" in report.errors[0].message
 
 
-def test_scripted_local_review_reports_broken_tooling_not_a_verdict(monkeypatch, tmp_path) -> None:
+def test_local_run_reports_broken_tooling_not_a_verdict(monkeypatch, tmp_path) -> None:
     head = _head(_checkout(tmp_path, monkeypatch))
-
-    def fake_run_gh(args: list[str]) -> str:
-        if args[:1] == ["api"] and ".head.sha" in args:
-            return f"{head}\n"
-        raise AssertionError(args)
 
     def fake_write_local_packet(**kwargs: object) -> local_packet.PacketManifest:
         packet_dir = cast("Path", kwargs["output_dir"])
@@ -2791,7 +2687,6 @@ def test_scripted_local_review_reports_broken_tooling_not_a_verdict(monkeypatch,
         )
         return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
 
-    monkeypatch.setattr(cli, "run_gh", fake_run_gh)
     monkeypatch.setattr(cli, "_write_local_packet", fake_write_local_packet)
     monkeypatch.setattr(cli.subprocess, "run", _git_passes(refuse_the_work))
     monkeypatch.setattr(cli, "_run_triage_step", lambda *, manifest, **_: manifest)
@@ -2800,12 +2695,10 @@ def test_scripted_local_review_reports_broken_tooling_not_a_verdict(monkeypatch,
     result = CliRunner().invoke(
         cli.main,
         [
-            "scripted",
-            "local-review",
+            "local",
+            "run",
             "--repo",
             "supertest-ai/supertest",
-            "--pr",
-            "1648",
             "--output-dir",
             str(packet_dir),
             "--driver",
@@ -2824,8 +2717,8 @@ def test_scripted_local_review_reports_broken_tooling_not_a_verdict(monkeypatch,
 
 def _quota_review_argv(packet_dir: Path) -> list[str]:
     return [
-        "scripted",
-        "local-review",
+        "local",
+        "run",
         "--repo",
         "supertest-ai/supertest",
         "--pr",
@@ -2925,10 +2818,11 @@ def _stub_quota_review_environment(monkeypatch, tmp_path: Path, quota_seed) -> N
     repo = factory.clone(seed, tmp_path.name)
     monkeypatch.chdir(repo.path)
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    base = repo.run("rev-parse", "origin/main").stdout.strip()
 
     def fake_run_gh(args: list[str]) -> str:
-        if args[:1] == ["api"] and ".head.sha" in args:
-            return f"{head}\n"
+        if args[:2] == ["api", "repos/supertest-ai/supertest/pulls/1648"]:
+            return f"{head} main {base}\n"
         raise AssertionError(args)
 
     def fake_write_local_packet(**kwargs: object) -> local_packet.PacketManifest:
@@ -2940,7 +2834,7 @@ def _stub_quota_review_environment(monkeypatch, tmp_path: Path, quota_seed) -> N
         (packet_dir / "manifest.json").write_text(json.dumps(manifest))
         return local_packet.PacketManifest.model_validate(manifest)
 
-    monkeypatch.setattr(cli, "run_gh", fake_run_gh)
+    monkeypatch.setattr(local_run, "run_gh", fake_run_gh)
     monkeypatch.setattr(cli, "_write_local_packet", fake_write_local_packet)
 
 
@@ -3188,8 +3082,8 @@ def test_mid_run_specialist_failover_reruns_only_missing_tasks_and_restamps_mani
     result = CliRunner().invoke(
         cli.main,
         [
-            "scripted",
-            "local-review",
+            "local",
+            "run",
             "--repo",
             "supertest-ai/supertest",
             "--pr",
@@ -3298,8 +3192,8 @@ def test_mid_run_triage_failover_advances_rung_and_updates_clarity_light_rung(
     result = CliRunner().invoke(
         cli.main,
         [
-            "scripted",
-            "local-review",
+            "local",
+            "run",
             "--repo",
             "supertest-ai/supertest",
             "--pr",
@@ -3376,8 +3270,8 @@ def test_non_quota_failures_and_trust_violations_never_fail_over(
 
     packet_dir = tmp_path / "packet"
     argv = [
-        "scripted",
-        "local-review",
+        "local",
+        "run",
         "--repo",
         "supertest-ai/supertest",
         "--pr",
@@ -3436,8 +3330,8 @@ def test_driver_filter_harness_and_exhausted_ladder_hand_off_instead_of_repeatin
 
     packet_dir = tmp_path / "packet"
     argv = [
-        "scripted",
-        "local-review",
+        "local",
+        "run",
         "--repo",
         "supertest-ai/supertest",
         "--pr",
@@ -5840,8 +5734,8 @@ def test_scripted_review_records_triage_and_specialist_usage_into_review_run(
     result = CliRunner().invoke(
         cli.main,
         [
-            "scripted",
-            "local-review",
+            "local",
+            "run",
             "--repo",
             "supertest-ai/supertest",
             "--head",

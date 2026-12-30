@@ -481,8 +481,8 @@ def test_antigravity_successful_run_produces_valid_approve_packet_with_model_and
     result = CliRunner().invoke(
         cli.main,
         [
-            "scripted",
-            "local-review",
+            "local",
+            "run",
             "--repo",
             "supertest-ai/supertest",
             "--head",
@@ -561,8 +561,8 @@ def test_antigravity_missing_structured_output_is_a_reviewer_failure(
     result = CliRunner().invoke(
         cli.main,
         [
-            "scripted",
-            "local-review",
+            "local",
+            "run",
             "--repo",
             "supertest-ai/supertest",
             "--head",
@@ -594,8 +594,8 @@ def test_antigravity_quota_error_exits_with_quota_code_and_records_block(
     result = CliRunner().invoke(
         cli.main,
         [
-            "scripted",
-            "local-review",
+            "local",
+            "run",
             "--repo",
             "supertest-ai/supertest",
             "--head",
@@ -628,8 +628,8 @@ def test_antigravity_refuses_untested_version(tmp_path: Path, monkeypatch: Monke
     result = CliRunner().invoke(
         cli.main,
         [
-            "scripted",
-            "local-review",
+            "local",
+            "run",
             "--repo",
             "supertest-ai/supertest",
             "--head",
@@ -670,8 +670,8 @@ def test_antigravity_refuses_wrapper_with_git_ancestor(
     result = CliRunner().invoke(
         cli.main,
         [
-            "scripted",
-            "local-review",
+            "local",
+            "run",
             "--repo",
             "supertest-ai/supertest",
             "--head",
@@ -701,8 +701,8 @@ def test_antigravity_never_invokes_agy_on_unqualified_platform(
     result = CliRunner().invoke(
         cli.main,
         [
-            "scripted",
-            "local-review",
+            "local",
+            "run",
             "--repo",
             "supertest-ai/supertest",
             "--head",
@@ -732,8 +732,8 @@ def test_antigravity_auth_preflight_fails_fast_with_sign_in_guidance(
     result = CliRunner().invoke(
         cli.main,
         [
-            "scripted",
-            "local-review",
+            "local",
+            "run",
             "--repo",
             "supertest-ai/supertest",
             "--head",
@@ -773,8 +773,8 @@ def test_antigravity_clarity_runs_on_the_light_rung_and_failure_is_advisory(
     result = CliRunner().invoke(
         cli.main,
         [
-            "scripted",
-            "local-review",
+            "local",
+            "run",
             "--repo",
             "supertest-ai/supertest",
             "--head",
@@ -1098,8 +1098,8 @@ def test_antigravity_recovers_from_headless_denied_tool_without_weakening_confin
     result = CliRunner().invoke(
         cli.main,
         [
-            "scripted",
-            "local-review",
+            "local",
+            "run",
             "--repo",
             "supertest-ai/supertest",
             "--head",
@@ -1142,8 +1142,8 @@ def test_antigravity_caps_repeated_denied_tool_continuations(
     result = CliRunner().invoke(
         cli.main,
         [
-            "scripted",
-            "local-review",
+            "local",
+            "run",
             "--repo",
             "supertest-ai/supertest",
             "--head",

@@ -79,7 +79,7 @@ def test_local_run_auto_resolves_non_main_pr_base_and_fetches_remote_branch(
     def fake_execute(**kwargs: object) -> None:
         captured.update(kwargs)
 
-    monkeypatch.setattr(cli, "_execute_scripted_local_review", fake_execute)
+    monkeypatch.setattr(cli, "_execute_local_review", fake_execute)
 
     result = CliRunner().invoke(cli.main, ["local", "run", "--pr", "77", "--no-triage"])
 
@@ -150,20 +150,20 @@ def test_local_run_and_local_post_share_default_directory_and_reject_stale_tree(
     tree_sha = repo.run("rev-parse", f"{head_sha}^{{tree}}").stdout.strip()
     monkeypatch.chdir(repo.path)
 
-    def fake_execute(*, output_dir: Path, **_kwargs: object) -> None:
+    def fake_execute(*, packet_dir: Path, **_kwargs: object) -> None:
         manifest = packet_manifest(
-            output_dir,
+            packet_dir,
             kind="none",
             mode="no_review",
             pr_number=None,
             head_sha="0" * 40,
-            results_dir=str(output_dir / "results"),
+            results_dir=str(packet_dir / "results"),
         )
         manifest.review_tree_sha = tree_sha
         manifest.repo = "example/repo"
         write_manifest(manifest)
 
-    monkeypatch.setattr(cli, "_execute_scripted_local_review", fake_execute)
+    monkeypatch.setattr(cli, "_execute_local_review", fake_execute)
     run_res = CliRunner().invoke(cli.main, ["local", "run"])
     assert run_res.exit_code == 0, run_res.output
 
@@ -251,7 +251,7 @@ def test_local_run_refuses_concurrent_access_to_locked_output_dir(
         nonlocal ran
         ran = True
 
-    monkeypatch.setattr(cli, "_execute_scripted_local_review", fake_execute)
+    monkeypatch.setattr(cli, "_execute_local_review", fake_execute)
 
     with lock_file.open("a+") as held:
         fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)

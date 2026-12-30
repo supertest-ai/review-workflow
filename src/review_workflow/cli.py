@@ -1967,15 +1967,17 @@ def local_run_command(
         return
 
     assert resolved.base_sha is not None
+    assert resolved.head_sha is not None
+    assert resolved.tree_sha is not None
     with _packet_dir_lock(output_dir):
-        summary = _execute_scripted_local_review(
+        summary = _execute_local_review(
             repo=resolved_repo,
             pr_number=resolved.pr_number,
             tree_sha_arg=resolved.tree_sha,
             head_sha_arg=resolved.head_sha,
             event_action=event_action,
             base_ref=resolved.base_sha,
-            output_dir=output_dir,
+            packet_dir=output_dir,
             codex_bin=codex_bin,
             review_driver=resolved.driver,
             claude_bin=claude_bin,
@@ -1985,7 +1987,6 @@ def local_run_command(
             json_output=json_output,
             markdown_output=markdown_output,
             dismiss_finding=dismiss_finding,
-            known_pr_head_sha=resolved.head_sha if resolved.pr_number is not None else None,
         )
     hint = _local_run_next_step_hint(summary, pr_number=resolved.pr_number)
     if hint:
@@ -2223,179 +2224,20 @@ def _resolve_approval_target(
 
 
 @main.group(
-    help=("Run reviews through reviewer CLI subprocesses. local run is the usual entry point."),
+    help="Run reviewer CLI subprocesses for a Moon task. To review a branch, use local run.",
 )
 def scripted() -> None: ...
 
 
-@scripted.command(
-    "local-review",
-    help=(
-        "Review this branch's committed and staged changes with model reviewers. Unlike "
-        "local run, it writes a fresh packet each time, and with no --pr, --head or --tree "
-        "it reviews as the branch's open pull request. Spends model tokens."
-    ),
-)
-@click.option(
-    "--repo",
-    default=None,
-    metavar="OWNER/NAME",
-    help="Repository. Defaults to $GH_REPO, then the origin remote, then gh.",
-)
-@click.option(
-    "--pr",
-    "pr_number",
-    type=int,
-    default=None,
-    metavar="NUMBER",
-    help="Review as this pull request. Its pushed head must be HEAD.",
-)
-@click.option(
-    "--tree",
-    "tree_sha_arg",
-    default=None,
-    metavar="SHA",
-    help="Expected tree of the index. The run refuses when the index differs.",
-)
-@click.option(
-    "--head",
-    "head_sha_arg",
-    default=None,
-    metavar="SHA",
-    help="Expected HEAD commit. The run refuses when HEAD differs.",
-)
-@click.option(
-    "--event-action",
-    default="synchronize",
-    show_default=True,
-    help="GitHub pull_request event action to classify the review as.",
-)
-@click.option(
-    "--base",
-    "base_ref",
-    default="origin/main",
-    show_default=True,
-    metavar="REF",
-    help="Base ref or commit to diff against.",
-)
-@click.option(
-    "--output-dir",
-    type=click.Path(path_type=Path),
-    default=None,
-    metavar="DIR",
-    help=(
-        "Review run directory. Defaults to a fresh "
-        "review-workflow/<repo>/<target>/<worktree>/runs/<run> under the system temp directory."
-    ),
-)
-@click.option(
-    "--codex-bin",
-    default="codex",
-    show_default=True,
-    help="Codex CLI. A bare name resolves to the version this package pins.",
-)
-@click.option(
-    "--driver",
-    "review_driver",
-    type=click.Choice(ladder.DRIVERS),
-    default=None,
-    envvar="REVIEW_DRIVER",
-    help=(
-        "Use only this driver's rungs of the model ladder. Defaults to $REVIEW_DRIVER, "
-        "else every driver."
-    ),
-)
-@click.option(
-    "--claude-bin",
-    default="claude",
-    show_default=True,
-    help="Claude Code CLI. A bare name resolves to the version this package pins.",
-)
-@click.option(
-    "--antigravity-bin",
-    default="agy",
-    show_default=True,
-    help="Antigravity CLI. The default resolves the version this package pins.",
-)
-@click.option("--sequential", is_flag=True, help="Run reviewers one at a time.")
-@click.option(
-    "--triage/--no-triage",
-    "triage_enabled",
-    default=True,
-    show_default=True,
-    help=(
-        "Run only the specialists a triage model call finds relevant to the diff. "
-        "--no-triage runs every specialist. A failed triage runs every specialist."
-    ),
-)
-@click.option(
-    "--json-output",
-    type=click.Path(path_type=Path),
-    default=None,
-    help="Also write the summary as JSON to this file.",
-)
-@click.option(
-    "--markdown-output",
-    type=click.Path(path_type=Path),
-    default=None,
-    help="Also write the summary as Markdown to this file.",
-)
-@click.option(
-    "--dismiss-finding",
-    "dismiss_finding",
-    multiple=True,
-    callback=lambda _ctx, _param, value: _parse_dismissal_options(value),
-    metavar="ID:REASON",
-    help="Dismiss a finding in this packet, with the reason. Repeat for more findings.",
-)
-def scripted_local_review_command(
+def _execute_local_review(
     *,
     repo: str | None,
     pr_number: int | None,
-    tree_sha_arg: str | None,
-    head_sha_arg: str | None,
+    tree_sha_arg: str,
+    head_sha_arg: str,
     event_action: str,
     base_ref: str,
-    output_dir: Path | None,
-    codex_bin: str,
-    review_driver: local_run.DriverChoice | None,
-    claude_bin: str,
-    antigravity_bin: str,
-    sequential: bool,
-    triage_enabled: bool,
-    json_output: Path | None,
-    markdown_output: Path | None,
-    dismiss_finding: tuple[local_validate.Dismissal, ...],
-) -> None:
-    _execute_scripted_local_review(
-        repo=repo,
-        pr_number=pr_number,
-        tree_sha_arg=tree_sha_arg,
-        head_sha_arg=head_sha_arg,
-        event_action=event_action,
-        base_ref=base_ref,
-        output_dir=output_dir,
-        codex_bin=codex_bin,
-        review_driver=review_driver,
-        claude_bin=claude_bin,
-        antigravity_bin=antigravity_bin,
-        sequential=sequential,
-        triage_enabled=triage_enabled,
-        json_output=json_output,
-        markdown_output=markdown_output,
-        dismiss_finding=dismiss_finding,
-    )
-
-
-def _execute_scripted_local_review(
-    *,
-    repo: str | None,
-    pr_number: int | None,
-    tree_sha_arg: str | None,
-    head_sha_arg: str | None,
-    event_action: str,
-    base_ref: str,
-    output_dir: Path | None,
+    packet_dir: Path,
     codex_bin: str,
     review_driver: local_run.DriverChoice | None,
     claude_bin: str,
@@ -2404,7 +2246,6 @@ def _execute_scripted_local_review(
     json_output: Path | None,
     markdown_output: Path | None,
     dismiss_finding: tuple[local_validate.Dismissal, ...],
-    known_pr_head_sha: str | None = None,
     antigravity_bin: str = "agy",
 ) -> local_summary.LocalSummary | None:
     models = _load_ladder()
@@ -2418,83 +2259,43 @@ def _execute_scripted_local_review(
     tried_rungs: set[ladder.Rung] = {rung} if rung is not None else set()
     resolved_repo = _resolve_repo(repo)
     reviewed_tree = _reviewed_tree(tree_sha_arg)
-    resolved_pr = pr_number
+    local_head = _git_output(["rev-parse", "HEAD"]).strip()
+    if local_head and local_head != head_sha_arg:
+        raise click.ClickException(
+            "Local HEAD does not match --head; refusing to review stale code. "
+            f"local={local_head[:12]} --head={head_sha_arg[:12]}. Check out the "
+            "expected SHA before invoking, or update --head."
+        )
+    head_sha = head_sha_arg
     target: ReviewTarget
-    if tree_sha_arg is not None or head_sha_arg is not None:
-        local_head = _git_output(["rev-parse", "HEAD"]).strip()
-        if head_sha_arg is not None and local_head and local_head != head_sha_arg:
-            raise click.ClickException(
-                "Local HEAD does not match --head; refusing to review stale code. "
-                f"local={local_head[:12]} --head={head_sha_arg[:12]}. Check out the "
-                "expected SHA before invoking, or update --head."
-            )
-        head_sha = head_sha_arg or local_head
-        if resolved_pr is not None:
-            remote_head = known_pr_head_sha or _pr_head_sha(resolved_repo, resolved_pr)
-            if remote_head != head_sha:
-                raise click.ClickException(
-                    f"PR #{resolved_pr} head is {remote_head[:12]} but --head is "
-                    f"{head_sha[:12]}. Use the PR's current head or omit --pr."
-                )
-            target = PrTarget(pr_number=resolved_pr, head_sha=remote_head, base_ref=base_ref)
-        else:
-            resolved_base_sha = _resolve_base_sha(base_ref)
-            branch_name = _git_output(["branch", "--show-current"]).strip()
-            if branch_name:
-                target = BranchTarget(
-                    branch=branch_name,
-                    target_id=(
-                        f"branch-{_safe_target_part(branch_name)}"
-                        f"-{_safe_target_part(resolved_base_sha[:12])}"
-                    ),
-                    base_sha=resolved_base_sha,
-                )
-            else:
-                target = BranchTarget(
-                    branch="(explicit-shas)",
-                    target_id=f"diff-{resolved_base_sha[:12]}-{reviewed_tree[:12]}",
-                    base_sha=resolved_base_sha,
-                )
-            resolved_pr = None
-    else:
-        if resolved_pr is None:
-            target = _resolve_branch_review_target(repo=resolved_repo, base_ref=base_ref)
-        else:
-            target = PrTarget(
-                pr_number=resolved_pr,
-                head_sha=_pr_head_sha(resolved_repo, resolved_pr),
-                base_ref=base_ref,
-            )
-        local_head = _git_output(["rev-parse", "HEAD"]).strip()
-        if isinstance(target, PrTarget):
-            remote_head = target.head_sha
-            resolved_pr = target.pr_number
-            if local_head != remote_head:
-                raise click.ClickException(
-                    "Local HEAD does not match the PR head; refusing to review stale remote code. "
-                    f"local={local_head[:12]} pr={remote_head[:12]}. Push the branch as draft first."
-                )
-            head_sha = remote_head
-        else:
-            resolved_pr = None
-            head_sha = local_head
-
-    if resolved_pr is not None:
+    if pr_number is not None:
+        target = PrTarget(pr_number=pr_number, head_sha=head_sha, base_ref=base_ref)
         pushed_tree = _git_output(["rev-parse", f"{head_sha}^{{tree}}"]).strip()
         if pushed_tree and pushed_tree != reviewed_tree:
             raise click.ClickException(
-                f"The index does not match the tree of PR #{resolved_pr}'s head "
+                f"The index does not match the tree of PR #{pr_number}'s head "
                 f"{head_sha[:12]}. Commit and push staged work, or review the branch "
                 "without --pr."
             )
+    else:
+        resolved_base_sha = _resolve_base_sha(base_ref)
+        branch_name = _git_output(["branch", "--show-current"]).strip()
+        if branch_name:
+            target = BranchTarget(
+                branch=branch_name,
+                target_id=(
+                    f"branch-{_safe_target_part(branch_name)}"
+                    f"-{_safe_target_part(resolved_base_sha[:12])}"
+                ),
+                base_sha=resolved_base_sha,
+            )
+        else:
+            target = BranchTarget(
+                branch="(explicit-shas)",
+                target_id=f"diff-{resolved_base_sha[:12]}-{reviewed_tree[:12]}",
+                base_sha=resolved_base_sha,
+            )
 
-    target_scope = f"pr-{target.pr_number}" if isinstance(target, PrTarget) else target.target_id
-    packet_dir = output_dir or _default_local_review_dir(
-        repo=resolved_repo,
-        target=target_scope,
-        cwd=Path.cwd(),
-        reviewed_oid=reviewed_tree,
-    )
     manifest = _acquire_local_packet(
         repo=resolved_repo,
         target=target,
@@ -4655,40 +4456,11 @@ def _prefetch_pr_payload(
     )
 
 
-def _resolve_branch_review_target(*, repo: str, base_ref: str) -> ReviewTarget:
-    branch = _git_output(["branch", "--show-current"]).strip()
-    if not branch:
-        raise click.ClickException("Could not resolve current branch for local review.")
-    pr = _current_branch_pr(repo=repo, branch=branch)
-    if pr is not None:
-        state = str(pr.get("state") or "")
-        number = pr.get("number")
-        if state == "OPEN" and number is not None:
-            return PrTarget(
-                pr_number=int(str(number)),
-                head_sha=str(pr.get("head_sha") or ""),
-                base_ref=base_ref,
-            )
-        if state in {"MERGED", "CLOSED"}:
-            raise click.ClickException(
-                f"Current branch `{branch}` is attached to {state.lower()} PR #{number}; "
-                "create a fresh branch from current main before running local review."
-            )
-    base_sha = _git_output(["merge-base", base_ref, "HEAD"]).strip()
-    if not base_sha:
-        raise click.ClickException(f"Could not resolve merge-base for {base_ref} and HEAD.")
-    return BranchTarget(
-        branch=branch,
-        target_id=f"branch-{_safe_target_part(branch)}-{_safe_target_part(base_sha[:12])}",
-        base_sha=base_sha,
-    )
-
-
 def _unstaged_tracked_changes() -> list[str]:
     return [line for line in _git_output(["diff", "--name-only"]).splitlines() if line]
 
 
-def _reviewed_tree(tree_sha_arg: str | None) -> str:
+def _reviewed_tree(tree_sha_arg: str) -> str:
     unstaged_paths = _unstaged_tracked_changes()
     if unstaged_paths:
         preview = ", ".join(unstaged_paths[:5])
@@ -4698,7 +4470,7 @@ def _reviewed_tree(tree_sha_arg: str | None) -> str:
             f"changes you want reviewed. Unstaged tracked paths: {preview}{suffix}"
         )
     reviewed_tree = _index_tree_sha()
-    if tree_sha_arg is not None and tree_sha_arg != reviewed_tree:
+    if tree_sha_arg != reviewed_tree:
         raise click.ClickException(
             "The index does not describe --tree; refusing to review a tree nothing here "
             f"carries. index={reviewed_tree[:12]} --tree={tree_sha_arg[:12]}."
@@ -4714,35 +4486,6 @@ def _index_tree_sha() -> str:
         raise click.ClickException(
             f"Could not write the index as a tree, so there is nothing to review: {detail}"
         ) from exc
-
-
-def _current_branch_pr(*, repo: str, branch: str) -> dict[str, object] | None:
-    owner = repo.split("/", 1)[0]
-    try:
-        pulls = json.loads(
-            run_gh(
-                [
-                    "api",
-                    "--method",
-                    "GET",
-                    f"repos/{repo}/pulls",
-                    "-f",
-                    "state=all",
-                    "-f",
-                    f"head={owner}:{branch}",
-                ]
-            )
-        )
-    except (subprocess.CalledProcessError, json.JSONDecodeError) as exc:
-        raise click.ClickException(
-            "Could not determine whether the current branch has a PR; refusing to "
-            f"fall back to branch-only review. {getattr(exc, 'stderr', '') or exc}"
-        ) from exc
-    if not pulls:
-        return None
-    pr = next((pull for pull in pulls if pull["state"] == "open"), pulls[0])
-    state = "OPEN" if pr["state"] == "open" else "MERGED" if pr.get("merged_at") else "CLOSED"
-    return {"number": pr["number"], "state": state, "head_sha": pr["head"]["sha"]}
 
 
 def _safe_target_part(value: object) -> str:

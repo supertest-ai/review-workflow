@@ -335,8 +335,8 @@ print(json.dumps({{
     result = CliRunner().invoke(
         cli.main,
         [
-            "scripted",
-            "local-review",
+            "local",
+            "run",
             "--repo",
             "supertest-ai/supertest",
             "--base",
@@ -425,8 +425,8 @@ def test_command_specialist_runs_before_quota_handoff(
     result = CliRunner().invoke(
         cli.main,
         [
-            "scripted",
-            "local-review",
+            "local",
+            "run",
             "--repo",
             "supertest-ai/supertest",
             "--base",
@@ -486,8 +486,8 @@ def test_ci_cache_miss_fails_before_triage_or_reviewers_and_never_executes_comma
     result = CliRunner().invoke(
         cli.main,
         [
-            "scripted",
-            "local-review",
+            "local",
+            "run",
             "--repo",
             "supertest-ai/supertest",
             "--base",
@@ -547,8 +547,8 @@ def test_command_specialist_failure_conditions_block_fail_closed(
     result = CliRunner().invoke(
         cli.main,
         [
-            "scripted",
-            "local-review",
+            "local",
+            "run",
             "--repo",
             "supertest-ai/supertest",
             "--base",
@@ -586,8 +586,8 @@ def test_command_specialist_timeout_blocks_fail_closed(
     result = CliRunner().invoke(
         cli.main,
         [
-            "scripted",
-            "local-review",
+            "local",
+            "run",
             "--repo",
             "supertest-ai/supertest",
             "--base",
@@ -661,8 +661,8 @@ print({NO_ISSUES!r})
     result = CliRunner().invoke(
         cli.main,
         [
-            "scripted",
-            "local-review",
+            "local",
+            "run",
             "--repo",
             "supertest-ai/supertest",
             "--base",
