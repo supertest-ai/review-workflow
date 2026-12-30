@@ -13,7 +13,6 @@ from review_workflow.contract import LOCAL_APPROVAL_STATUS_CONTEXT, run_gh
 from review_workflow.git_environment import clean_git_env
 from review_workflow.local_markers import (
     LOCAL_HEAD_MARKER,
-    LOCAL_RUN_MARKER,
     LOCAL_SUMMARY_MARKER,
     LOCAL_VERDICT_MARKER,
 )
@@ -1342,7 +1341,7 @@ def _latest_local_review_for_head(
     matching: list[LocalReview] = []
     for comment in comments:
         body = str(comment.get("body") or "")
-        if LOCAL_SUMMARY_MARKER not in body and LOCAL_RUN_MARKER not in body:
+        if LOCAL_SUMMARY_MARKER not in body:
             continue
         if not is_trusted_local_review_author(comment):
             continue

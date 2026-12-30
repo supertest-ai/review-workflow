@@ -989,28 +989,6 @@ def test_latest_local_review_for_head_supports_legacy_visible_fields() -> None:
     assert local_review.verdict == "approve"
 
 
-def test_latest_local_review_for_head_reads_compact_run_record() -> None:
-    comments = [
-        {
-            "created_at": "2026-05-15T10:00:00Z",
-            "author_association": "COLLABORATOR",
-            "body": "\n".join(
-                [
-                    "<!-- review-workflow-run -->",
-                    "<!-- review-workflow-local-head: abc123 -->",
-                    "<!-- review-workflow-local-verdict: approve -->",
-                    "<!-- review-workflow-run-id: run123 -->",
-                    "<!-- review-workflow-publication-level: level_1_github_record -->",
-                ]
-            ),
-        },
-    ]
-
-    assert _latest_local_review_for_head(comments, "abc123") == LocalReview(
-        verdict="approve", head_sha="abc123", created_at="2026-05-15T10:00:00Z"
-    )
-
-
 def test_classify_from_github_skips_remote_after_local_approval(github_data) -> None:
     github_data["repos/supertest-ai/supertest/issues/1648/comments"] = [
         {
@@ -1032,7 +1010,7 @@ def test_classify_from_github_skips_remote_after_local_approval(github_data) -> 
     assert decision.mode == "no_review"
 
 
-def test_classify_from_github_skips_remote_after_compact_run_record_only(github_data) -> None:
+def test_classify_from_github_reviews_when_only_a_run_marker_carries_approval(github_data) -> None:
     github_data["repos/supertest-ai/supertest/issues/1648/comments"] = [
         {
             "user": {"login": "jkp"},
@@ -1052,7 +1030,7 @@ def test_classify_from_github_skips_remote_after_compact_run_record_only(github_
 
     decision = classify_review_from_github("supertest-ai/supertest", 1648, "abc123")
 
-    assert decision.mode == "no_review"
+    assert decision.mode == "first"
 
 
 def test_classify_from_github_skips_remote_after_local_approval_status(github_data) -> None:
@@ -1402,29 +1380,6 @@ def test_classify_from_github_ignores_untrusted_local_approval(github_data) -> N
     assert decision.mode == "first"
 
 
-def test_classify_from_github_ignores_untrusted_compact_run_record(github_data) -> None:
-    github_data["repos/supertest-ai/supertest/issues/1648/comments"] = [
-        {
-            "user": {"login": "drive-by-commenter"},
-            "author_association": "NONE",
-            "created_at": "2026-05-15T10:00:00Z",
-            "body": "\n".join(
-                [
-                    "<!-- review-workflow-run -->",
-                    "<!-- review-workflow-local-head: abc123 -->",
-                    "<!-- review-workflow-local-verdict: approve -->",
-                    "<!-- review-workflow-run-id: run123 -->",
-                    "<!-- review-workflow-publication-level: level_1_github_record -->",
-                ]
-            ),
-        }
-    ]
-
-    decision = classify_review_from_github("supertest-ai/supertest", 1648, "abc123")
-
-    assert decision.mode == "first"
-
-
 def test_classify_from_github_does_not_skip_after_local_changes_requested(github_data) -> None:
     github_data["repos/supertest-ai/supertest/issues/1648/comments"] = [
         {
@@ -1436,29 +1391,6 @@ def test_classify_from_github_does_not_skip_after_local_changes_requested(github
                     "<!-- review-workflow-local-summary -->",
                     "<!-- review-workflow-local-head: abc123 -->",
                     "<!-- review-workflow-local-verdict: changes-requested -->",
-                ]
-            ),
-        }
-    ]
-
-    decision = classify_review_from_github("supertest-ai/supertest", 1648, "abc123")
-
-    assert decision.mode == "first"
-
-
-def test_classify_from_github_does_not_skip_after_compact_changes_requested(github_data) -> None:
-    github_data["repos/supertest-ai/supertest/issues/1648/comments"] = [
-        {
-            "user": {"login": "jkp"},
-            "author_association": "COLLABORATOR",
-            "created_at": "2026-05-15T10:00:00Z",
-            "body": "\n".join(
-                [
-                    "<!-- review-workflow-run -->",
-                    "<!-- review-workflow-local-head: abc123 -->",
-                    "<!-- review-workflow-local-verdict: changes-requested -->",
-                    "<!-- review-workflow-run-id: run123 -->",
-                    "<!-- review-workflow-publication-level: level_1_github_record -->",
                 ]
             ),
         }
