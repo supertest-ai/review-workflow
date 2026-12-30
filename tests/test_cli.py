@@ -922,9 +922,9 @@ def test_failed_refinalize_invalidates_a_previously_approved_decline_snapshot(
     ledger = run_artifact.reviewed_oid_dir_for(
         run_artifact.ledger_artifact_path(artifact, cli._ledger_root())
     )
-    dispositions = ledger / run_artifact.DISPOSITIONS_NAME
-    original = dispositions.read_text()
-    dispositions.write_text("{")
+    declines = ledger / run_artifact.DECLINES_NAME
+    original = declines.read_text()
+    declines.write_text("{")
 
     final = runner.invoke(cli.main, ["local", "finalize", "--packet-dir", str(packet_dir)])
     validated_path = tmp_path / "validation.json"
@@ -947,7 +947,7 @@ def test_failed_refinalize_invalidates_a_previously_approved_decline_snapshot(
         None,
     )
     assert validated.exit_code != 0, validated.output
-    dispositions.write_text(original)
+    declines.write_text(original)
     assert _finalize_reported_finding(packet_dir, reported)["verdict"] == "approve"
 
 
@@ -1074,10 +1074,10 @@ def test_local_finalize_applies_recorded_declines(
                 (packet_dir / "review-run.json").read_text()
             )
             ledger_path = run_artifact.ledger_artifact_path(artifact, cli._ledger_root())
-            disposition_path = ledger_path.parent.parent / "dispositions.json"
-            dispositions = json.loads(disposition_path.read_text())
-            dispositions["dispositions"][0]["rationale"] = " "
-            disposition_path.write_text("{" if decline == "malformed" else json.dumps(dispositions))
+            declines_path = ledger_path.parent.parent / run_artifact.DECLINES_NAME
+            recorded = run_artifact.Declines.model_validate_json(declines_path.read_text())
+            recorded.declines[0].rationale = " "
+            declines_path.write_text("{" if decline == "malformed" else recorded.model_dump_json())
     if decline == "different-issue":
         reported["issue"] = "Orders before local midnight sometimes use tomorrow's date."
     if rebuttal is not None:
@@ -4806,9 +4806,9 @@ def test_declining_a_finding_records_it_against_the_reviewed_head(tmp_path: Path
     )
 
     assert result.exit_code == 0, result.output
-    dispositions = run_artifact.load_dispositions(reviewed_dir)
-    assert [item.id for item in dispositions] == [_DECLINED.id]
-    assert "production deploy lanes" in dispositions[0].rationale
+    declines = run_artifact.load_declines(reviewed_dir)
+    assert [item.id for item in declines] == [_DECLINED.id]
+    assert "production deploy lanes" in declines[0].rationale
 
 
 def test_declining_an_unknown_finding_refuses_and_records_nothing(tmp_path: Path) -> None:
@@ -4830,7 +4830,7 @@ def test_declining_an_unknown_finding_refuses_and_records_nothing(tmp_path: Path
 
     assert result.exit_code != 0
     assert _DECLINED.id in result.output
-    assert run_artifact.load_dispositions(reviewed_dir) == []
+    assert run_artifact.load_declines(reviewed_dir) == []
 
 
 def test_declines_publish_distinct_records_separate_from_the_review(
@@ -5123,7 +5123,7 @@ def test_rebase_packet_preserves_review_of_the_same_file_patches(
             ledger_root=cli._ledger_root(),
         )
         for item in (declined, changed_decline):
-            run_artifact.record_disposition(
+            run_artifact.record_decline(
                 ledger_artifact_path=run_artifact.ledger_artifact_path(
                     prior_run, cli._ledger_root()
                 ),

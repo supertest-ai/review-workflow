@@ -104,7 +104,7 @@ def test_failed_artifact_includes_declined_blocking_owners_and_excludes_clarity_
         status="complete",
         valid=False,
         findings=(declined_security, clarity_blocker, command_blocker, advisory_economy),
-        dispositions=(
+        declines=(
             DeclinedFinding(
                 id=declined_security.id,
                 finding=declined_security,
@@ -430,7 +430,7 @@ def test_the_next_round_keeps_open_and_answered_findings(
         status="complete",
         valid=approved,
         findings=(open_finding, current),
-        dispositions=(
+        declines=(
             DeclinedFinding(
                 id=answered_later.id, finding=answered_later, rationale="Intentional behavior."
             ),
@@ -656,7 +656,7 @@ def test_a_convergence_pass_carries_every_earlier_rounds_decisions(tmp_path: Pat
         runs_by_head[head] = run_artifact.persist_review_run(
             run, packet_dir=tmp_path / head, ledger_root=ledger_root
         )
-    run_artifact.record_disposition(
+    run_artifact.record_decline(
         ledger_artifact_path=run_artifact.ledger_artifact_path(runs_by_head["head2"], ledger_root),
         finding_id=declined.id,
         reason="The caller is internal.",

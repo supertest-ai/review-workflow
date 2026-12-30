@@ -397,11 +397,11 @@ def test_a_github_actions_job_keeps_its_ledger_in_the_runner_temp_directory(
     assert LEDGER_ROOT_FOR(tmp_path / "checkout").is_relative_to(tmp_path / "runner-temp")
 
 
-def test_a_disposition_recorded_after_a_run_reaches_the_next_lookup(tmp_path: Path) -> None:
+def test_a_decline_recorded_after_a_run_reaches_the_next_lookup(tmp_path: Path) -> None:
     ledger_root = tmp_path / "runs"
     recorded = _recorded_run(ledger_root, "head1")
 
-    run_artifact.record_disposition(
+    run_artifact.record_decline(
         ledger_artifact_path=run_artifact.ledger_artifact_path(recorded, ledger_root),
         finding_id=_FINDING.id,
         reason="editing it selects the frontend production deploy lanes",
@@ -410,8 +410,8 @@ def test_a_disposition_recorded_after_a_run_reaches_the_next_lookup(tmp_path: Pa
     found = run_artifact.latest_artifact_for_target(branch="demo", ledger_root=ledger_root)
 
     assert found is not None
-    assert [item.id for item in found.dispositions] == [_FINDING.id]
-    assert "production deploy lanes" in found.dispositions[0].rationale
+    assert [item.id for item in found.declines] == [_FINDING.id]
+    assert "production deploy lanes" in found.declines[0].rationale
 
 
 def test_answering_the_same_finding_twice_keeps_the_later_reason(tmp_path: Path) -> None:
@@ -420,17 +420,15 @@ def test_answering_the_same_finding_twice_keeps_the_later_reason(tmp_path: Path)
     ledger_artifact_path = run_artifact.ledger_artifact_path(recorded, ledger_root)
 
     for reason in ("first reason", "second reason"):
-        run_artifact.record_disposition(
+        run_artifact.record_decline(
             ledger_artifact_path=ledger_artifact_path,
             finding_id=_FINDING.id,
             reason=reason,
             finding=_FINDING,
         )
 
-    dispositions = run_artifact.load_dispositions(
-        run_artifact.reviewed_oid_dir_for(ledger_artifact_path)
-    )
-    assert [item.rationale for item in dispositions] == ["second reason"]
+    declines = run_artifact.load_declines(run_artifact.reviewed_oid_dir_for(ledger_artifact_path))
+    assert [item.rationale for item in declines] == ["second reason"]
 
 
 def test_the_run_report_carries_why_a_pass_could_not_converge(tmp_path: Path) -> None:

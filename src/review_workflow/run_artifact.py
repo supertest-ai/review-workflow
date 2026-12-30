@@ -35,10 +35,10 @@ if TYPE_CHECKING:
 SCHEMA_VERSION = 7
 PACKET_ARTIFACT_NAME = "review-run.json"
 USAGE_ARTIFACT_NAME = "usage.json"
-DISPOSITIONS_NAME = "dispositions.json"
+DECLINES_NAME = "declines.json"
 GITHUB_PR_PUBLICATION_LEVEL = "level_2_github_pr"
 LOCAL_PUBLICATION_LEVEL = "level_0_local"
-DECLINE_SCHEMA_VERSION = 1
+DECLINE_SCHEMA_VERSION = 2
 
 
 class ValidationIssue(BaseModel):
@@ -167,7 +167,7 @@ class LedgerEntry:
     review_tree_sha: str | None = None
     branch_base_sha: str | None = None
     findings: tuple[NormalizedFinding, ...] = ()
-    dispositions: tuple[DeclinedFinding, ...] = ()
+    declines: tuple[DeclinedFinding, ...] = ()
 
     @property
     def reviewed_oid(self) -> str:
@@ -283,7 +283,7 @@ class DeclineRecord(BaseModel):
     finding_id: str
     rationale: str
     finding: NormalizedFinding
-    dispositions_on_head: int
+    declines_on_head: int
 
 
 def build_decline_record(
@@ -292,7 +292,7 @@ def build_decline_record(
     finding_id: str,
     reason: str,
     finding: NormalizedFinding,
-    dispositions_on_head: int,
+    declines_on_head: int,
 ) -> DeclineRecord:
     return DeclineRecord(
         schema_version=DECLINE_SCHEMA_VERSION,
@@ -309,7 +309,7 @@ def build_decline_record(
         finding_id=finding_id,
         rationale=reason,
         finding=finding,
-        dispositions_on_head=dispositions_on_head,
+        declines_on_head=declines_on_head,
     )
 
 
@@ -596,13 +596,19 @@ def _ledger_entry(run: ReviewRun, path: Path) -> LedgerEntry:
         review_tree_sha=run.review_tree_sha,
         branch_base_sha=run.branch_base_sha,
         findings=tuple(run.findings),
-        dispositions=tuple(load_dispositions(reviewed_oid_dir_for(path))),
+        declines=tuple(load_declines(reviewed_oid_dir_for(path))),
     )
+
+
+@dataclass(frozen=True)
+class RecordedDecline:
+    reviewed_oid: str
+    decline: DeclinedFinding
 
 
 def recorded_declines(
     *, target: object, branch: str | None, ledger_root: Path
-) -> list[tuple[str, DeclinedFinding]]:
+) -> list[RecordedDecline]:
     paths = (
         sorted(ledger_root.glob(f"pr-*/*/*/{PACKET_ARTIFACT_NAME}"))
         if branch
@@ -618,13 +624,17 @@ def recorded_declines(
             if run.target_type != "branch" or run.branch != branch:
                 continue
         reviewed_dirs.add(reviewed_oid_dir_for(path))
-    declines: list[tuple[str, DeclinedFinding]] = []
+    declines: list[RecordedDecline] = []
     for reviewed_dir in sorted(reviewed_dirs):
         try:
-            answers = load_dispositions(reviewed_dir)
+            recorded = load_declines(reviewed_dir)
         except (OSError, ValidationError, UnicodeError):
             continue
-        declines.extend((reviewed_dir.name, item) for item in answers if item.rationale.strip())
+        declines.extend(
+            RecordedDecline(reviewed_oid=reviewed_dir.name, decline=item)
+            for item in recorded
+            if item.rationale.strip()
+        )
     return declines
 
 
@@ -632,19 +642,19 @@ def reviewed_oid_dir_for(ledger_artifact_path: Path) -> Path:
     return ledger_artifact_path.parent.parent
 
 
-class Dispositions(BaseModel):
-    dispositions: list[DeclinedFinding]
+class Declines(BaseModel):
+    declines: list[DeclinedFinding]
 
 
-def load_dispositions(reviewed_dir: Path) -> list[DeclinedFinding]:
+def load_declines(reviewed_dir: Path) -> list[DeclinedFinding]:
     try:
-        text = (reviewed_dir / DISPOSITIONS_NAME).read_text()
+        text = (reviewed_dir / DECLINES_NAME).read_text()
     except FileNotFoundError:
         return []
-    return Dispositions.model_validate_json(text).dispositions
+    return Declines.model_validate_json(text).declines
 
 
-def record_disposition(
+def record_decline(
     *,
     ledger_artifact_path: Path,
     finding_id: str,
@@ -654,13 +664,13 @@ def record_disposition(
     reviewed_dir = reviewed_oid_dir_for(ledger_artifact_path)
     if not reviewed_dir.is_dir():
         raise FileNotFoundError(reviewed_dir)
-    dispositions = [item for item in load_dispositions(reviewed_dir) if item.id != finding_id]
-    dispositions.append(
+    declines = [item for item in load_declines(reviewed_dir) if item.id != finding_id]
+    declines.append(
         DeclinedFinding(id=finding_id, rationale=reason, recorded_at=_now_utc(), finding=finding)
     )
-    payload = Dispositions(dispositions=dispositions).model_dump_json(indent=2, exclude_unset=True)
-    _write_atomically(reviewed_dir / DISPOSITIONS_NAME, payload)
-    return dispositions
+    payload = Declines(declines=declines).model_dump_json(indent=2, exclude_unset=True)
+    _write_atomically(reviewed_dir / DECLINES_NAME, payload)
+    return declines
 
 
 def _fingerprint_payload(summary: ValidationReport) -> dict[str, object]:

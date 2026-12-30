@@ -199,26 +199,32 @@ def _no_baseline(reporter: NoBaselineReporter | None, reason: str) -> None:
 
 
 def _prior_findings(artifact: LedgerEntry) -> list[PriorFinding]:
-    by_id = {item.id: item for item in artifact.findings}
-    dispositions = []
-    for item in artifact.dispositions:
-        current = by_id.get(item.id)
-        if current is None or (
-            current.title == item.finding.title
-            and current.issue == item.finding.issue
-            and current.priority == item.finding.priority
-        ):
-            dispositions.append(item)
-    declined = declined_prior_findings(dispositions)
+    raised_by_id = {item.id: item for item in artifact.findings}
+    declined = declined_prior_findings(
+        item
+        for item in artifact.declines
+        if not _id_now_names_another_finding(item, raised_by_id.get(item.id))
+    )
     answered = {item.id for item in declined}
     opened = [_prior_finding(item, "open") for item in artifact.findings]
     return [*(item for item in opened if item.id not in answered), *declined]
 
 
-def declined_prior_findings(dispositions: Iterable[DeclinedFinding]) -> list[PriorFinding]:
+def _id_now_names_another_finding(
+    decline: DeclinedFinding, raised_under_its_id: NormalizedFinding | None
+) -> bool:
+    declined = decline.finding
+    return raised_under_its_id is not None and (
+        raised_under_its_id.title != declined.title
+        or raised_under_its_id.issue != declined.issue
+        or raised_under_its_id.priority != declined.priority
+    )
+
+
+def declined_prior_findings(declines: Iterable[DeclinedFinding]) -> list[PriorFinding]:
     findings: list[PriorFinding] = []
     seen: set[str] = set()
-    for item in dispositions:
+    for item in declines:
         if item.id in seen or item.id != item.finding.id or not item.rationale.strip():
             continue
         seen.add(item.id)

@@ -1481,7 +1481,7 @@ def local_decline_command(*, packet_dir: Path, finding_id: str, reason: str) -> 
             detail=f"No finding `{finding_id}` in this run. Findings: {known}.",
         )
     try:
-        recorded = run_artifact.record_disposition(
+        recorded = run_artifact.record_decline(
             ledger_artifact_path=run_artifact.ledger_artifact_path(artifact, _ledger_root()),
             finding_id=finding_id,
             reason=reason.strip(),
@@ -1500,7 +1500,7 @@ def local_decline_command(*, packet_dir: Path, finding_id: str, reason: str) -> 
         finding_id=finding_id,
         reason=reason.strip(),
         finding=finding,
-        dispositions_on_head=len(recorded),
+        declines_on_head=len(recorded),
     )
     _publish_review_run(
         record,
@@ -1509,7 +1509,7 @@ def local_decline_command(*, packet_dir: Path, finding_id: str, reason: str) -> 
     )
     click.echo(
         f"Recorded `{finding_id}` as declined for {str(artifact.head_sha)[:12]} "
-        f"({len(recorded)} disposition(s) on this head)."
+        f"({len(recorded)} decline(s) on this head)."
     )
 
 
@@ -2886,21 +2886,21 @@ def _run_command_specialists(
 
 
 def _command_declines(
-    declines: list[tuple[str, run_artifact.DeclinedFinding]], name: str
+    declines: list[run_artifact.RecordedDecline], name: str
 ) -> list[dict[str, object]]:
     return [
         {
-            "reviewed": reviewed,
-            "id": item.id,
-            "file": item.finding.file,
-            "line": item.finding.line,
-            "severity": item.finding.severity,
-            "title": item.finding.title,
-            "issue": item.finding.issue,
-            "rationale": item.rationale,
+            "reviewed": recorded.reviewed_oid,
+            "id": recorded.decline.id,
+            "file": recorded.decline.finding.file,
+            "line": recorded.decline.finding.line,
+            "severity": recorded.decline.finding.severity,
+            "title": recorded.decline.finding.title,
+            "issue": recorded.decline.finding.issue,
+            "rationale": recorded.decline.rationale,
         }
-        for reviewed, item in declines
-        if item.finding.specialist == name
+        for recorded in declines
+        if recorded.decline.finding.specialist == name
     ]
 
 

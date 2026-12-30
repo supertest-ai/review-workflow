@@ -92,8 +92,8 @@ def snapshot_declines(packet_dir: Path, *, ledger_root: Path) -> ValidationRepor
     if target is not None and manifest.review_tree_sha:
         reviewed_dir = run_artifact.reviewed_oid_dir(target, manifest.review_tree_sha, ledger_root)
         try:
-            if (reviewed_dir / run_artifact.DISPOSITIONS_NAME).exists():
-                same_tree = declined_prior_findings(run_artifact.load_dispositions(reviewed_dir))
+            if (reviewed_dir / run_artifact.DECLINES_NAME).exists():
+                same_tree = declined_prior_findings(run_artifact.load_declines(reviewed_dir))
                 snapshot_invalid = False
         except (OSError, ValidationError, UnicodeError) as exc:
             manifest.same_tree_declines = []
@@ -103,9 +103,9 @@ def snapshot_declines(packet_dir: Path, *, ledger_root: Path) -> ValidationRepor
             manifest_path.write_text(manifest.model_dump_json(indent=2, exclude_unset=True))
             return _invalid_report(
                 packet_dir=packet_dir,
-                code="dispositions.invalid",
+                code="declines.invalid",
                 message=f"Could not read recorded declines: {exc}",
-                path=reviewed_dir / run_artifact.DISPOSITIONS_NAME,
+                path=reviewed_dir / run_artifact.DECLINES_NAME,
             )
     carried = manifest.carried_declines
     anchors = manifest.decline_blocking_anchors
@@ -156,8 +156,8 @@ def validate_packet(packet_dir: Path = DEFAULT_PACKET_DIR) -> ValidationReport:
     if manifest.decline_snapshot_invalid:
         return _invalid_report(
             packet_dir=packet_dir,
-            code="dispositions.invalid",
-            message="Fix the disposition ledger and finalize the packet again.",
+            code="declines.invalid",
+            message="Fix the recorded declines and finalize the packet again.",
             path=manifest_path,
         )
     match manifest.kind:
