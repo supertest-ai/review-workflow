@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 LOCAL_SUMMARY_MARKER = "<!-- review-workflow-local-summary -->"
-LOCAL_RUN_MARKER = "<!-- review-workflow-run -->"
 LOCAL_HEAD_MARKER = "review-workflow-local-head"
 LOCAL_VERDICT_MARKER = "review-workflow-local-verdict"
 REPORT_SCHEMA_MARKER = "review-workflow-report-schema"
