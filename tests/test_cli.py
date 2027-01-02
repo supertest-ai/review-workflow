@@ -68,6 +68,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
     from pytest import MonkeyPatch
+    from review_workflow.extract_result import NormalizedFinding
     from review_workflow.local_packet import PriorFinding
 
 
@@ -4790,10 +4791,10 @@ _DECLINED = recorded_finding("coherence", title="Comment names a removed path")
 _SECOND_DECLINED = recorded_finding("coherence", line=2, title="Second supplied finding")
 
 
-def _finalized_packet(tmp_path: Path) -> tuple[Path, Path]:
+def _finalized_packet(tmp_path: Path, finding: NormalizedFinding = _DECLINED) -> tuple[Path, Path]:
     packet_dir = tmp_path / "run"
     packet_dir.mkdir()
-    summary = validation_report(_DECLINED, head_sha="head1234567890")
+    summary = validation_report(finding, head_sha="head1234567890")
     summary.target_id = "branch-demo-abc"
     recorded = run_artifact.persist_review_run(
         run_artifact.build_review_run(
@@ -4849,6 +4850,28 @@ def test_declining_an_unknown_finding_refuses_and_records_nothing(tmp_path: Path
 
     assert result.exit_code != 0
     assert _DECLINED.id in result.output
+    assert run_artifact.load_declines(reviewed_dir) == []
+
+
+def test_declining_an_unneeded_code_finding_refuses_and_records_nothing(tmp_path: Path) -> None:
+    unneeded_code = recorded_finding("economy", "src/app.py", severity="low")
+    packet_dir, reviewed_dir = _finalized_packet(tmp_path, unneeded_code)
+
+    result = CliRunner().invoke(
+        cli.main,
+        [
+            "local",
+            "decline",
+            "--packet-dir",
+            str(packet_dir),
+            "--finding",
+            unneeded_code.id,
+            "--reason",
+            "a second caller is coming",
+        ],
+    )
+
+    assert result.exit_code != 0
     assert run_artifact.load_declines(reviewed_dir) == []
 
 

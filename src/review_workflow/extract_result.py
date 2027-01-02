@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from review_workflow.local_packet import PriorFinding
 
 REFINEMENT_LINE_TOLERANCE = 3
+DOCUMENT_SUFFIXES = (".md", ".mdx", ".rst")
 
 SEVERITY_TO_PRIORITY = {
     "high": "P1",
@@ -118,6 +119,10 @@ def _comment_body(
     return mark_finding_comment(body, blocking=blocking)
 
 
+def is_unneeded_code(specialist: str, file: str) -> bool:
+    return specialist == "economy" and not file.endswith(DOCUMENT_SUFFIXES)
+
+
 def findings_from_answer(
     answer: ReviewAnswer,
     specialist: str,
@@ -148,7 +153,9 @@ def findings_from_answer(
         blocking = blocks_at_any_severity or (severity in {"high", "medium"} and tier != "opinion")
         same_anchor_blocker = False
         declinable = not blocks_at_any_severity or (
-            isinstance(reported, ConvergenceFinding) and specialist in {CLARITY, "economy"}
+            isinstance(reported, ConvergenceFinding)
+            and specialist in {CLARITY, "economy"}
+            and not is_unneeded_code(specialist, file)
         )
         if isinstance(reported, ConvergenceFinding):
             supported_refinement = (

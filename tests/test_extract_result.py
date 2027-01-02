@@ -102,15 +102,20 @@ def test_every_economy_finding_blocks() -> None:
 
 
 @pytest.mark.parametrize(
-    ("convergence", "blocking"),
-    [(None, True), ("new", False), ("regression", True)],
-    ids=["first-round", "later-round", "regression-in-a-later-round"],
+    ("convergence", "file", "blocking"),
+    [
+        (None, "docs/loop.md", True),
+        ("new", "docs/loop.md", False),
+        ("regression", "docs/loop.md", True),
+        ("new", "src/loop.py", True),
+    ],
+    ids=["first-round", "later-round", "regression-in-a-later-round", "code-in-a-later-round"],
 )
-def test_a_declined_economy_finding_is_advisory_after_the_first_round_unless_the_fix_regressed(
-    convergence: Literal["new", "regression"] | None, blocking: bool
+def test_a_declined_economy_finding_is_advisory_only_for_a_new_one_in_a_document(
+    convergence: Literal["new", "regression"] | None, file: str, blocking: bool
 ) -> None:
     reported = finding(
-        file="docs/loop.md",
+        file=file,
         line=9,
         severity="low",
         title="Drop the restated scope",
@@ -132,10 +137,10 @@ def test_a_declined_economy_finding_is_advisory_after_the_first_round_unless_the
         )
     )
     decline = PriorFinding(
-        id="economy:docs/loop.md:9:1",
+        id=f"economy:{file}:9:1",
         specialist="economy",
         priority="P2",
-        file="docs/loop.md",
+        file=file,
         line=9,
         title="Drop the restated scope",
         issue="The owner already says this.",

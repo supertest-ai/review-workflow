@@ -39,11 +39,14 @@ reverse earlier rounds' wording rather than find defects.
 - **Round 2 onward:** decline each new P2 or P3 wording finding with
   `review-workflow local decline` and a reason, rather than rewriting the
   passage. The decline makes it advisory. A wording finding that shows the
-  text states something false is a correctness finding: fix it.
+  text states something false is a correctness finding: fix it. An `economy`
+  finding about code cannot be declined: remove the code.
 - **Cap at 3 rounds, or 2 for a low-risk change.** Do not start another.
   Hand the open findings to the human when the last round still ends
-  `changes-requested`. Stop sooner when a finding needs a design decision you
-  cannot make, or the same finding returns after you fixed it.
+  `changes-requested`. If only `economy` findings about code are open, do not
+  hand them over: remove the code and run one more round. Stop sooner when a
+  finding needs a design decision you cannot make, or the same finding returns
+  after you fixed it.
 
 The same cap applies to review rounds on a pull request.
 

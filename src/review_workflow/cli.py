@@ -1480,6 +1480,14 @@ def local_decline_command(*, packet_dir: Path, finding_id: str, reason: str) -> 
             EXIT_USAGE_ERROR,
             detail=f"No finding `{finding_id}` in this run. Findings: {known}.",
         )
+    if finding.blocking and extract_result.is_unneeded_code(finding.specialist, finding.file):
+        _exit(
+            EXIT_USAGE_ERROR,
+            detail=(
+                f"`{finding_id}` is about unneeded code, which always blocks. "
+                "Remove the code and run the review again."
+            ),
+        )
     try:
         recorded = run_artifact.record_decline(
             ledger_artifact_path=run_artifact.ledger_artifact_path(artifact, _ledger_root()),
